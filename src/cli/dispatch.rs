@@ -272,12 +272,14 @@ pub(crate) async fn run_main(mut args: Args, standalone: bool) -> Result<()> {
             .await?;
         }
         Some(Command::CompactText { source, max_tokens }) => {
+            crate::server::hosted_tenant::enforce_at_startup()?;
             let text = compact_text::read_source(&source)?;
             let provider = provider_init::init_provider_for_run(&args.provider, args.model.as_deref()).await?;
             crate::provider::set_active_provider(provider);
             compact_text::run(text, max_tokens).await?;
         }
         Some(Command::Repl) => {
+            crate::server::hosted_tenant::enforce_at_startup()?;
             let (provider, registry) =
                 provider_init::init_provider_and_registry(&args.provider, args.model.as_deref()).await?;
             crate::provider::set_active_provider(provider.clone());

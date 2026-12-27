@@ -851,7 +851,7 @@ impl Registry {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
             Err(error) => {
                 self.warnings
-                    .push(format!("cannot read {}: {error}", directory.display()));
+                    .push(format!("cannot read {}: {error}", display_safe_path(directory)));
                 return Vec::new();
             }
         };
@@ -859,9 +859,10 @@ impl Registry {
         for entry in entries {
             match entry {
                 Ok(entry) => paths.push(entry.path()),
-                Err(error) => self
-                    .warnings
-                    .push(format!("cannot read an entry of {}: {error}", directory.display())),
+                Err(error) => self.warnings.push(format!(
+                    "cannot read an entry of {}: {error}",
+                    display_safe_path(directory)
+                )),
             }
         }
         paths.sort();
@@ -871,17 +872,22 @@ impl Registry {
                 continue;
             }
             let name = match path.file_stem().and_then(|stem| stem.to_str()) {
-                Some(name) if !name.is_empty() && !name.contains(char::is_whitespace) => name.to_string(),
+                Some(name) if !name.is_empty() && !name.chars().any(|ch| ch.is_whitespace() || ch.is_control()) => {
+                    name.to_string()
+                }
                 _ => {
-                    self.warnings
-                        .push(format!("ignoring {}: the name is not a command", path.display()));
+                    self.warnings.push(format!(
+                        "ignoring {}: the name is not a command",
+                        display_safe_path(&path)
+                    ));
                     continue;
                 }
             };
             let text = match crate::app::state_file::read_regular_file(&path) {
                 Ok(text) => text,
                 Err(error) => {
-                    self.warnings.push(format!("cannot read {}: {error}", path.display()));
+                    self.warnings
+                        .push(format!("cannot read {}: {error}", display_safe_path(&path)));
                     continue;
                 }
             };
@@ -900,6 +906,24 @@ impl Registry {
         }
         commands
     }
+}
+
+/// Escape control characters in a command file path so warnings shown in the
+/// transcript never emit raw terminal escape sequences or control bytes.
+fn display_safe_path(path: &Path) -> String {
+    let raw = path.display().to_string();
+    if !raw.chars().any(char::is_control) {
+        return raw;
+    }
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_control() {
+            out.extend(ch.escape_default());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 impl Default for Registry {

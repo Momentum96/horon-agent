@@ -101,3 +101,68 @@ fn export_omits_internal_system_reminders_in_markdown_and_html() {
         "no empty User header:\n{markdown}"
     );
 }
+
+/// ANSI escape sequences are stripped across Markdown and HTML exports (even
+/// when wrapping secrets) and tool results containing triple-backtick diffs use
+/// a wider Markdown fence so they never break out of the block.
+#[test]
+fn export_strips_ansi_escapes_and_widens_markdown_fence_around_backticks() {
+    let token = concat!("gh", "p_0123456789abcdefghijklmnopqrstuvwxyz");
+    let split_token = format!("{}\x1b[31m{}\x1b[0m", "gh", "p_0123456789abcdefghijklmnopqrstuvwxyz");
+    let messages = vec![message(
+        Role::Assistant,
+        vec![
+            ContentBlock::Text {
+                text: "\x1b[32m한글응답\x1b[0m \x1b]8;;https://example.com\x07링크\x1b]8;;\x1b\\ \u{9d}8;;https://example.com\u{9c}팔비트\u{9d}8;;\u{9c}"
+                    .to_string(),
+                cache_control: None,
+            },
+            ContentBlock::ToolUse {
+                id: "call_ansi_arg".to_string(),
+                name: "\x1b[33mbash\x1b[0m".to_string(),
+                input: serde_json::json!({
+                    "command": format!("echo \x1b[31m{token}\x1b[0m {split_token}"),
+                }),
+                thought_signature: None,
+            },
+            ContentBlock::ToolResult {
+                tool_use_id: "call_diff".to_string(),
+                content: format!("\x1b[31m{token}\x1b[0m\nFile diff:\n```diff\n-old\n+new\n```"),
+                is_error: None,
+                verdict: None,
+            },
+        ],
+    )];
+
+    let markdown = render_markdown(&messages);
+    let html = crate::session_export_html::render_html(&messages);
+
+    for rendered in [&markdown, &html] {
+        assert!(!rendered.contains('\x1b'), "raw ESC leaked:\n{rendered:?}");
+        assert!(!rendered.contains("\\u001b"), "JSON-escaped ESC leaked:\n{rendered}");
+        assert!(
+            !rendered.contains("[31m") && !rendered.contains("[32m") && !rendered.contains("[33m"),
+            "SGR fragment leaked:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains(token) && !rendered.contains("p_0123456789abcdefghijklmnopqrstuvwxyz"),
+            "ANSI-wrapped or ANSI-split secret was not redacted:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("한글응답 링크 팔비트"),
+            "Korean text damaged across 7-bit/8-bit OSC:\n{rendered}"
+        );
+        assert!(
+            rendered.matches("[REDACTED_SECRET]").count() >= 3,
+            "missing redaction markers across tool call and result:\n{rendered}"
+        );
+    }
+    assert!(
+        markdown.contains("**Result:**\n````\n"),
+        "expected 4-backtick opening fence around embedded ```diff:\n{markdown}"
+    );
+    assert!(
+        markdown.contains("\n```\n````\n"),
+        "expected 4-backtick closing fence after embedded ```:\n{markdown}"
+    );
+}
