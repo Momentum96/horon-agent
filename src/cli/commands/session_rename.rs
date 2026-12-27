@@ -19,10 +19,10 @@ pub(crate) fn run_session_rename_command(session_ref: &str, name: Option<&str>, 
     if clear {
         session.rename_title(None);
     } else {
-        let Some(name) = name.map(str::trim).filter(|name| !name.is_empty()) else {
+        let Some(name) = name.and_then(session::sanitize_session_title) else {
             anyhow::bail!("Provide a session name or use --clear");
         };
-        session.rename_title(Some(name.to_string()));
+        session.rename_title(Some(name));
     }
 
     session.save()?;
