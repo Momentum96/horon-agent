@@ -85,6 +85,19 @@ fn a_write_that_runs_out_of_space_leaves_the_old_file() {
 }
 
 #[tokio::test]
+async fn a_file_in_another_encoding_is_named_with_the_way_on() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let path = root.path().join("latin.txt");
+    std::fs::write(&path, b"caf\xe9\n").expect("seed");
+    let error = tokio::fs::read_to_string(&path).await.expect_err("not UTF-8");
+    let told = unreadable_text("latin.txt", &error).to_string();
+    assert!(
+        told.starts_with("latin.txt is not UTF-8 text") && told.contains("iconv"),
+        "{told}"
+    );
+}
+
+#[tokio::test]
 async fn non_regular_files_fail_immediately_without_blocking() {
     let root = tempfile::tempdir().expect("temp dir");
     let fifo = root.path().join("pipe.rs");
