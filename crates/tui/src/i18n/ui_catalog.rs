@@ -94,6 +94,8 @@ pub enum UiKey {
     // Status, tool cards, panels
     StatusIdle,
     StatusRunning,
+    StatusRequiresAction,
+    StatusConnecting,
     StatusDisconnected,
     StatusNotConnected,
     ToolStateRunning,
@@ -234,6 +236,8 @@ impl UiKey {
         Self::PromptMoreWaiting,
         Self::StatusIdle,
         Self::StatusRunning,
+        Self::StatusRequiresAction,
+        Self::StatusConnecting,
         Self::StatusDisconnected,
         Self::StatusNotConnected,
         Self::ToolStateRunning,
@@ -609,19 +613,19 @@ pub const fn lookup(lang: Language, key: UiKey) -> Option<&'static str> {
         (L::Es, K::PickerFooterTodos) => " {i}/{n} · enter hecho/reabrir · delete cancelar · esc cerrar · filtrar",
 
         (L::En, K::PickerFooterSessions) => {
-            " {i}/{n} · enter attach · ctrl-p pin/unpin · ctrl+a archive · esc close · ↑↓ move · type to filter"
+            " {i}/{n} · enter attach · ctrl+p pin/unpin · ctrl+a archive · esc close · ↑↓ move · type to filter"
         }
         (L::Ko, K::PickerFooterSessions) => {
-            " {i}/{n} · enter 연결 · ctrl-p 고정/해제 · ctrl+a 보관 · esc 닫기 · ↑↓ 이동 · 필터링"
+            " {i}/{n} · enter 연결 · ctrl+p 고정/해제 · ctrl+a 보관 · esc 닫기 · ↑↓ 이동 · 필터링"
         }
         (L::Jp, K::PickerFooterSessions) => {
-            " {i}/{n} · enter 接続 · ctrl-p ピン切替 · ctrl+a アーカイブ · esc 閉じる · ↑↓ 移動"
+            " {i}/{n} · enter 接続 · ctrl+p ピン切替 · ctrl+a アーカイブ · esc 閉じる · ↑↓ 移動"
         }
         (L::Zh, K::PickerFooterSessions) => {
-            " {i}/{n} · enter 连接 · ctrl-p 置顶/取消 · ctrl+a 归档 · esc 关闭 · ↑↓ 移动"
+            " {i}/{n} · enter 连接 · ctrl+p 置顶/取消 · ctrl+a 归档 · esc 关闭 · ↑↓ 移动"
         }
         (L::Es, K::PickerFooterSessions) => {
-            " {i}/{n} · enter conectar · ctrl-p fijar · ctrl+a archivar · esc cerrar · ↑↓ mover"
+            " {i}/{n} · enter conectar · ctrl+p fijar · ctrl+a archivar · esc cerrar · ↑↓ mover"
         }
 
         (L::En, K::PickerFooterRestore) => " {i}/{n} · enter restore · esc close · ↑↓ move · type to filter",
@@ -666,7 +670,7 @@ pub const fn lookup(lang: Language, key: UiKey) -> Option<&'static str> {
         (L::Zh, K::PickerTitleArchived) => "已归档会话",
         (L::Es, K::PickerTitleArchived) => "Sesiones archivadas",
 
-        (L::En, K::PickerTitleEffort) => "Reasoning effort",
+        (L::En, K::PickerTitleEffort) => "Select reasoning effort",
         (L::Ko, K::PickerTitleEffort) => "추론 강도",
         (L::Jp, K::PickerTitleEffort) => "推論強度",
         (L::Zh, K::PickerTitleEffort) => "推理深度",
@@ -684,7 +688,7 @@ pub const fn lookup(lang: Language, key: UiKey) -> Option<&'static str> {
         (L::Zh, K::PickerTitleTools) => "工具",
         (L::Es, K::PickerTitleTools) => "Herramientas",
 
-        (L::En, K::PickerTitleJobs) => "Jobs",
+        (L::En, K::PickerTitleJobs) => "Background jobs",
         (L::Ko, K::PickerTitleJobs) => "작업",
         (L::Jp, K::PickerTitleJobs) => "ジョブ",
         (L::Zh, K::PickerTitleJobs) => "后台任务",
@@ -708,25 +712,25 @@ pub const fn lookup(lang: Language, key: UiKey) -> Option<&'static str> {
         (L::Zh, K::PickerTitleLinks) => "链接",
         (L::Es, K::PickerTitleLinks) => "Enlaces",
 
-        (L::En, K::PickerTitleFork) => "Fork session",
+        (L::En, K::PickerTitleFork) => "Fork from a message",
         (L::Ko, K::PickerTitleFork) => "세션 분기",
         (L::Jp, K::PickerTitleFork) => "セッションを分岐",
         (L::Zh, K::PickerTitleFork) => "分支会话",
         (L::Es, K::PickerTitleFork) => "Bifurcar sesión",
 
-        (L::En, K::PickerTitleSwarm) => "Swarm",
+        (L::En, K::PickerTitleSwarm) => "Swarm children",
         (L::Ko, K::PickerTitleSwarm) => "Swarm",
         (L::Jp, K::PickerTitleSwarm) => "Swarm",
         (L::Zh, K::PickerTitleSwarm) => "Swarm",
         (L::Es, K::PickerTitleSwarm) => "Swarm",
 
-        (L::En, K::PickerTitleCopy) => "Copy",
+        (L::En, K::PickerTitleCopy) => "Copy to the terminal clipboard",
         (L::Ko, K::PickerTitleCopy) => "복사",
         (L::Jp, K::PickerTitleCopy) => "コピー",
         (L::Zh, K::PickerTitleCopy) => "复制",
         (L::Es, K::PickerTitleCopy) => "Copiar",
 
-        (L::En, K::PickerTitleHistory) => "History",
+        (L::En, K::PickerTitleHistory) => "Search history",
         (L::Ko, K::PickerTitleHistory) => "입력 기록",
         (L::Jp, K::PickerTitleHistory) => "入力履歴",
         (L::Zh, K::PickerTitleHistory) => "输入历史",
@@ -811,6 +815,18 @@ pub const fn lookup(lang: Language, key: UiKey) -> Option<&'static str> {
         (L::Jp, K::StatusRunning) => "実行中",
         (L::Zh, K::StatusRunning) => "运行中",
         (L::Es, K::StatusRunning) => "en curso",
+
+        (L::En, K::StatusRequiresAction) => "needs action",
+        (L::Ko, K::StatusRequiresAction) => "확인 필요",
+        (L::Jp, K::StatusRequiresAction) => "確認待ち",
+        (L::Zh, K::StatusRequiresAction) => "待确认",
+        (L::Es, K::StatusRequiresAction) => "acción requerida",
+
+        (L::En, K::StatusConnecting) => "connecting",
+        (L::Ko, K::StatusConnecting) => "연결 중",
+        (L::Jp, K::StatusConnecting) => "接続中",
+        (L::Zh, K::StatusConnecting) => "连接中",
+        (L::Es, K::StatusConnecting) => "conectando",
 
         (L::En, K::StatusDisconnected) => "disconnected",
         (L::Ko, K::StatusDisconnected) => "연결 끊김",
