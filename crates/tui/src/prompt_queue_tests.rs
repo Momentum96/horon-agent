@@ -40,6 +40,8 @@ fn approval_pending(request: &str, action: &str) -> ApiEvent {
         request_id: request.to_string(),
         action: action.to_string(),
         expires_at: None,
+        tool_call_id: None,
+        summary: None,
     }
 }
 
@@ -88,6 +90,47 @@ fn last_line(app: &App) -> String {
 /// Every line of the drawn prompt block, joined, for a text search.
 fn drawn(app: &App) -> String {
     app.prompt_lines().join("\n")
+}
+
+fn approval_for(request: &str, call: &str, summary: Option<&str>) -> ApiEvent {
+    ApiEvent::ApprovalPending {
+        session_id: "s1".to_string(),
+        request_id: request.to_string(),
+        action: "bash".to_string(),
+        expires_at: None,
+        tool_call_id: Some(call.to_string()),
+        summary: summary.map(str::to_string),
+    }
+}
+
+/// Parallel calls of one tool ask in any order, and a call `toolbox` makes has
+/// no line of its own: each prompt still shows what its own answer lets run.
+#[test]
+fn a_prompt_shows_the_command_of_the_call_its_event_names() {
+    let mut app = app();
+    app.pending_turn = true;
+    for (call, name, input) in [
+        ("c1", "bash", r#"{"command":"echo first"}"#),
+        ("c2", "bash", r#"{"command":"echo second"}"#),
+        ("c3", "toolbox", r#"{"action":"run","tool":"bash"}"#),
+    ] {
+        app.apply_event(&tool_start(call, name));
+        app.apply_event(&tool_input(call, input));
+    }
+    app.apply_event(&approval_for("r2", "c2", None));
+    app.apply_event(&approval_for("r1", "c1", None));
+    app.apply_event(&approval_for("r3", "c3", Some("echo\ninside")));
+    app.apply_event(&approval_pending("r4", "bash"));
+
+    for (request, command) in [("r2", "echo second"), ("r1", "echo first"), ("r3", "echo inside")] {
+        assert!(drawn(&app).contains(&format!("bash: {command}")), "{}", drawn(&app));
+        let Some(Action::Approval { request_id, .. }) = app.on_key(key(KeyCode::Char('n'))) else {
+            panic!("`n` did not answer {request}");
+        };
+        assert_eq!(request_id, request);
+    }
+    // An older daemon names no call: two candidates are left unnamed.
+    assert!(!drawn(&app).contains("echo"), "{}", drawn(&app));
 }
 
 #[test]
@@ -305,4 +348,36 @@ fn an_ask_walks_to_the_second_question_and_leaves_a_line_when_it_finishes() {
         "the ask confirmation line is missing: {}",
         last_line(&app)
     );
+}
+
+/// A provider switch goes ahead by itself, so its countdown is never hidden
+/// behind another decision, Esc refuses it, and the switch takes it down.
+#[test]
+fn a_failover_countdown_comes_first_and_esc_refuses_it() {
+    let countdown = || ApiEvent::AskRequested {
+        session_id: "s1".to_string(),
+        ask_id: "failover_1".to_string(),
+        questions: vec![question("switch", false, &["Resend now", "Do not resend"])],
+    };
+    let mut app = app();
+    app.apply_event(&approval_pending("r1", "bash"));
+    app.apply_event(&countdown());
+    assert!(drawn(&app).contains("Do not resend"), "{}", drawn(&app));
+    match app.on_key(esc()) {
+        Some(Action::Ask { answers, .. }) => assert_eq!(answers[0].selected, ["Do not resend"]),
+        other => panic!("Esc did not refuse the switch: {other:?}"),
+    }
+
+    app.apply_event(&countdown());
+    app.apply_event(&ApiEvent::FailoverSwitched {
+        session_id: "s1".to_string(),
+        chain_id: "c1".to_string(),
+        from: "main:a".to_string(),
+        to: "spare:b".to_string(),
+        reason: "HTTP 503".to_string(),
+        attempt: 1,
+        max: 1,
+    });
+    assert!(!drawn(&app).contains("Do not resend"), "{}", drawn(&app));
+    assert!(last_line(&app).contains("resent to spare:b"), "{}", last_line(&app));
 }

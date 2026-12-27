@@ -631,8 +631,7 @@ impl Agent {
                 Ok(stream) => stream,
                 Err(e) => {
                     self.record_failed_credential_route(&e.to_string());
-                    let attached_client = crate::server::session_has_attached_client(&self.session.id);
-                    match self.handle_provider_error(&e, attached_client).await {
+                    match self.handle_provider_error(&e, None).await {
                         ProviderErrorAction::Resend { .. } => continue,
                         ProviderErrorAction::Stop(error) => {
                             self.observe_stop_cause(cause_for_turn_failure(&error.to_string()));
@@ -730,8 +729,7 @@ impl Agent {
                     Err(e) => {
                         let err_str = format!("{e:#}");
                         self.record_failed_credential_route(&err_str);
-                        let attached_client = crate::server::session_has_attached_client(&self.session.id);
-                        match self.handle_provider_error(&e, attached_client).await {
+                        match self.handle_provider_error(&e, None).await {
                             ProviderErrorAction::Resend { .. } => {
                                 // A resend restarts the response, and the partial already
                                 // printed to stdout cannot be retracted there. History is
@@ -1200,8 +1198,7 @@ impl Agent {
                             eprintln!("[trace] stream_error {}", message);
                         }
                         let stream_error: anyhow::Error = StreamError::new(message.clone(), retry_after_secs).into();
-                        let attached_client = crate::server::session_has_attached_client(&self.session.id);
-                        match self.handle_provider_error(&stream_error, attached_client).await {
+                        match self.handle_provider_error(&stream_error, None).await {
                             ProviderErrorAction::Resend { .. } => {
                                 if print_output && !self.is_graceful_shutdown() && !text_content.is_empty() {
                                     println!("\n[connection interrupted, retrying response from the top]");
@@ -1994,7 +1991,7 @@ impl Agent {
                                         title: None,
                                     }));
 
-                                    crate::tool::run_approval::record_receipt(&self.session.id, &tc.name, &e);
+                                    crate::tool::run_approval::record_receipt(&self.session.id, &e);
                                     let error_msg = format!("Error: {}", e);
                                     self.note_a2ui_round_failure();
                                     if trace {

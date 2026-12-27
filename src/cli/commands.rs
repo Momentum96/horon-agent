@@ -13,6 +13,7 @@ mod auto_poke;
 pub(super) mod config_cli;
 mod early_commands;
 mod failover_preview;
+mod ndjson_state;
 pub(super) mod persona_cli;
 mod provider_setup;
 mod report_info;
@@ -29,7 +30,7 @@ pub(crate) use session_move::run_session_move_command;
 pub(crate) use session_rename::run_session_rename_command;
 
 pub(crate) use super::sessions::run_session_command;
-pub(super) use run_deadline::{RunDeadlineExceeded, RunInterrupted, parse_run_duration};
+pub(super) use run_deadline::{RunDeadlineExceeded, RunInterrupted, parse_run_cost, parse_run_duration};
 
 pub(crate) use config_cli::ConfigCommand;
 pub(crate) use early_commands::{Early, run_early_command};
@@ -416,18 +417,6 @@ struct ModelListRouteReport {
     model: String,
     method: String,
     available: bool,
-}
-
-#[derive(Debug, Default)]
-struct NdjsonRunState {
-    text: String,
-    session_id: Option<String>,
-    upstream_provider: Option<String>,
-    connection_type: Option<String>,
-    connection_phase: Option<String>,
-    status_detail: Option<String>,
-    usage: crate::agent::TokenUsage,
-    approval_requests: std::collections::BTreeMap<String, String>,
 }
 
 pub fn run_provider_list_command(emit_json: bool) -> Result<()> {
@@ -982,20 +971,13 @@ fn run_report_provider_name(provider: &dyn crate::provider::Provider, session_pr
 mod run_jobs;
 pub(super) use run_jobs::{RunLimits, run_single_message_with_agent};
 
-/// A positive, finite US dollar amount for `run --warn-cost` and `--max-cost`.
-pub(super) fn parse_run_cost(raw: &str) -> Result<f64, &'static str> {
-    match raw.parse::<f64>() {
-        Ok(usd) if usd.is_finite() && usd > 0.0 => Ok(usd),
-        _ => Err("expected a positive amount in US dollars"),
-    }
-}
-
 use auto_poke::{
     AutoPokeStallGuard, RunAutoPokeFollowUp, build_run_auto_poke_follow_up_from_todos, run_command_auto_poke_enabled,
     run_command_auto_poke_limit_reached, run_command_auto_poke_max_turns as ndjson_auto_poke_max_turns,
     run_single_message_command_capture_with_auto_poke, run_single_message_command_plain_with_auto_poke, run_todos,
     take_run_gate_digest_if_turn_ended,
 };
+use ndjson_state::NdjsonRunState;
 
 /// Whether headless `horon-agent run` should load MCP servers from `~/.horon/mcp.json`.
 /// Enabled by default; set `HORON_AGENT_RUN_MCP=0` (or `false`/`off`/`no`) to skip MCP
@@ -1091,6 +1073,7 @@ async fn run_single_message_command_ndjson(
     provider: std::sync::Arc<dyn crate::provider::Provider>,
     message: &str,
     deadline_elapsed: &AtomicBool,
+    wakes: &mut crate::agent::ProcessWakes,
     jobs: Option<&mut run_jobs::OwnedJobs<'_>>,
 ) -> Result<()> {
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1158,6 +1141,14 @@ async fn run_single_message_command_ndjson(
         if let Err(err) = turn_result {
             result = Err(err);
             break;
+        }
+        if let Some(wake) = run_jobs::next_wake(agent, wakes).await {
+            next_message = wake;
+            write_json_line(
+                &mut stdout,
+                &serde_json::json!({ "type": "wake", "session_id": session_id, "message": next_message }),
+            )?;
+            continue;
         }
         turns_completed += 1;
         if !run_command_auto_poke_enabled() {
@@ -1264,6 +1255,8 @@ async fn run_single_message_command_ndjson(
         None => agent.take_structured_output().transpose(),
     });
 
+    // A failover ends the run on another profile than it started on.
+    let provider_name = run_report_provider_name(provider.as_ref(), agent.session_provider_key().as_deref());
     match result {
         Ok(structured_output) => {
             if let Some(jobs) = jobs {
@@ -1420,6 +1413,10 @@ fn emit_ndjson_event(
                 &serde_json::json!({ "type": "connection_type", "connection": connection }),
             )
         }
+        event @ (ServerEvent::FailoverSwitched { .. } | ServerEvent::RetryRollback { .. }) => {
+            state.discard_attempt(&event);
+            write_json_line(stdout, &event)
+        }
         ServerEvent::ConnectionPhase { phase } => {
             state.connection_phase = Some(phase.clone());
             write_json_line(
@@ -1434,10 +1431,13 @@ fn emit_ndjson_event(
                 &serde_json::json!({ "type": "status_detail", "detail": detail }),
             )
         }
-        ServerEvent::MessageEnd { stop_reason } => write_json_line(
-            stdout,
-            &serde_json::json!({ "type": "message_end", "stop_reason": stop_reason }),
-        ),
+        ServerEvent::MessageEnd { stop_reason } => {
+            state.keep_attempt();
+            write_json_line(
+                stdout,
+                &serde_json::json!({ "type": "message_end", "stop_reason": stop_reason }),
+            )
+        }
         ServerEvent::UpstreamProvider { provider } => {
             state.upstream_provider = Some(provider.clone());
             write_json_line(

@@ -77,13 +77,8 @@ pub fn run_standalone() -> Result<()> {
         }
     });
     if let Some(code) = exit_code {
-        let shutdown_wait = if code == 124 {
-            std::time::Duration::ZERO
-        } else {
-            // Cancelled background workers can own Drop guards for child processes.
-            std::time::Duration::from_millis(250)
-        };
-        runtime.shutdown_timeout(shutdown_wait);
+        // Cancelled background workers can own Drop guards for child processes.
+        runtime.shutdown_timeout(std::time::Duration::from_millis(250));
         crate::logging::exit(code);
     }
     result
@@ -170,6 +165,7 @@ async fn run_with_args(args: Args, profile_applied: bool) -> Result<()> {
     if let Some(result) = offline_command(&args) {
         return result;
     }
+    super::home_sockets::select(&args).await?;
     crate::workspace_trust::set_cli_trust_workspace(args.trust_workspace);
     // Snapshot user-supplied provider env before provider init rewrites it.
     super::provider_init::capture_user_openrouter_model_env();

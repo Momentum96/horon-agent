@@ -7,7 +7,7 @@ The local harness API uses the same frames on Unix sockets and Windows named pip
 
 A client may read and write at the same time: the SDK client parks one thread in a read for the next frame while another writes a request, and the Windows pipe is opened for overlapped I/O so the pending read never holds the write behind it.
 
-The harness API is at **1.33** (`crates/harness-api/src/lib.rs`). Send one JSON object per line (64 MiB maximum including the newline), after the authorization line on TCP. Use major version `1` for `min_version` and `max_version` in `hello` and `v: 1` on every frame. Check `hello_ok.capabilities` on each connection before using optional features. Match replies by `reply_to` and skip unknown fields and event kinds.
+The harness API is at **1.34** (`crates/harness-api/src/lib.rs`). Send one JSON object per line (64 MiB maximum including the newline), after the authorization line on TCP. Use major version `1` for `min_version` and `max_version` in `hello` and `v: 1` on every frame. Check `hello_ok.capabilities` on each connection before using optional features. Match replies by `reply_to` and skip unknown fields and event kinds.
 
 ## Contents
 
@@ -628,6 +628,8 @@ harness API never carried them.
 
 Clients that consume live process output include `background_output_v1` in `hello.event_capabilities`. The bridge sends `background_output` events only to attached clients that requested the capability. An event carries `session_id` and bounded `text` identifying the job, stdout or stderr, and the matching line. Completion results and persisted job output keep their existing paths.
 
+The same event carries two other notices for the user of a session: what a `monitor` reported, and what an awaited swarm child brought back. The second is one line when the agent goes on with the result, and the whole report, over several lines, when it does not, as after `/review`.
+
 ## Cancellable work (protocol 1.22)
 
 Protocol 1.22 added cancellation for running work.
@@ -1005,8 +1007,9 @@ Before a session is attached, the daemon serves one request per connection and
 closes it. The bridge dials the daemon again behind the same API connection, so a
 client can send `delete_session`, `notify_auth_changed` or a refused
 `attach_session` one after another. A daemon that has stopped ends the API
-connection with `daemon connection closed`, and a later `hello` is refused until
-`horon server start` or a new `horon api-bridge` starts the daemon.
+connection with `daemon connection closed`, and the next `hello` makes
+`horon api-bridge` start the daemon again before it answers. A `hello` is refused
+only when that start fails or takes longer than 30 seconds.
 
 The client half of that rule is easy to get wrong in a test harness: splitting a
 socket into read and write halves does not make each half an independent
@@ -1030,6 +1033,15 @@ The `ask` tool shows a person a question and waits for the answer. The daemon dr
 | `supports_permission_requests` | boolean | `false` | This connection prompts on `approval_pending` and answers with `permission_response` interactively |
 
 Both flags default to `false` for each connection. Without an interactive question handler, `ask_policy` applies. To answer `approval_pending`, copy its `session_id` and `request_id` into the request. Set `decision` to `allow`, `allow_always`, `allow_path`, `allow_folder` or `deny`. The bridge translates the public request into the daemon’s internal message (`crates/harness-api-server/src/translate.rs`).
+
+`approval_pending` names the tool that waits in `action`, and since protocol 1.34 the call itself:
+
+| Field | Type | When absent | Meaning |
+| --- | --- | --- | --- |
+| `tool_call_id` | string | An older daemon | `call_id` of the call that waits: the gated call, or the `toolbox`, `codemode`, `batch` or `eval` call it runs inside |
+| `summary` | string | The arguments of `tool_call_id` say it | What is asked: the command, path or arguments of a call made inside another one, or the description `request_permission` was given |
+
+Show `summary` when it is there and the arguments of `tool_call_id` otherwise, so two parallel calls of one tool are never mixed up. Secrets in `summary` are redacted, and one longer than 2,000 characters ends with the number of characters left out. Without `tool_call_id`, only the tool is known.
 
 ```json
 {"v":1,"id":12,"req":"permission_response","session_id":"s-1","request_id":"approval-1","decision":"deny"}
@@ -1319,7 +1331,7 @@ The four surfaces added by protocol minor 14. All four are **additive**, so a cl
 - Event definitions: `SnapshotMarker`, `Snapshot`, `RuntimeStateSummary` and `ControlReceipt` in `crates/harness-api/src/events.rs`, and the typed `approval_ack` and `failover_ack` events in the same file
 - Implementation: `crates/app-core/src/server/control_receipts.rs`, `crates/app-core/src/server/session_observation.rs`, `crates/base/src/durable_runtime/`
 - Capability constants: `CAPABILITY_DURABLE_RUNTIME_V1`, `CAPABILITY_MONITOR_V1`, `CAPABILITY_SNAPSHOT_MARKER_V1`, `CAPABILITY_ASK_RECEIPTS_V1` and `CAPABILITY_A2UI_V1` in `crates/harness-api/src/lib.rs`
-- Protocol version: `API_VERSION_MAJOR = 1`, `API_VERSION_MINOR = 33`
+- Protocol version: `API_VERSION_MAJOR = 1`, `API_VERSION_MINOR = 34`
 - A2UI surface & bridge translation: `ConfigureA2ui` and `A2uiEvent` in `crates/harness-api/src/requests.rs`, `A2uiEnvelope` in `crates/harness-api/src/events.rs`, `A2uiSessionCapabilities` in `crates/tool-types/src/a2ui.rs`, translated by `crates/harness-api-server/src/translate/a2ui.rs`
 - `[messages]` modes: `GetMessageModes` in `crates/harness-api/src/requests.rs`, the `MessageModes` reply in `crates/harness-api/src/events.rs`, answered by the bridge itself in `crates/harness-api-server/src/message_modes.rs`
 - Effective settings: `GetEffectiveSettings` in `crates/harness-api/src/requests.rs`, the `EffectiveSettings` reply and `EffectiveSetting` row in `crates/harness-api/src/effective_settings.rs`, answered by the daemon in `crates/base/src/effective_settings.rs` and `crates/app-core/src/server/effective_settings.rs`, forwarded by the bridge in `crates/harness-api-server/src/translate.rs`, gated by `CAPABILITY_EFFECTIVE_SETTINGS_V1` in `crates/harness-api/src/lib.rs`

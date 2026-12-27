@@ -83,5 +83,12 @@ pub(super) async fn connection_presence_pong(
             "package_control".into(),
         ],
         user_connected_session_ids: Some(user_connected_session_ids),
+        home: match crate::storage::horon_agent_dir() {
+            Ok(home) => Some(home.to_string_lossy().into_owned()),
+            Err(error) => {
+                crate::logging::warn(&format!("a ping cannot name this daemon's home: {error}"));
+                None
+            }
+        },
     }
 }

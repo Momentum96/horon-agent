@@ -15,7 +15,7 @@
 
 For a local client, start `horon api-bridge` or use the SDK’s `launch` entry point. A local `connect` expects a listening bridge. Use `--api-socket` for the bridge endpoint. The global `--socket` selects the daemon behind it. For a host that needs the separate `horon rpc` protocol, see [rpc.md](rpc.md).
 
-The SDK handles framing. A raw client sends one JSON object per line (64 MiB maximum including the newline). On TCP, send the bearer line first. For protocol 1.33, negotiate major version `1` and check `hello_ok.capabilities` before using optional features.
+The SDK handles framing. A raw client sends one JSON object per line (64 MiB maximum including the newline). On TCP, send the bearer line first. For protocol 1.34, negotiate major version `1` and check `hello_ok.capabilities` before using optional features.
 
 ```json
 {"v":1,"id":1,"req":"hello","min_version":1,"max_version":1,"client":"example/1"}
@@ -23,7 +23,7 @@ The SDK handles framing. A raw client sends one JSON object per line (64 MiB max
 
 Match replies by `reply_to`. Subscribe to events before creating or attaching a session so initial events are visible. Ignore unknown fields and event kinds.
 
-Only advertise `supports_permission_requests` when the client can answer `approval_pending`. Send `permission_response` with the event’s `session_id` and `request_id` and a `decision` of `allow`, `allow_always`, `allow_path`, `allow_folder` or `deny`. Questions use `supports_ask_requests` and `ask_response` instead. See [safety.md](safety.md) for approval modes.
+Only advertise `supports_permission_requests` when the client can answer `approval_pending`. Send `permission_response` with the event’s `session_id` and `request_id` and a `decision` of `allow`, `allow_always`, `allow_path`, `allow_folder` or `deny`. To show what is asked, use the event’s `summary` when it has one and otherwise the arguments of the call `tool_call_id` names; an older daemon sends neither. Questions use `supports_ask_requests` and `ask_response` instead. See [safety.md](safety.md) for approval modes.
 
 In `list_sessions`, `has_parent: true` marks a stored child session, including a task or fork. `parent_session_id` identifies a swarm owner independently. Older bridges may omit `has_parent`.
 
@@ -50,7 +50,7 @@ Create, resume and delete sessions; send messages and soft interrupts; receive s
 | A session id that stored nothing | `unknown session` |
 | Read a stored session without attaching | `peek_session` returns its last messages; `get_history_page` pages through all of them |
 | `clear` or `rewind` during a turn, or to an index that does not exist | An error, and nothing changes |
-| The daemon stopped behind a running bridge | `hello` is refused; `horon server start` starts it |
+| The daemon stopped behind a running bridge | The next `hello` starts it again; when that fails, `hello` is refused with the reason |
 | SDK tool selection | `session_search` and `swarm` require explicit opt-in. With an `enabled` list, `core` sends allowed tools eagerly and `full` keeps non-core tools deferred ([tools.md](tools.md)) |
 | `runtime_command` `resources` | The processes this session's tools started, each with its CPU and memory share of the machine; answered during a turn, an error from an older daemon |
 

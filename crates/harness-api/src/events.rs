@@ -325,6 +325,9 @@ pub enum ApiEvent {
     /// notice whose `session_id` is not the session it is showing, because a
     /// queued frame can outlive a reattach.
     ///
+    /// A `monitor` report, and what an awaited swarm child brought back, reach
+    /// the user the same way; the latter can be a report of several lines.
+    ///
     /// It never starts, resumes, or injects into a turn: completion keeps its
     /// own `notify`/`wake` behaviour. Requires `background_output_v1`.
     BackgroundOutput { session_id: String, text: String },
@@ -358,6 +361,17 @@ pub enum ApiEvent {
         /// RFC 3339 UTC deadline after which the timeout default applies.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expires_at: Option<String>,
+        /// Protocol 1.34. `call_id` of the call that waits: the gated call
+        /// itself, or the `toolbox`, `codemode`, `batch` or `eval` call it runs
+        /// inside. Absent from an older daemon.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_call_id: Option<String>,
+        /// Protocol 1.34. What is asked, redacted and bounded: the command, path
+        /// or arguments of a call made inside another one, or the description
+        /// `request_permission` was given. Absent when the arguments of
+        /// `tool_call_id`, which the client already holds, say it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
     },
 
     /// An approval request reached a final decision. Clients acknowledge with

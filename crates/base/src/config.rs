@@ -144,7 +144,7 @@ pub fn config() -> &'static Config {
                 &cache.fingerprint,
                 &fingerprint,
             ));
-            cache.config = leak_config(Config::load_counted());
+            cache.config = change_report::reload(cache.config, cache.fingerprint.path == fingerprint.path);
             // Re-fingerprint after the load so the next check compares against
             // the state this reload actually observed.
             cache.fingerprint = ConfigCacheFingerprint::current();

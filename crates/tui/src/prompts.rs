@@ -19,8 +19,11 @@ pub struct Approval {
     pub request_id: String,
     /// Tool name or action the decision covers.
     pub action: String,
-    /// The tool call the request holds, when only one can be.
+    /// The transcript's call the request holds: the one the event names, or,
+    /// from an older daemon, the only one it can be.
     pub call_id: Option<String>,
+    /// What is asked, when that call's own arguments do not say it.
+    pub summary: Option<String>,
     /// Whether the user has asked for this decision to apply to later calls too.
     pub always: bool,
 }
@@ -47,6 +50,14 @@ impl Ask {
             current: 0,
             chosen,
         }
+    }
+
+    /// Whether this is the daemon's countdown before it moves the prompt to
+    /// another provider, which names itself by its id. Unlike the `ask` tool's
+    /// questions it goes ahead on its own within seconds, and dismissing it
+    /// refuses: its last option keeps the prompt where it is.
+    pub(crate) fn is_failover(&self) -> bool {
+        self.ask_id.starts_with("failover_")
     }
 
     /// The question on screen.
@@ -244,6 +255,7 @@ impl Prompt {
             request_id,
             action,
             call_id: None,
+            summary: None,
             always: false,
         })
     }
@@ -360,6 +372,10 @@ impl Prompt {
                     // An ask has no deny: the tool resolves its own deadline.
                     // Closing the prompt here would take away the only way to
                     // answer a question that is still waiting.
+                    Some(keys::ids::PROMPT_DISMISS) if ask.is_failover() => {
+                        let last = ask.question()?.options.len().checked_sub(1)?;
+                        ask.choose(last);
+                    }
                     Some(keys::ids::PROMPT_DISMISS) => return None,
                     // A multi-select question toggles digits and confirms with
                     // Enter; a single-choice one is settled by its digit. A
