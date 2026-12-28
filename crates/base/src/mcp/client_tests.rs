@@ -191,3 +191,119 @@ done"#;
         "ANSI leaked into stderr quote: {rendered}"
     );
 }
+
+/// A slow or hung MCP tool call must not hold the `McpManager` read lock across
+/// the RPC wait, or concurrent `reload`/write operations stall behind it.
+#[test]
+fn mcp_tool_execute_releases_manager_read_lock_during_slow_call() {
+    use horon_agent_tool_core::ToolContext;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use tokio::sync::RwLock;
+
+    struct HomeGuard(Option<std::ffi::OsString>);
+    impl Drop for HomeGuard {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(prev) => unsafe { std::env::set_var("HORON_HOME", prev) },
+                None => unsafe { std::env::remove_var("HORON_HOME") },
+            }
+        }
+    }
+
+    let _env_lock = crate::storage::lock_test_env();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).expect("create temp HORON_HOME");
+    let _home_guard = HomeGuard(std::env::var_os("HORON_HOME"));
+    unsafe { std::env::set_var("HORON_HOME", &home) };
+
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    runtime.block_on(async {
+        let calls = dir.path().join("calls");
+        let tool_defs = json!([{ "name": "slow", "inputSchema": { "type": "object" } }]);
+        let config = server(&calls, tool_defs.clone(), "sleep 30");
+        let mgr = Arc::new(RwLock::new(manager(config.clone())));
+        mgr.read()
+            .await
+            .connect("t", &config)
+            .await
+            .expect("connect slow server");
+
+        let tools = crate::mcp::create_mcp_tools(Arc::clone(&mgr)).await;
+        let (_, tool) = tools
+            .into_iter()
+            .find(|(_, t)| t.name() == "slow")
+            .expect("slow MCP tool proxy");
+
+        let ctx = ToolContext {
+            session_id: "s".to_string(),
+            message_id: "m".to_string(),
+            tool_call_id: "c".to_string(),
+            working_dir: None,
+            stdin_request_tx: None,
+            graceful_shutdown_signal: None,
+            execution_mode: horon_agent_tool_core::ToolExecutionMode::Direct,
+        };
+        let in_flight = tokio::spawn(async move { tool.execute(json!({}), ctx).await });
+
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while !calls.exists() || std::fs::read_to_string(&calls).unwrap_or_default().is_empty() {
+            assert!(
+                Instant::now() < wait_deadline,
+                "slow MCP tool call never reached server"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let reloaded = tokio::time::timeout(Duration::from_secs(3), async {
+            let mut writer = mgr.write().await;
+            writer.reload().await
+        })
+        .await
+        .expect("manager write/reload must not stall behind an in-flight slow MCP tool call")
+        .expect("reload succeeds against empty temp HORON_HOME");
+        assert_eq!(reloaded.0, 0);
+
+        let call_outcome = tokio::time::timeout(Duration::from_secs(3), in_flight)
+            .await
+            .expect("disconnected slow call should unwind promptly")
+            .expect("tool task should not panic");
+        assert!(
+            call_outcome.is_err(),
+            "reloading away the server should fail the interrupted tool call cleanly"
+        );
+
+        // SharedMcpPool::call_tool must also drop its `handles` read lock
+        // before awaiting the RPC so `disconnect_all` / `reload` does not stall.
+        let pool_calls = dir.path().join("pool_calls");
+        let pool_config = server(&pool_calls, tool_defs, "sleep 30");
+        let pool = Arc::new(crate::mcp::SharedMcpPool::new(crate::mcp::McpConfig::default()));
+        pool.connect_server("t", &pool_config)
+            .await
+            .expect("connect slow pool server");
+
+        let pool_for_call = Arc::clone(&pool);
+        let pool_in_flight = tokio::spawn(async move { pool_for_call.call_tool("t", "slow", json!({})).await });
+        let pool_deadline = Instant::now() + Duration::from_secs(5);
+        while !pool_calls.exists() || std::fs::read_to_string(&pool_calls).unwrap_or_default().is_empty() {
+            assert!(
+                Instant::now() < pool_deadline,
+                "slow pooled MCP tool call never reached server"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        tokio::time::timeout(Duration::from_secs(3), pool.disconnect_all())
+            .await
+            .expect("pool disconnect_all must not stall behind an in-flight SharedMcpPool::call_tool");
+        let pool_outcome = tokio::time::timeout(Duration::from_secs(3), pool_in_flight)
+            .await
+            .expect("disconnected pooled slow call should unwind promptly")
+            .expect("pooled tool task should not panic");
+        assert!(
+            pool_outcome.is_err(),
+            "disconnecting the pool should fail the interrupted tool call cleanly"
+        );
+    });
+}

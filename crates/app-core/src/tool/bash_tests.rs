@@ -419,10 +419,13 @@ mod bash_client_terminal {
         }
     }
 
-    #[derive(Clone, Copy, Default)]
+    #[derive(Clone, Default)]
     struct Behaviour {
         fail_create: bool,
+        cancel_create: bool,
         never_exit: bool,
+        cancel_wait: bool,
+        kill_gate: Option<Arc<tokio::sync::Notify>>,
     }
 
     fn terminal_ctx(session: &str, working_dir: &Path) -> ToolContext {
@@ -639,12 +642,17 @@ mod bash_client_terminal {
                 let terminal_id = request_params["terminalId"].as_str().map(str::to_string);
                 let answer = match method.as_str() {
                     "terminal/create" => {
-                        if behaviour.fail_create {
+                        if behaviour.fail_create || behaviour.cancel_create {
+                            let (code, message) = if behaviour.cancel_create {
+                                (-32800, "request cancelled")
+                            } else {
+                                (-32000, "terminals are disabled in this client")
+                            };
                             let _ = bridge.complete(
                                 &request_id,
                                 Err(ClientRpcError {
-                                    code: -32000,
-                                    message: "terminals are disabled in this client".to_string(),
+                                    code,
+                                    message: message.to_string(),
                                 }),
                             );
                             continue;
@@ -657,6 +665,10 @@ mod bash_client_terminal {
                     // A client that never exits leaves this request unanswered on
                     // purpose, which is what the tool's own deadline must bound.
                     "terminal/wait_for_exit" if behaviour.never_exit => continue,
+                    "terminal/wait_for_exit" if behaviour.cancel_wait => Err(ClientRpcError {
+                        code: -32800,
+                        message: "request cancelled".to_string(),
+                    }),
                     "terminal/wait_for_exit" => match terminal_id.as_deref().and_then(|id| terminals.get_mut(id)) {
                         Some(terminal) => Ok(terminal.wait().await),
                         None => Err(unknown_terminal()),
@@ -675,6 +687,9 @@ mod bash_client_terminal {
                         None => Err(unknown_terminal()),
                     },
                     "terminal/kill" => {
+                        if let Some(gate) = &behaviour.kill_gate {
+                            gate.notified().await;
+                        }
                         if let Some(terminal) = terminal_id.as_deref().and_then(|id| terminals.get_mut(id)) {
                             terminal.kill();
                         }
@@ -738,6 +753,153 @@ mod bash_client_terminal {
             stdin_rx.try_recv().is_err(),
             "delegation must not ask the daemon side for stdin"
         );
+        harness.finish();
+    }
+
+    #[tokio::test]
+    async fn cancelled_wait_kills_client_terminal_before_releasing() {
+        let session = "bash-client-terminal-cancel-wait";
+        let mut harness = TerminalHarness::new(session, terminal_caps());
+        harness.start_fake_client(Behaviour {
+            cancel_wait: true,
+            ..Behaviour::default()
+        });
+        let (ctx, _stdin_rx) = daemon_ctx(session);
+        let error = BashTool::new()
+            .execute(json!({"command": "sleep 60"}), ctx)
+            .await
+            .expect_err("cancelled wait_for_exit must fail the bash call");
+        assert!(error.to_string().contains("exit"), "{error:#}");
+        assert_eq!(
+            harness.method_names(),
+            "terminal/create, terminal/wait_for_exit, terminal/kill, terminal/release"
+        );
+        harness.finish();
+    }
+
+    #[tokio::test]
+    async fn dropped_client_terminal_call_kills_before_releasing() {
+        let session = "bash-client-terminal-dropped";
+        let mut harness = TerminalHarness::new(session, terminal_caps());
+        harness.start_fake_client(Behaviour {
+            never_exit: true,
+            ..Behaviour::default()
+        });
+        let (ctx, _stdin_rx) = daemon_ctx(session);
+        let call = tokio::spawn(async move { BashTool::new().execute(json!({"command": "sleep 60"}), ctx).await });
+
+        let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !harness.methods().iter().any(|m| m == "terminal/wait_for_exit") {
+            assert!(
+                std::time::Instant::now() < wait_deadline,
+                "terminal/wait_for_exit never sent: {:?}",
+                harness.methods()
+            );
+            harness.recorded.notified().await;
+        }
+        call.abort();
+
+        let release_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !harness.methods().iter().any(|m| m == "terminal/release") {
+            assert!(
+                std::time::Instant::now() < release_deadline,
+                "terminal/release never sent after drop: {:?}",
+                harness.methods()
+            );
+            drop(tokio::time::timeout(std::time::Duration::from_millis(50), harness.recorded.notified()).await);
+        }
+        assert_eq!(
+            harness.method_names(),
+            "terminal/create, terminal/wait_for_exit, terminal/kill, terminal/release"
+        );
+        harness.finish();
+    }
+
+    #[tokio::test]
+    async fn timed_out_client_terminal_kills_once_before_output_and_release() {
+        let session = "bash-client-terminal-timeout";
+        let mut harness = TerminalHarness::new(session, terminal_caps());
+        harness.start_fake_client(Behaviour {
+            never_exit: true,
+            ..Behaviour::default()
+        });
+        let (ctx, _stdin_rx) = daemon_ctx(session);
+        let result = BashTool::new()
+            .execute(json!({"command": "sleep 60", "timeout": 50}), ctx)
+            .await
+            .expect("timeout reports output after kill");
+        assert!(result.output.contains("timed out"), "{}", result.output);
+        assert_eq!(
+            harness.method_names(),
+            "terminal/create, terminal/wait_for_exit, terminal/kill, terminal/output, terminal/release"
+        );
+        harness.finish();
+    }
+
+    #[tokio::test]
+    async fn aborted_cleanup_after_cancelled_wait_still_releases_after_kill() {
+        let session = "bash-client-terminal-abort-mid-cleanup";
+        let kill_gate = Arc::new(tokio::sync::Notify::new());
+        let mut harness = TerminalHarness::new(session, terminal_caps());
+        harness.start_fake_client(Behaviour {
+            cancel_wait: true,
+            kill_gate: Some(Arc::clone(&kill_gate)),
+            ..Behaviour::default()
+        });
+        let (ctx, _stdin_rx) = daemon_ctx(session);
+        let call = tokio::spawn(async move { BashTool::new().execute(json!({"command": "sleep 60"}), ctx).await });
+
+        // Wait until `finish()` has sent `terminal/kill` and is blocked on its reply.
+        let kill_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !harness.methods().iter().any(|m| m == "terminal/kill") {
+            assert!(
+                std::time::Instant::now() < kill_deadline,
+                "terminal/kill never sent: {:?}",
+                harness.methods()
+            );
+            drop(tokio::time::timeout(std::time::Duration::from_millis(50), harness.recorded.notified()).await);
+        }
+
+        // Simulate `Request::Cancel` aborting the turn task mid-cleanup, before
+        // `terminal/kill` replies. Cleanup must keep running and still send `terminal/release`.
+        call.abort();
+        let _ = call.await;
+        kill_gate.notify_one();
+
+        let release_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !harness.methods().iter().any(|m| m == "terminal/release") {
+            assert!(
+                std::time::Instant::now() < release_deadline,
+                "terminal/release leaked after abort during kill: {:?}",
+                harness.methods()
+            );
+            drop(tokio::time::timeout(std::time::Duration::from_millis(50), harness.recorded.notified()).await);
+        }
+        assert_eq!(
+            harness.method_names(),
+            "terminal/create, terminal/wait_for_exit, terminal/kill, terminal/release"
+        );
+        harness.finish();
+    }
+
+    #[tokio::test]
+    async fn cancelled_create_does_not_fall_back_to_local_execution() {
+        let session = "bash-client-terminal-cancel-create";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("must_not_exist");
+        let mut harness = TerminalHarness::new(session, terminal_caps());
+        harness.start_fake_client(Behaviour {
+            cancel_create: true,
+            ..Behaviour::default()
+        });
+        let (ctx, _stdin_rx) = daemon_ctx(session);
+        let err = BashTool::new()
+            .execute(json!({"command": format!("touch '{}'", marker.display())}), ctx)
+            .await
+            .expect_err("cancelled terminal/create must fail instead of falling back locally");
+        assert!(err.to_string().contains("cancelled"), "{err:#}");
+        assert!(!marker.exists(), "cancelled bash command must not execute locally");
+        assert_eq!(harness.method_names(), "terminal/create");
         harness.finish();
     }
 }

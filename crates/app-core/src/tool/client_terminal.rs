@@ -49,15 +49,30 @@ pub(super) struct TerminalOutcome {
     pub timed_out_ms: Option<u64>,
 }
 
+/// JSON-RPC cancellation error code returned when an ACP turn withdraws an open
+/// client request (`session/cancel` or `$/cancel_request`).
+const JSONRPC_REQUEST_CANCELLED: i64 = -32800;
+
+/// Result of asking the ACP client to create a terminal.
+pub(super) enum CreateTerminal {
+    /// The client created a terminal and returned its id.
+    Created(String),
+    /// The turn was cancelled before or during creation; do not fall back to
+    /// running the cancelled command locally.
+    Cancelled(anyhow::Error),
+    /// The client refused or could not create a terminal; the caller may run
+    /// the command locally instead.
+    Unavailable(anyhow::Error),
+}
+
 /// Ask the client to start the command.
 ///
-/// A failure here means the client cannot serve a terminal for this call, and
-/// the caller runs the command locally instead; no release is owed, because no
-/// terminal exists as far as this side knows. A client that answers only after
-/// the deadline below leaves its terminal id with no waiter, so the answer is
-/// reported as unknown and dropping that terminal is the client's job: the
-/// command may then have run twice, once in the client and once locally.
-pub(super) async fn create(bridge: &ClientBridge, request: &TerminalRequest<'_>) -> Result<String> {
+/// An unavailability failure means the client cannot serve a terminal for this
+/// call, and the caller runs the command locally instead; no release is owed,
+/// because no terminal exists as far as this side knows. A cancellation
+/// (`-32800`) surfaces directly so a cancelled turn never falls back to local
+/// execution.
+pub(super) async fn create(bridge: &ClientBridge, request: &TerminalRequest<'_>) -> CreateTerminal {
     let env: Vec<Value> = request
         .env
         .iter()
@@ -74,14 +89,31 @@ pub(super) async fn create(bridge: &ClientBridge, request: &TerminalRequest<'_>)
         // relative one and resolve it against the daemon's own directory.
         params["cwd"] = json!(absolute(cwd));
     }
-    let answer = bridge
-        .call("terminal/create", params, request.tool_call_id.clone(), CONTROL_TIMEOUT)
-        .await?;
-    answer
-        .get("terminalId")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .ok_or_else(|| anyhow!("the ACP client answered terminal/create without a terminalId: {answer}"))
+    let (request_id, answer) = match bridge
+        .call_answer("terminal/create", params, request.tool_call_id.clone(), CONTROL_TIMEOUT)
+        .await
+    {
+        Ok(reply) => reply,
+        Err(error) => return CreateTerminal::Unavailable(error),
+    };
+    match answer {
+        Ok(value) => match value.get("terminalId").and_then(Value::as_str).map(str::to_string) {
+            Some(terminal_id) => CreateTerminal::Created(terminal_id),
+            None => CreateTerminal::Unavailable(anyhow!(
+                "the ACP client answered terminal/create without a terminalId: {value}"
+            )),
+        },
+        Err(error) if error.code == JSONRPC_REQUEST_CANCELLED => CreateTerminal::Cancelled(anyhow!(
+            "client request `{request_id}` cancelled ({}): {}",
+            error.code,
+            error.message
+        )),
+        Err(error) => CreateTerminal::Unavailable(anyhow!(
+            "client request `{request_id}` failed with error {}: {}",
+            error.code,
+            error.message
+        )),
+    }
 }
 
 fn absolute(path: &Path) -> std::path::PathBuf {
@@ -94,9 +126,9 @@ pub(super) async fn run(
     terminal_id: String,
     request: &TerminalRequest<'_>,
 ) -> Result<TerminalOutcome> {
-    let release = ReleaseOnDrop::arm(Arc::clone(&bridge), terminal_id.clone());
-    let outcome = wait_and_collect(&bridge, &terminal_id, request).await;
-    release.release().await;
+    let mut release = ReleaseOnDrop::arm(Arc::clone(&bridge), terminal_id.clone());
+    let outcome = wait_and_collect(&bridge, &terminal_id, request, &mut release).await;
+    release.finish().await;
     outcome
 }
 
@@ -104,6 +136,7 @@ async fn wait_and_collect(
     bridge: &ClientBridge,
     terminal_id: &str,
     request: &TerminalRequest<'_>,
+    release: &mut ReleaseOnDrop,
 ) -> Result<TerminalOutcome> {
     // The answer deadline is longer than the command's so that the command's own
     // deadline below is what decides a timeout; a client answering a moment
@@ -121,6 +154,7 @@ async fn wait_and_collect(
 
     match waited {
         Ok(Ok(value)) => {
+            release.mark_stopped();
             let exit = ExitStatus::from_value(&value);
             collect(bridge, terminal_id, Some(exit), None).await
         }
@@ -128,14 +162,18 @@ async fn wait_and_collect(
         Err(_) => {
             // Outlived the deadline: kill first, then read what it managed to
             // print, so the model sees why it hung instead of only that it did.
-            let _ = bridge
+            if let Err(error) = bridge
                 .call(
                     "terminal/kill",
                     json!({"terminalId": terminal_id}),
                     None,
                     CONTROL_TIMEOUT,
                 )
-                .await;
+                .await
+            {
+                crate::logging::debug(&format!("[bash] ACP client terminal/kill on timeout failed: {error:#}"));
+            }
+            release.mark_stopped();
             match collect(bridge, terminal_id, None, Some(request.timeout_ms)).await {
                 Ok(outcome) => Ok(outcome),
                 Err(error) => {
@@ -204,10 +242,13 @@ impl ExitStatus {
 }
 
 /// Hands the terminal back exactly once: inline on the normal path, from a
-/// detached task when the future is dropped by a cancelled turn.
+/// detached task when the future is dropped by a cancelled turn. When the
+/// command has not yet exited or been killed, `terminal/kill` precedes
+/// `terminal/release` so strict ACP clients never release a running terminal.
 struct ReleaseOnDrop {
     bridge: Arc<ClientBridge>,
     terminal_id: String,
+    needs_kill: bool,
     armed: bool,
 }
 
@@ -216,45 +257,76 @@ impl ReleaseOnDrop {
         Self {
             bridge,
             terminal_id,
+            needs_kill: true,
             armed: true,
         }
     }
 
-    async fn release(mut self) {
+    fn mark_stopped(&mut self) {
+        self.needs_kill = false;
+    }
+
+    fn spawn_cleanup(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        if !self.armed {
+            return None;
+        }
         self.armed = false;
-        let _ = self
-            .bridge
-            .call(
-                "terminal/release",
-                json!({"terminalId": self.terminal_id}),
-                None,
-                CONTROL_TIMEOUT,
-            )
-            .await;
+        // Without a runtime the process is shutting down and the client
+        // connection goes with it, so there is nobody left to release to.
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return None;
+        };
+        let bridge = Arc::clone(&self.bridge);
+        let terminal_id = std::mem::take(&mut self.terminal_id);
+        let needs_kill = self.needs_kill;
+        Some(handle.spawn(async move {
+            cleanup_terminal(&bridge, &terminal_id, needs_kill).await;
+        }))
+    }
+
+    async fn finish(mut self) {
+        // Spawn cleanup before awaiting its JoinHandle so dropping `finish()`
+        // mid-cleanup (e.g. a cancelled turn aborting the tool future while
+        // `terminal/kill` is in flight) detaches the task instead of skipping
+        // `terminal/release`.
+        if let Some(task) = self.spawn_cleanup()
+            && let Err(error) = task.await
+        {
+            crate::logging::debug(&format!("[bash] ACP client terminal cleanup task failed: {error}"));
+        }
     }
 }
 
 impl Drop for ReleaseOnDrop {
     fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        // Without a runtime the process is shutting down and the client
-        // connection goes with it, so there is nobody left to release to.
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        let bridge = Arc::clone(&self.bridge);
-        let terminal_id = std::mem::take(&mut self.terminal_id);
-        handle.spawn(async move {
-            let _ = bridge
-                .call(
-                    "terminal/release",
-                    json!({"terminalId": terminal_id}),
-                    None,
-                    CONTROL_TIMEOUT,
-                )
-                .await;
-        });
+        drop(self.spawn_cleanup());
+    }
+}
+
+async fn cleanup_terminal(bridge: &ClientBridge, terminal_id: &str, kill_first: bool) {
+    if kill_first
+        && let Err(error) = bridge
+            .call(
+                "terminal/kill",
+                json!({"terminalId": terminal_id}),
+                None,
+                CONTROL_TIMEOUT,
+            )
+            .await
+    {
+        crate::logging::debug(&format!(
+            "[bash] ACP client terminal/kill before release failed: {error:#}"
+        ));
+    }
+    if let Err(error) = bridge
+        .call(
+            "terminal/release",
+            json!({"terminalId": terminal_id}),
+            None,
+            CONTROL_TIMEOUT,
+        )
+        .await
+    {
+        crate::logging::debug(&format!("[bash] ACP client terminal/release failed: {error:#}"));
     }
 }
