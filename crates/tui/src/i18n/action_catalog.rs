@@ -415,9 +415,112 @@ pub(crate) fn localize_command_failure<'a>(lang: Language, message: &'a str) -> 
         return std::borrow::Cow::Borrowed(message);
     };
     match rest {
-        Some(rest) => std::borrow::Cow::Owned(format!("{translated}: {rest}")),
+        Some(rest) => {
+            let localized_rest = localize_command_failure_detail(lang, rest);
+            std::borrow::Cow::Owned(format!("{translated}: {localized_rest}"))
+        }
         None => std::borrow::Cow::Borrowed(translated),
     }
+}
+
+fn localize_command_failure_detail<'a>(lang: Language, detail: &'a str) -> std::borrow::Cow<'a, str> {
+    use Language as L;
+    let fixed = match (lang, detail) {
+        (L::Ko, "a turn is running, so there is no failed turn to continue") => {
+            Some("턴이 실행 중이므로 이어서 실행할 실패한 턴이 없습니다")
+        }
+        (L::Jp, "a turn is running, so there is no failed turn to continue") => {
+            Some("ターンを実行中のため再開できる失敗ターンはありません")
+        }
+        (L::Zh, "a turn is running, so there is no failed turn to continue") => {
+            Some("当前有正在运行的回合，没有可继续的失败回合")
+        }
+        (L::Es, "a turn is running, so there is no failed turn to continue") => {
+            Some("hay un turno en curso, por lo que no hay ningún turno fallido para continuar")
+        }
+        (L::Ko, "nothing has failed in this session; there is no turn to continue") => {
+            Some("이 세션에서 실패한 턴이 없어 이어서 실행할 수 없습니다")
+        }
+        (L::Jp, "nothing has failed in this session; there is no turn to continue") => {
+            Some("このセッションでは失敗したターンがなく再開できません")
+        }
+        (L::Zh, "nothing has failed in this session; there is no turn to continue") => {
+            Some("此会话中没有失败的回合，无可继续执行")
+        }
+        (L::Es, "nothing has failed in this session; there is no turn to continue") => {
+            Some("nada ha fallado en esta sesión; no hay ningún turno para continuar")
+        }
+        (L::Ko, "that run has not stopped, so there is nothing to retry") => {
+            Some("해당 실행이 아직 끝나지 않아 재시도할 내용이 없습니다")
+        }
+        (L::Jp, "that run has not stopped, so there is nothing to retry") => {
+            Some("その実行はまだ終了していないため再試行できません")
+        }
+        (L::Zh, "that run has not stopped, so there is nothing to retry") => Some("该次运行尚未停止，没有可重试的内容"),
+        (L::Es, "that run has not stopped, so there is nothing to retry") => {
+            Some("esa ejecución no se ha detenido, por lo que no hay nada que reintentar")
+        }
+        (L::Ko, "the run named is not current in this session; nothing was started") => {
+            Some("지정한 실행이 이 세션의 최신 실행이 아닙니다. 새로 시작하지 않았습니다")
+        }
+        (L::Jp, "the run named is not current in this session; nothing was started") => {
+            Some("指定された実行はこのセッションの最新ではありません。開始しませんでした")
+        }
+        (L::Zh, "the run named is not current in this session; nothing was started") => {
+            Some("指定的运行不是当前会话的最新运行；未启动新回合")
+        }
+        (L::Es, "the run named is not current in this session; nothing was started") => {
+            Some("la ejecución indicada no es la actual en esta sesión; no se inició nada")
+        }
+        _ => None,
+    };
+    if let Some(text) = fixed {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    if let Some(current) = detail
+        .strip_prefix("the run named is no longer current (`")
+        .and_then(|s| s.strip_suffix("` is), so that work has moved on; nothing was started"))
+    {
+        let formatted = match lang {
+            L::En => return std::borrow::Cow::Borrowed(detail),
+            L::Ko => {
+                format!(
+                    "지정한 실행은 더 이상 최신이 아니며(현재 실행: `{current}`) 작업이 이미 진행되었습니다. 새로 시작하지 않았습니다"
+                )
+            }
+            L::Jp => {
+                format!(
+                    "指定された実行は最新ではないため（現在: `{current}`）作業は先に進んでいます。開始しませんでした"
+                )
+            }
+            L::Zh => format!("指定的运行已不再是最新（当前为 `{current}`），任务已继续推进；未启动新回合"),
+            L::Es => {
+                format!(
+                    "la ejecución indicada ya no es la actual (la actual es `{current}`), así que el trabajo ha avanzado; no se inició nada"
+                )
+            }
+        };
+        return std::borrow::Cow::Owned(formatted);
+    }
+    if let Some(cause) = detail
+        .strip_prefix("the last turn ended as `")
+        .or_else(|| detail.strip_prefix("that run ended as `"))
+        .and_then(|s| s.strip_suffix("`, which retrying would not change; nothing was started"))
+    {
+        let formatted = match lang {
+            L::En => return std::borrow::Cow::Borrowed(detail),
+            L::Ko => {
+                format!("마지막 턴이 `{cause}` 상태로 끝나 재시도해도 달라지지 않습니다. 새로 시작하지 않았습니다")
+            }
+            L::Jp => format!("前回のターンは `{cause}` で終了しており再試行しても変わりません。開始しませんでした"),
+            L::Zh => format!("上一回合以 `{cause}` 结束，重试不会改变结果；未启动新回合"),
+            L::Es => {
+                format!("el último turno terminó como `{cause}`, lo cual reintentar no cambiaría; no se inició nada")
+            }
+        };
+        return std::borrow::Cow::Owned(formatted);
+    }
+    std::borrow::Cow::Borrowed(detail)
 }
 
 fn translate_command_failure_prefix(lang: Language, prefix: &str) -> Option<&'static str> {
@@ -643,6 +746,41 @@ mod command_failure_i18n_tests {
         assert_eq!(
             localize_command_failure(Language::Ko, "custom error: keep verbatim"),
             "custom error: keep verbatim"
+        );
+        assert_eq!(
+            localize_command_failure(
+                Language::Ko,
+                "could not continue the failed turn: the last turn ended as `user_cancelled`, which retrying would not change; nothing was started",
+            ),
+            "실패한 턴을 이어갈 수 없습니다: 마지막 턴이 `user_cancelled` 상태로 끝나 재시도해도 달라지지 않습니다. 새로 시작하지 않았습니다"
+        );
+        assert_eq!(
+            localize_command_failure(
+                Language::Ko,
+                "could not continue the failed turn: that run ended as `completed`, which retrying would not change; nothing was started",
+            ),
+            "실패한 턴을 이어갈 수 없습니다: 마지막 턴이 `completed` 상태로 끝나 재시도해도 달라지지 않습니다. 새로 시작하지 않았습니다"
+        );
+        assert_eq!(
+            localize_command_failure(
+                Language::Ko,
+                "could not continue the failed turn: that run has not stopped, so there is nothing to retry",
+            ),
+            "실패한 턴을 이어갈 수 없습니다: 해당 실행이 아직 끝나지 않아 재시도할 내용이 없습니다"
+        );
+        assert_eq!(
+            localize_command_failure(
+                Language::Ko,
+                "could not continue the failed turn: the run named is no longer current (`run_2` is), so that work has moved on; nothing was started",
+            ),
+            "실패한 턴을 이어갈 수 없습니다: 지정한 실행은 더 이상 최신이 아니며(현재 실행: `run_2`) 작업이 이미 진행되었습니다. 새로 시작하지 않았습니다"
+        );
+        assert_eq!(
+            localize_command_failure(
+                Language::En,
+                "could not continue the failed turn: the last turn ended as `user_cancelled`, which retrying would not change; nothing was started",
+            ),
+            "could not continue the failed turn: the last turn ended as `user_cancelled`, which retrying would not change; nothing was started"
         );
     }
 }

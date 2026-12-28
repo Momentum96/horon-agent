@@ -976,4 +976,145 @@ mod tests {
             "daemon tab `/` must show search input without bogus no-match text:\n{text}"
         );
     }
+
+    #[test]
+    fn daemon_tab_aligns_cjk_labels_by_display_width_preserves_narrow_values_and_localizes_reasons() {
+        use crate::settings::{DaemonRow, DaemonSettings};
+        use horon_agent_sdk::api::SettingSource;
+
+        let mut overlay = SettingsOverlay::new(std::path::PathBuf::from("/nonexistent"));
+        overlay.set_language(Language::Ko, Language::Ko);
+        assert!(overlay.select_tab("Daemon"));
+        overlay.set_daemon(DaemonSettings::Loaded(vec![
+            DaemonRow {
+                key: "a".to_string(),
+                label: "ASCII label".to_string(),
+                value: "VAL1".to_string(),
+                source: SettingSource::Default,
+                origin: None,
+            },
+            DaemonRow {
+                key: "b".to_string(),
+                label: "한국어 설정 이름".to_string(),
+                value: "VAL2".to_string(),
+                source: SettingSource::Default,
+                origin: None,
+            },
+            DaemonRow {
+                key: "c".to_string(),
+                label: "Stream idle timeout (seconds)".to_string(),
+                value: "\x1b[31m240\x1b[0m".to_string(),
+                source: SettingSource::File,
+                origin: Some("\x1b[32mconfig.toml\x1b[0m".to_string()),
+            },
+            DaemonRow {
+                key: "d".to_string(),
+                label: "Provider".to_string(),
+                value: "anthropic-compatible".to_string(),
+                source: SettingSource::Default,
+                origin: None,
+            },
+        ]));
+
+        let theme = Theme::default();
+        let symbols = SymbolPreset::Unicode.symbols();
+
+        // At wide 90x16, VAL1 and VAL2 must start at the exact same terminal column.
+        let mut wide = Terminal::new(TestBackend::new(90, 16)).expect("wide terminal");
+        wide.draw(|frame| {
+            let _ = draw(frame, frame.area(), &overlay, &theme, symbols);
+        })
+        .expect("draw wide");
+        let buf = wide.backend().buffer();
+        let find_col = |needle: &str| -> u16 {
+            for y in 0..16 {
+                let mut x = 0u16;
+                while x < 90 {
+                    let mut got = String::new();
+                    let mut cx = x;
+                    while cx < 90 && got.len() < needle.len() {
+                        let sym = buf[(cx, y)].symbol();
+                        got.push_str(sym);
+                        cx = cx.saturating_add(u16::try_from(UnicodeWidthStr::width(sym).max(1)).unwrap_or(1));
+                    }
+                    if got == needle {
+                        return x;
+                    }
+                    x += 1;
+                }
+            }
+            panic!("could not locate `{needle}` in wide daemon tab");
+        };
+        assert_eq!(
+            find_col("VAL1"),
+            find_col("VAL2"),
+            "CJK daemon label must align its value column by terminal display width"
+        );
+        let wide_text: String = (0..16)
+            .map(|y| (0..90).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            wide_text.contains("config.toml") && !wide_text.contains("[32m"),
+            "daemon source origin leaked ANSI escapes:\n{wide_text}"
+        );
+
+        // At narrow 34x12, both short/long labels and long values stay readable.
+        let mut narrow = Terminal::new(TestBackend::new(34, 12)).expect("narrow terminal");
+        narrow
+            .draw(|frame| {
+                let _ = draw(frame, frame.area(), &overlay, &theme, symbols);
+            })
+            .expect("draw narrow");
+        let narrow_buf = narrow.backend().buffer();
+        let narrow_text: String = (0..12)
+            .map(|y| (0..34).map(|x| narrow_buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            narrow_text.contains("VAL1")
+                && narrow_text.contains("VAL2")
+                && narrow_text.contains("240")
+                && narrow_text.contains("anthropic-compat"),
+            "narrow daemon tab hid values behind label padding:\n{narrow_text}"
+        );
+        assert!(
+            !narrow_text.contains("[31m") && !narrow_text.contains("[0m"),
+            "daemon value leaked ANSI escapes:\n{narrow_text}"
+        );
+
+        // Even at ultra-narrow 16-col inner width, values stay visible instead of disappearing behind long labels.
+        let tiny_rows = daemon_lines(&overlay, &theme, &symbols, 16)
+            .iter()
+            .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            tiny_rows.contains("240"),
+            "ultra-narrow daemon tab hid value behind untruncated label:\n{tiny_rows}"
+        );
+
+        // Standard disconnected / unavailable daemon reasons localize in Korean and wrap on narrow panes.
+        overlay.set_daemon(DaemonSettings::Failed("the connection is closed".to_string()));
+        assert_eq!(daemon_footer_text(&overlay), "연결이 닫혀 있습니다");
+        overlay.set_daemon(DaemonSettings::Unavailable(
+            "the daemon does not report daemon settings".to_string(),
+        ));
+        assert_eq!(daemon_footer_text(&overlay), "이 데몬은 설정 보고를 지원하지 않습니다");
+        let mut unavail = Terminal::new(TestBackend::new(26, 12)).expect("unavail terminal");
+        unavail
+            .draw(|frame| {
+                let _ = draw(frame, frame.area(), &overlay, &theme, symbols);
+            })
+            .expect("draw unavail");
+        let unavail_buf = unavail.backend().buffer();
+        let unavail_text: String = (0..12)
+            .map(|y| (0..26).map(|x| unavail_buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            unavail_text.replace(['\n', ' ', '│'], "").contains("지원하지않습니다"),
+            "narrow daemon notice clipped instead of wrapping:\n{unavail_text}"
+        );
+    }
 }
