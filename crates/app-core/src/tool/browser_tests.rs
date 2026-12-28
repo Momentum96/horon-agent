@@ -40,6 +40,13 @@ fn an_address_is_what_a_person_means() {
     }
     for wrong in [
         "",
+        "http://",
+        "https://",
+        "http://bad host/",
+        "HTTP://bad host/",
+        "bad host/path",
+        "example.com:99999",
+        "[::1",
         "javascript:alert(1)",
         "data:text/html,x",
         "chrome://settings",

@@ -38,6 +38,27 @@ impl App {
         typing
     }
 
+    /// Drop the single oldest non-failover `ask` prompt once one `ask` tool
+    /// finishes (for example because another attached client answered it),
+    /// leaving any later queued `ask` prompts intact.
+    pub(crate) fn dismiss_answered_asks(&mut self) {
+        if self.locally_answered_asks > 0 {
+            self.locally_answered_asks -= 1;
+            return;
+        }
+        if matches!(&self.prompt, Some(Prompt::Ask(ask)) if !ask.is_failover()) {
+            self.take_prompt();
+            return;
+        }
+        if let Some(index) = self
+            .waiting_prompts
+            .iter()
+            .position(|prompt| matches!(prompt, Prompt::Ask(ask) if !ask.is_failover()))
+        {
+            self.waiting_prompts.remove(index);
+        }
+    }
+
     /// Drop the questions a turn was parked on.
     ///
     /// The `ask` tool waits on the connection for as long as its turn runs, so a
@@ -45,6 +66,7 @@ impl App {
     /// already stopped waiting. Approvals are different and are left alone —
     /// their request stays queued with its own deadline.
     pub(crate) fn withdraw_asks(&mut self, reason: &str) {
+        self.locally_answered_asks = 0;
         let mut withdrawn = 0;
         if matches!(self.prompt, Some(Prompt::Ask(_))) {
             self.prompt = None;
@@ -177,6 +199,7 @@ impl App {
     /// waiting call behind it, and answering it would be a claim about a run
     /// that no longer exists. The queue goes with it for the same reason.
     pub(crate) fn withdraw_prompts(&mut self, reason: &str) {
+        self.locally_answered_asks = 0;
         if self.prompt.is_none() && self.waiting_prompts.is_empty() {
             return;
         }

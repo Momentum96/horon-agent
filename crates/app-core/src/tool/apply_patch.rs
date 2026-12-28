@@ -105,17 +105,25 @@ impl Tool for ApplyPatchTool {
         }
         let hunks = parse_apply_patch(&params.patch_text)?;
 
-        // A generated file is regenerated from its source, so editing or
-        // deleting one loses the change. Refuse the whole patch before anything
-        // is written; `apply_patch` is atomic anyway.
+        // A generated file is regenerated from its source, so editing,
+        // overwriting, or deleting one loses the change. Refuse the whole patch
+        // before anything is written; `apply_patch` is atomic anyway.
         for hunk in &hunks {
-            let path = match hunk {
-                PatchHunk::UpdateFile { path, .. } | PatchHunk::DeleteFile { path } => path,
-                PatchHunk::AddFile { .. } => continue,
+            let paths: Vec<(&str, bool)> = match hunk {
+                PatchHunk::UpdateFile { path, move_to, .. } => std::iter::once((path.as_str(), false))
+                    .chain(move_to.as_deref().map(|dest| (dest, false)))
+                    .collect(),
+                PatchHunk::DeleteFile { path } => vec![(path.as_str(), false)],
+                PatchHunk::AddFile { path, .. } => vec![(path.as_str(), true)],
             };
-            let resolved = ctx.resolve_path(Path::new(path));
-            if let Some(refusal) = super::generated_guard::refusal(&resolved, path) {
-                anyhow::bail!(refusal);
+            for (path, only_if_existing) in paths {
+                let resolved = ctx.resolve_path(Path::new(path));
+                if only_if_existing && !resolved.exists() {
+                    continue;
+                }
+                if let Some(refusal) = super::generated_guard::refusal(&resolved, path) {
+                    anyhow::bail!(refusal);
+                }
             }
         }
 
@@ -168,10 +176,23 @@ impl Tool for ApplyPatchTool {
         let mut planned: HashMap<PathBuf, Option<String>> = HashMap::new();
         let mut computed: Vec<Option<(String, String)>> = Vec::with_capacity(hunks.len());
         let mut failures = Vec::new();
+        let non_regular_local_destination =
+            |resolved: &Path, planned: &HashMap<PathBuf, Option<String>>| -> Option<&'static str> {
+                if live.get(resolved).is_some_and(|entry| entry.uses_client) {
+                    return None;
+                }
+                super::patch::non_regular_local_destination(resolved, |p| matches!(planned.get(p), Some(None)))
+            };
+
         for hunk in &hunks {
             match hunk {
                 PatchHunk::AddFile { path, contents } => {
-                    planned.insert(ctx.resolve_path(Path::new(path)), Some(contents.clone()));
+                    let resolved = ctx.resolve_path(Path::new(path));
+                    if let Some(reason) = non_regular_local_destination(&resolved, &planned) {
+                        failures.push(format!("✗ {path}: {reason}"));
+                    } else {
+                        planned.insert(resolved, Some(contents.clone()));
+                    }
                     computed.push(None);
                 }
                 PatchHunk::DeleteFile { path } => {
@@ -180,6 +201,10 @@ impl Tool for ApplyPatchTool {
                         failures.push(refusal);
                     } else if !planned_exists(&planned, &live, &resolved) {
                         failures.push(format!("✗ {path}: file does not exist"));
+                    } else if !matches!(planned.get(&resolved), Some(Some(_)))
+                        && std::fs::symlink_metadata(&resolved).is_ok_and(|meta| meta.is_dir())
+                    {
+                        failures.push(format!("✗ {path}: cannot delete directory"));
                     } else {
                         planned.insert(resolved, None);
                     }
@@ -196,18 +221,26 @@ impl Tool for ApplyPatchTool {
                         },
                     };
                     match original.and_then(|old| compute_update(&old, &resolved, chunks).map(|new| (old, new))) {
-                        Ok((old, new)) => {
-                            match move_to {
-                                Some(dest) => {
-                                    planned.insert(resolved, None);
-                                    planned.insert(ctx.resolve_path(Path::new(dest)), Some(new.clone()));
-                                }
-                                None => {
+                        Ok((old, new)) => match move_to {
+                            Some(dest) => {
+                                let dest_resolved = ctx.resolve_path(Path::new(dest));
+                                if same_local_target(&resolved, &dest_resolved) {
                                     planned.insert(resolved, Some(new.clone()));
+                                    computed.push(Some((old, new)));
+                                } else if let Some(reason) = non_regular_local_destination(&dest_resolved, &planned) {
+                                    failures.push(format!("✗ {dest}: {reason}"));
+                                    computed.push(None);
+                                } else {
+                                    planned.insert(resolved, None);
+                                    planned.insert(dest_resolved, Some(new.clone()));
+                                    computed.push(Some((old, new)));
                                 }
                             }
-                            computed.push(Some((old, new)));
-                        }
+                            None => {
+                                planned.insert(resolved, Some(new.clone()));
+                                computed.push(Some((old, new)));
+                            }
+                        },
                         Err(error) => {
                             failures.push(format!("✗ {path}: {error}"));
                             computed.push(None);
@@ -320,7 +353,9 @@ impl Tool for ApplyPatchTool {
                         .take()
                         .ok_or_else(|| anyhow::anyhow!("the preflight computed no content for this update"))?;
                     let diff = generate_diff_summary(&old_contents, &new_contents);
-                    if let Some(dest) = move_to {
+                    if let Some(dest) = move_to
+                        && !same_local_target(&resolved, &ctx.resolve_path(Path::new(dest)))
+                    {
                         let dest_resolved = ctx.resolve_path(Path::new(dest));
                         let dest_existed = live
                             .get(&dest_resolved)
@@ -679,6 +714,10 @@ async fn undo_before_for_local(
         Some(None) => super::undo::ABSENT,
         None => super::undo::capture(path).await,
     }
+}
+
+fn same_local_target(a: &Path, b: &Path) -> bool {
+    a == b || super::patch::identity_path(a) == super::patch::identity_path(b)
 }
 
 /// Whether `path` exists once the hunks planned so far have run.
