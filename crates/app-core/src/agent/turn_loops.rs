@@ -461,8 +461,8 @@ impl Agent {
         self.current_turn_system_reminder = None;
         match outcome {
             Ok(result) => {
-                self.settle_soft_interrupt_turn(&mut in_flight, result.is_ok() && !self.is_graceful_shutdown())
-                    .await;
+                let apply = result.is_ok() && !self.is_graceful_shutdown();
+                self.settle_soft_interrupt_turn(&mut in_flight, apply).await;
                 self.settle_turn_outcome(result.is_err());
                 // The run id and cause are captured from the turn that just
                 // ended, so a late stop can never describe a newer run.
