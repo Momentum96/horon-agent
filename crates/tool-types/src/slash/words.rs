@@ -14,7 +14,7 @@
 /// An argument written `<name>` is required, so taking the word leaves a space
 /// for it; one written `[name]` may be left out, so the word is sent as it is.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Word {
+pub struct Word {
     pub name: &'static str,
     pub does: &'static str,
     pub takes: Option<&'static str>,
@@ -60,7 +60,7 @@ const fn alias_taking(name: &'static str, same_as: &'static str, takes: &'static
 }
 
 /// The words `command` takes, or `None` for a command with no fixed words.
-pub(super) fn subcommands(command: &str) -> Option<&'static [Word]> {
+pub fn subcommands(command: &str) -> Option<&'static [Word]> {
     // `boolean_action` in the server: the switches and `/memory` share it.
     const SWITCH: &[Word] = &[
         word("status", "show whether it is on"),
@@ -87,8 +87,16 @@ pub(super) fn subcommands(command: &str) -> Option<&'static [Word]> {
                     word("rebuild", "rebuild backend memory summary"),
                     word("clear", "clear active backend memory scope"),
                     word("reset", "reset active backend memory scope"),
-                    taking("mm", "manage Hindsight mental models", "<subcommand>"),
-                    taking("backend", "show or switch memory backend", "[backend]"),
+                    taking(
+                        "mm",
+                        "manage Hindsight mental models",
+                        "<list|show|refresh|history|seed|delete|reload>",
+                    ),
+                    taking(
+                        "backend",
+                        "show or switch memory backend",
+                        "[off|sharpshooter|mnemopi|local|hindsight|wiki]",
+                    ),
                     word("status", "show the memory status"),
                     word("on", "turn memory on for this session"),
                     word("off", "turn memory off and drop pending notes"),
@@ -108,7 +116,7 @@ pub(super) fn subcommands(command: &str) -> Option<&'static [Word]> {
                     word("off", "leave plan mode"),
                     word("review", "review the submitted plan"),
                     word("approve", "approve the submitted plan"),
-                    word("reject", "reject the submitted plan"),
+                    taking("reject", "reject the submitted plan", "[reason]"),
                     alias("show", "status"),
                     alias("enable", "on"),
                     alias("disable", "off"),
@@ -225,7 +233,11 @@ pub(super) fn subcommands(command: &str) -> Option<&'static [Word]> {
                         "<name|all> <model|effort> <value>",
                     ),
                     taking("create", "create a role from a description", "<name> <description>"),
-                    taking("edit", "change one field of a role", "<name> <field> <value>"),
+                    taking(
+                        "edit",
+                        "change one field of a role",
+                        "<name> <description|prompt|tools|model|effort> <value>",
+                    ),
                     taking("rename", "rename a custom role", "<old> <new>"),
                     taking("delete", "delete a custom role", "<name>"),
                     taking("reset", "restore a built-in role", "<name>"),
@@ -286,6 +298,7 @@ pub(super) fn subcommands(command: &str) -> Option<&'static [Word]> {
                     word("auto", "use device timezone (fallback UTC)"),
                     word("status", "show active timezone and source"),
                     word("reset", "reset to device timezone (auto)"),
+                    taking("session", "change it in this session only", "<auto|clear|zone>"),
                     word("UTC", "Coordinated Universal Time"),
                     word("Asia/Seoul", "Korea Standard Time"),
                     word("Asia/Tokyo", "Japan Standard Time"),
@@ -315,6 +328,41 @@ pub(super) fn subcommands(command: &str) -> Option<&'static [Word]> {
                     word("review", "show the run's review"),
                     word("cancel", "stop the run"),
                     word("help", "show how to start a run"),
+                ]
+            }
+        }
+        "persona" => {
+            const {
+                &[
+                    word("status", "show the persona in force"),
+                    word("list", "list the personas"),
+                    taking("show", "show one persona", "[persona]"),
+                    taking("use", "make a persona the default", "<persona>"),
+                    taking("session", "use a persona in this session only", "<persona|reset>"),
+                    word("reset", "go back to the built-in persona"),
+                    taking("new", "create a persona", "<persona>"),
+                    taking("set", "change one field of a persona", "<persona> <key> [value]"),
+                    taking("delete", "delete a persona", "<persona>"),
+                    taking("validate", "check a persona file", "<persona>"),
+                ]
+            }
+        }
+        "irc" => {
+            const {
+                &[
+                    word("status", "show the IRC state of this session"),
+                    word("peers", "list the peers"),
+                    taking("allow", "let a peer message this session", "<peer|--workspace|--all>"),
+                    taking("deny", "block a peer", "<peer>"),
+                    taking("revoke", "withdraw a permission", "<peer|--workspace|--all>"),
+                    taking(
+                        "policy",
+                        "set the policy for outside peers",
+                        "<ask|allow|deny|confirm|default>",
+                    ),
+                    alias("show", "status"),
+                    alias("list", "peers"),
+                    alias_taking("block", "deny", "<peer>"),
                 ]
             }
         }

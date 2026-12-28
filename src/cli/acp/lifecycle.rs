@@ -446,7 +446,7 @@ impl AcpRuntime {
                 let mut result = json!({ "sessionId": session_id });
                 insert_session_configuration(&mut result, &state, mode);
                 self.write_result(id, result).await?;
-                self.write_available_commands(&session_id).await
+                self.announce_commands(&session).await
             }
             Err(error) => self.write_rpc_error(id, error).await,
         }
@@ -572,7 +572,10 @@ impl AcpRuntime {
         let state = session.ui_state.lock().await.clone();
         let mode = *session.mode.lock().await;
         insert_session_configuration_v2(result, &state, mode);
-        insert_available_commands_v2(result, &acp_available_commands());
+        if self.is_tern_client() {
+            self.load_session_commands(session).await;
+        }
+        insert_available_commands_v2(result, &self.session_commands(session).await);
     }
 
     /// The current title and last activity of the session, from the session
@@ -730,7 +733,7 @@ impl AcpRuntime {
         let mut result = json!({});
         insert_session_configuration(&mut result, &state, mode);
         self.write_result(id, result).await?;
-        self.write_available_commands(&session_id).await
+        self.announce_commands(&session).await
     }
 
     /// `session/load` or `session/resume` of a session already active on this

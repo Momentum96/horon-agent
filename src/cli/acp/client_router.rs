@@ -140,8 +140,30 @@ impl ClientCalls {
         CallOpen::Asked
     }
 
+    /// Track `key` for an adapter-local call (such as a Tern slash command
+    /// elicitation) without clearing or being blocked by a previous daemon
+    /// turn's `cancelled_turn` flag.
+    pub(super) fn open_local(&self, key: &str, client_call_id: Value, method: &str) {
+        self.lock().open.insert(
+            key.to_string(),
+            OpenClientCall {
+                client_call_id,
+                method: method.to_string(),
+            },
+        );
+    }
+
     fn close(&self, key: &str) {
         self.lock().open.remove(key);
+    }
+
+    /// Withdraw and remove one open client call by key (for example a local
+    /// slash command's elicitation whose prompt was cancelled).
+    pub(super) async fn cancel_key(&self, peer: &RpcPeer, key: &str) {
+        let id = self.lock().open.remove(key).map(|call| call.client_call_id);
+        if let Some(id) = id {
+            peer.cancel_outbound(&id).await;
+        }
     }
 
     /// The turn was cancelled: withdraw every open call except terminal
@@ -328,6 +350,24 @@ impl AcpSideChannel {
 }
 
 impl AcpRuntime {
+    /// Ask the client something for a command this adapter runs itself.
+    pub(super) async fn call_client(
+        &self,
+        session: &DaemonSession,
+        key: &str,
+        method: &str,
+        params: Value,
+    ) -> std::result::Result<Value, RpcError> {
+        let call = self.peer.begin_call();
+        session.client_calls.open_local(key, call.id.clone(), method);
+        let result = self
+            .peer
+            .finish_call_within(call, method, params, self.call_bounds.for_method(method))
+            .await;
+        session.client_calls.close(key);
+        result
+    }
+
     pub(super) async fn write_local_update(
         &self,
         session_id: &str,

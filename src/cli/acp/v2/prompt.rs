@@ -9,7 +9,8 @@
 //! -32800. After insertion it is never answered with an error; how its turn
 //! ends is the idle `state_update`.
 
-use super::super::prompt::{PromptRunGuard, parse_prompt};
+use super::super::prompt::{PromptCommand, PromptRunGuard, parse_prompt};
+use super::super::tern::run::Turn;
 use super::super::*;
 use super::held::{Hold, PromptTicket};
 use super::state::{Control, PendingPrompt, V2Session, Withdrawal};
@@ -131,13 +132,19 @@ impl AcpRuntime {
         } = prompt;
         let mut guard = PromptRunGuard::new(session);
 
-        if inbound_a2ui.is_none()
-            && let Some(command) = parse_acp_slash_command(&text)
-        {
-            let output = match command {
-                Ok(command) => self.run_session_command(session, command).await,
-                Err(err) => Err(err),
-            };
+        let mut turn = Turn::default();
+        let mut reply = None;
+        if inbound_a2ui.is_none() {
+            match self.resolve_prompt_command(session, text, &cancel).await {
+                PromptCommand::Reply(output) => reply = Some(output),
+                PromptCommand::Turn(asked) => turn = asked,
+                PromptCommand::Cancelled => {
+                    guard.release();
+                    return self.write_rpc_error(id, RpcError::cancelled()).await;
+                }
+            }
+        }
+        if let Some(output) = reply {
             let text = match output {
                 Ok(text) => text,
                 Err(err) => {
@@ -202,12 +209,12 @@ impl AcpRuntime {
             }
             None => Request::Message {
                 id: daemon_id,
-                content: text,
+                content: turn.content,
                 images,
-                system_reminder: None,
+                system_reminder: turn.system_reminder,
                 active_skill: None,
                 no_reply: false,
-                expected_run_id: None,
+                expected_run_id: turn.expected_run_id,
             },
         };
         {

@@ -67,6 +67,8 @@ class Provider(BaseHTTPRequestHandler):
                     'intent': 'Verify shell output'}
             delta = {'role': 'assistant', 'tool_calls': [{'index': 0, 'id': 'call_' + name,
                      'type': 'function', 'function': {'name': 'bash', 'arguments': json.dumps(args)}}]}
+        elif 'skill-test' in prompt and 'skill://demo-review' in prompt:
+            delta = {'role': 'assistant', 'content': 'skill-reply ' + request['model']}
         else:
             label = next((key for key in ('allow', 'deny', 'after', 'terminal', 'ask', 'cards', 'edit', 'plan', 'child', 'crew', 'scout', 'image')
                           if key + '-test' in prompt), 'verified')
@@ -119,6 +121,9 @@ def isolated(root):
         server.waiting = threading.Event()
         server.release = threading.Event()
         threading.Thread(target=server.serve_forever, daemon=True).start()
+        (root / '.horon/skills/demo-review').mkdir(parents=True)
+        (root / '.horon/skills/demo-review/SKILL.md').write_text(
+            '---\nname: demo-review\ndescription: Review a demo\n---\nReview it.\n')
         (root / '.horon/config.toml').write_text(f'''[provider]
 default_provider = "local-test"
 [providers.local-test]
@@ -229,6 +234,41 @@ def smoke(root, env, server):
         version = run('horon', '--version').split()[1].lstrip('v')
         until(lambda: version in capture().splitlines(), 'running Horon version')
         print('welcome:', capture()[-350:], flush=True)
+        # The whole catalog is listed, with values and a glyph Tern draws as an icon.
+        def rows():
+            tree = json.loads(ctl('tree', '.sf-overlay .sf-item'))
+            return [node['text'] for node in tree.get('nodes', [])]
+
+        def menu(text, *names):
+            run('tern', 'send', pane, 'text', text)
+            until(lambda: all(any(row.startswith(name) for row in rows()) for name in names), text + ' menu')
+
+        menu('/', 'commands', 'switch', 'effort', 'plan')
+        assert '.sf-t-icon' in ctl('boxes', '.sf-overlay .sf-item-detail .sf-t-icon')
+        menu('switch', 'switch test-a', 'switch test-b')
+        run('tern', 'send', pane, 'text', ' test-a')
+        run('tern', 'send', pane, 'keys', 'Enter')
+        expect('Switched model to')
+        menu('/effort', *('effort ' + level for level in ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')))
+        run('tern', 'send', pane, 'keys', 'Enter')
+        until(lambda: '"minimal"' in ctl('tree') and '"xhigh"' in ctl('tree'), 'effort picker')
+        run('tern', 'send', pane, 'keys', 'Escape')
+        send('/switch test-b')
+        until(lambda: capture().count('Switched model to') == 2, 'model restored')
+        # Skills complete by address, and /skills offers all of them in a form.
+        menu('/skill:', 'skill:demo-review')
+        for _ in '/skill:':
+            run('tern', 'send', pane, 'keys', 'Backspace')
+        # Tern closes the menu at a space, so second values show under the name.
+        menu('/irc', 'irc policy ask', 'irc policy deny')
+        for _ in '/irc':
+            run('tern', 'send', pane, 'keys', 'Backspace')
+        send('/skills')
+        until(lambda: '"demo-review"' in ctl('tree'), 'skill picker')
+        run('tern', 'send', pane, 'keys', 'Escape')
+        send('/skill:demo-review skill-test')
+        expect('skill-reply test-b')
+        print('slash menu: commands, values, skills and pickers', flush=True)
         send('allow-test')
         expect('allowed.txt')
         assert not (root / 'allowed.txt').exists()
