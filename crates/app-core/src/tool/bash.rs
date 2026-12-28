@@ -138,11 +138,16 @@ impl BashTimeout {
     fn note(&self) -> String {
         let used = self.duration.unwrap_or_default().as_millis();
         match self.requested {
-            Some(requested) if requested < MIN_TIMEOUT_MS => {
-                format!("\n\n[`timeout` is in milliseconds. {requested} was read as seconds: {used}ms.]")
+            Some(r) if r < MIN_TIMEOUT_MS && r * 1000 > MAX_TIMEOUT_MS => {
+                format!(
+                    "\n\n[`timeout` is in milliseconds. {r} was read as seconds and clamped to {MAX_TIMEOUT_MS}ms.]"
+                )
             }
-            Some(requested) => format!(
-                "\n\n[Timeout clamped to {MAX_TIMEOUT_MS}ms (requested {requested}ms; allowed range {MIN_TIMEOUT_MS}-{MAX_TIMEOUT_MS}ms).]"
+            Some(r) if r < MIN_TIMEOUT_MS => {
+                format!("\n\n[`timeout` is in milliseconds. {r} was read as seconds: {used}ms.]")
+            }
+            Some(r) => format!(
+                "\n\n[Timeout clamped to {MAX_TIMEOUT_MS}ms (requested {r}ms; allowed range {MIN_TIMEOUT_MS}-{MAX_TIMEOUT_MS}ms).]"
             ),
             None => String::new(),
         }
@@ -1786,9 +1791,8 @@ impl BashTool {
 
             let status = child.wait().await?;
             drop(child);
-            if cancel_on_shutdown {
-                // What the command left running, such as a server, is there for
-                // the next command and ends with the run.
+            if cancel_on_shutdown && child_pid > 1 {
+                // Keep helpers (e.g. dev servers) alive until run shutdown.
                 crate::background::global().leave_group(child_pid);
             }
             process_group_guard.disarm();
@@ -1841,14 +1845,20 @@ impl BashTool {
 
         // A command that still runs at its deadline, or whose helper does, is
         // promoted rather than killed. A `timeout: 0` call has no deadline.
-        let ended =
-            match foreground_worker::wait(shutdown, timeout.duration, shell, &mut work_handle, &mut local_worker)
-                .await?
-            {
-                foreground_worker::Waited::Ended(result) => Ok(result),
-                foreground_worker::Waited::HelperLeft(status) => Err(Some(status)),
-                foreground_worker::Waited::Deadline => Err(None),
-            };
+        let ended = match foreground_worker::wait(
+            shutdown,
+            timeout.duration,
+            shell,
+            &promoted_progress,
+            &mut work_handle,
+            &mut local_worker,
+        )
+        .await?
+        {
+            foreground_worker::Waited::Ended(result) => Ok(result),
+            foreground_worker::Waited::HelperLeft(status) => Err(Some(status)),
+            foreground_worker::Waited::Deadline => Err(None),
+        };
         match ended {
             Ok(Ok(Ok(mut output))) => {
                 // The call returned here, so its end directory is known. A
@@ -1883,13 +1893,12 @@ impl BashTool {
                         work_handle,
                     )
                     .await;
-                // The background manager now owns this intentionally promoted worker,
-                // and the pid lets it end the children of the command too.
+                // Background manager now owns the promoted worker and its pid.
                 local_worker.disarm();
                 if child_pid != 0 {
-                    crate::background::global()
-                        .record_task_pid(&info.task_id, child_pid)
-                        .await?;
+                    let bg = crate::background::global();
+                    bg.unleave_group(child_pid);
+                    bg.record_task_pid(&info.task_id, child_pid).await?;
                 }
                 crate::server::background_work::report_started(
                     &ctx.session_id,
@@ -1905,10 +1914,7 @@ impl BashTool {
                 let waits_for_keys = has_terminal
                     && horon_agent_platform::term::process_tree_stdin_state(child_pid)
                         == horon_agent_platform::term::StdinState::Reading;
-                // Route output and progress of the still-running command to the
-                // new background task, including what was seen before promotion,
-                // so the task row shows real progress from the start and its
-                // output can be read while it runs.
+                // Hand captured output/progress to the new background task.
                 let so_far = promoted_progress.attach_task(&info.task_id, &info.output_file).await;
                 if let Some(status) = shell_status {
                     if let Some(capture) = cwd_capture.as_ref() {
@@ -1928,7 +1934,8 @@ impl BashTool {
                     metadata["output_file"] = json!(info.output_file.to_string_lossy());
                     metadata["status_file"] = json!(info.status_file.to_string_lossy());
                     return Ok(ToolOutput::new(format!(
-                        "{output}{}",
+                        "{output}{}{}",
+                        timeout.note(),
                         live_output::helper_note(&info.task_id, pipe_note)
                     ))
                     .with_title(title)

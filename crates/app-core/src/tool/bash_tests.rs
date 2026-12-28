@@ -169,6 +169,37 @@ async fn a_command_returns_when_its_shell_ends_and_its_helper_goes_on() {
     assert_ne!(finished(&task_id).await.status, BackgroundTaskStatus::Running);
 }
 
+#[tokio::test]
+async fn a_short_timeout_preserves_exit_code_when_shell_ends_before_deadline_with_helper() {
+    if !horon_agent_platform::term::shell_is_posix() || !horon_agent_platform::process::process_groups_supported() {
+        return;
+    }
+    // Shell exits at ~500ms while the 1000ms deadline fires before the 1s
+    // post-exit HELPER_GRACE would expire, exercising deadline-after-exit.
+    let input = json!({"command": "sleep 0.5; sleep 60 & echo fail; exit 3", "timeout": 1000});
+    let result = BashTool::new().execute(input, make_ctx(None)).await.expect("ran");
+    assert!(result.output.starts_with("fail"), "{}", result.output);
+    assert!(result.output.contains("Exit code: 3"), "{}", result.output);
+    let metadata = result.metadata.expect("metadata");
+    assert_eq!(metadata["exit_status"]["exit_code"], 3);
+    assert_ne!(metadata["timeout_promoted"], true);
+    let task_id = metadata["task_id"].as_str().expect("the helper is a task").to_string();
+    crate::background::global().cancel(&task_id).await.expect("cancelled");
+    assert_ne!(finished(&task_id).await.status, BackgroundTaskStatus::Running);
+}
+
+#[tokio::test]
+async fn a_short_lived_helper_finishes_without_background_promotion() {
+    if !horon_agent_platform::term::shell_is_posix() || !horon_agent_platform::process::process_groups_supported() {
+        return;
+    }
+    let input = json!({"command": "sleep 0.1 & echo quick", "timeout": 10000});
+    let result = BashTool::new().execute(input, make_ctx(None)).await.expect("ran");
+    assert!(result.output.contains("quick"), "{}", result.output);
+    let metadata = result.metadata.unwrap_or_default();
+    assert_ne!(metadata["background"], true, "unexpected promotion: {metadata}");
+}
+
 #[test]
 fn a_timeout_under_a_second_is_read_as_seconds() {
     let used = |asked| {
@@ -181,7 +212,12 @@ fn a_timeout_under_a_second_is_read_as_seconds() {
     let (seconds, note) = used(Some(60));
     assert_eq!(seconds, Some(60));
     assert!(note.contains("60 was read as seconds: 60000ms"), "{note}");
-    assert_eq!(used(Some(900)).0, Some(600));
+    let (clamped_secs, clamped_note) = used(Some(900));
+    assert_eq!(clamped_secs, Some(600));
+    assert!(
+        clamped_note.contains("900 was read as seconds and clamped to 600000ms"),
+        "{clamped_note}"
+    );
     assert!(used(Some(700_000)).1.contains("clamped to 600000ms"));
 }
 
