@@ -134,6 +134,16 @@ Low-level clients that handle `tool_call` events themselves call
 - `reasoning`, `tool_calls`, `usage`, `stop_reason`, and `stop_message` carry
   the rest of the turn.
 
+It raises `HarnessError` when no such result exists: with the harness's message
+when the turn fails or the message is refused, for example because the
+connection's previous turn still runs, and with the code `disconnected` when the
+connection closes before the turn ends.
+
+`run(..., auto_approve=True)` allows every tool call of the turn that waits for
+approval, once each. The daemon holds a call for an answer only on a connection
+opened with `supports_permission_requests=True`; on any other connection it
+refuses the call at once, and there is nothing to answer.
+
 Each `ToolCall` in `tool_calls` has `call_id`, `name`, `output`, an optional
 `error`, and an optional `verdict` (protocol 1.19): `ok`, `partial`,
 `truncated`, `withheld`, `rejected`, `failed` or `interrupted`, typed as

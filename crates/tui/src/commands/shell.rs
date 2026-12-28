@@ -121,6 +121,8 @@ struct Run {
     pub ok: bool,
     /// The bounded, cleaned output, or nothing when the command printed nothing.
     pub output: String,
+    /// Whether the output was truncated by the byte, line, or column caps.
+    pub truncated: bool,
 }
 
 /// The lock, with a poisoned guard treated as the state it was holding.
@@ -263,8 +265,13 @@ fn run(command: &str, cwd: &Path) -> Result<Run, ShellError> {
             describe(None, true)
         }
     };
-    let output = read_output(output_file)?;
-    Ok(Run { ok, status, output })
+    let (output, truncated) = read_output(output_file)?;
+    Ok(Run {
+        ok,
+        status,
+        output,
+        truncated,
+    })
 }
 
 /// Keep the command's group for the exit path, and stop it if this run unwinds.
@@ -366,7 +373,7 @@ fn describe(status: Option<std::process::ExitStatus>, timed_out: bool) -> String
 }
 
 /// Read the command's output file, bounded for the terminal.
-fn read_output(mut file: File) -> Result<String, ShellError> {
+fn read_output(mut file: File) -> Result<(String, bool), ShellError> {
     file.seek(SeekFrom::Start(0))
         .map_err(|error| ShellError::new(format!("cannot read the command output: {error}")))?;
     let mut bytes = Vec::new();
@@ -379,20 +386,13 @@ fn read_output(mut file: File) -> Result<String, ShellError> {
         bytes.truncate(MAX_READ_BYTES as usize);
     }
     let text = String::from_utf8_lossy(&bytes);
-    let mut bounded = bounded(&text);
-    if cut_by_read && !bounded.ends_with("… output truncated") {
-        if !bounded.is_empty() {
-            bounded.push('\n');
-        }
-        bounded.push_str("… output truncated");
-    }
-    Ok(bounded)
+    let cleaned = crate::look::strip_ansi_escapes(&text);
+    let (bounded, cut_by_bounds) = bounded(&cleaned);
+    Ok((bounded, cut_by_read || cut_by_bounds))
 }
 
-/// Bound the output to the display caps.
-///
-/// The result ends with `… output truncated` when anything was cut.
-fn bounded(raw: &str) -> String {
+/// Bound the output to the display caps, returning whether anything was cut.
+fn bounded(raw: &str) -> (String, bool) {
     let mut kept = String::with_capacity(raw.len().min(MAX_OUTPUT_BYTES + 24));
     let mut cut = false;
     'lines: for (lines, line) in raw.lines().enumerate() {
@@ -458,13 +458,7 @@ fn bounded(raw: &str) -> String {
             kept.push('…');
         }
     }
-    if cut {
-        if !kept.is_empty() {
-            kept.push('\n');
-        }
-        kept.push_str("… output truncated");
-    }
-    kept
+    (kept, cut)
 }
 
 /// The largest boundary in `text` no further than `limit` bytes in.
@@ -487,34 +481,38 @@ impl App {
     /// shows where the command runs and that it was local before any output can
     /// arrive. A command that cannot start is a warning and nothing else.
     pub(crate) fn run_local_shell(&mut self, command: &str, excluded: bool) {
+        let lang = self.language;
         let command = command.trim();
         if command.is_empty() {
-            self.warn(super::shell_usage());
+            self.warn(crate::i18n::screen(lang, crate::i18n::ScreenKey::LocalShellUsage));
             return;
         }
         {
             let state = state();
             if state.busy || state.pending.is_some() || !state.done.is_empty() {
                 drop(state);
-                self.warn("local shell: a command is already running; wait for it to finish");
+                self.warn(crate::i18n::screen(lang, crate::i18n::ScreenKey::LocalShellBusy));
                 return;
             }
         }
         let Some(cwd) = local_directory(self.cwd.as_deref()) else {
             let named = self.cwd.clone().unwrap_or_else(|| "the working directory".to_string());
-            self.warn(format!("local shell: {named} is not a working directory; nothing ran"));
+            self.warn(crate::i18n::screen(lang, crate::i18n::ScreenKey::LocalShellBadDir).replace("{dir}", &named));
             return;
         };
         let location = cwd.display().to_string();
         if excluded {
-            self.transcript.push_live_notice(format!(
-                "local shell (excluded) · {location} · runs in this terminal, not the agent session"
-            ));
+            let notice =
+                crate::i18n::screen(lang, crate::i18n::ScreenKey::LocalShellHeaderExcluded).replace("{dir}", &location);
+            self.transcript
+                .push_live_notice(crate::look::adapt_chrome(&notice, &self.symbols).into_owned());
         } else {
             let line = command.replace('\n', " ⏎ ");
-            self.transcript.push_live_notice(format!(
-                "local shell · {location} · runs in this terminal, not the agent session\n$ {line}"
-            ));
+            let notice = crate::i18n::screen(lang, crate::i18n::ScreenKey::LocalShellHeaderIncluded)
+                .replace("{dir}", &location)
+                .replace("{cmd}", &line);
+            self.transcript
+                .push_live_notice(crate::look::adapt_chrome(&notice, &self.symbols).into_owned());
         }
         let mut state = state();
         state.pending = Some(Launch {
@@ -526,9 +524,11 @@ impl App {
 
     /// Draw one finished local command.
     fn finish_local_shell(&mut self, excluded: bool, result: Result<Run, ShellError>) {
+        let lang = self.language;
         match result {
             Ok(done) if excluded => {
-                let line = format!("local shell: {}; the command and its output were not kept", done.status);
+                let line = crate::i18n::screen(lang, crate::i18n::ScreenKey::LocalShellDoneExcluded)
+                    .replace("{status}", &done.status);
                 if done.ok {
                     self.transcript.push_live_notice(line);
                 } else {
@@ -536,18 +536,39 @@ impl App {
                 }
             }
             Ok(done) => {
-                if !done.output.is_empty() {
-                    self.transcript
-                        .push_live_notice(format!("local shell output:\n{}", done.output));
+                let mut output = done.output;
+                if done.truncated {
+                    use horon_agent_tool_types::Language as L;
+                    let note = match lang {
+                        L::En => "… output truncated",
+                        L::Ko => "… 출력이 잘렸습니다",
+                        L::Jp => "… 出力が省略されました",
+                        L::Zh => "… 输出已截断",
+                        L::Es => "… salida truncada",
+                    };
+                    if !output.is_empty() {
+                        output.push('\n');
+                    }
+                    output.push_str(note);
                 }
-                let line = format!("local shell: {}", done.status);
+                if !output.is_empty() {
+                    self.transcript.push_live_notice(
+                        crate::i18n::screen(lang, crate::i18n::ScreenKey::LocalShellOutput)
+                            .replace("{output}", &output),
+                    );
+                }
+                let line = crate::i18n::screen(lang, crate::i18n::ScreenKey::LocalShellDoneIncluded)
+                    .replace("{status}", &done.status);
                 if done.ok {
                     self.transcript.push_live_notice(line);
                 } else {
                     self.warn(line);
                 }
             }
-            Err(message) => self.warn(format!("local shell: {message}")),
+            Err(message) => self.warn(
+                crate::i18n::screen(lang, crate::i18n::ScreenKey::LocalShellDoneIncluded)
+                    .replace("{status}", &message.to_string()),
+            ),
         }
         self.scroll.to_bottom();
     }

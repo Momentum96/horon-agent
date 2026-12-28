@@ -15,6 +15,7 @@ use provider_init::ProviderChoice;
 mod blocked_approval;
 mod compact_text;
 mod continue_latest;
+mod launch_checks;
 mod one_shot;
 use blocked_approval::resolve_blocked_approval;
 #[cfg(test)]
@@ -80,6 +81,7 @@ pub(crate) async fn run_main(mut args: Args, standalone: bool) -> Result<()> {
         };
         return super::install_release::run(assets, agent_version, source_binary).await;
     }
+    launch_checks::check_config_file(&args.command)?;
     apply_tool_launch_flags(&args);
 
     // One-time config migration: users whose config.toml still carries the old
@@ -93,6 +95,16 @@ pub(crate) async fn run_main(mut args: Args, standalone: bool) -> Result<()> {
     }
     if let Some(Command::Persona { ref command }) = args.command {
         return commands::persona_cli::run(command);
+    }
+    args.promote_rpc_mode();
+    if args.command.is_none() && super::tern_handoff::is_eligible_args(&args) {
+        super::launch_overrides::refuse_managed(&args, &crate::config::Managed::current())?;
+        if let Some(code) = super::tern_handoff::maybe_handoff(&args) {
+            if code == 0 {
+                return Ok(());
+            }
+            crate::logging::exit(code);
+        }
     }
     // Bare `--resume` on a terminal that can start the interactive client opens
     // that client's session list for this directory. Every other shape (a pipe,
@@ -149,12 +161,12 @@ pub(crate) async fn run_main(mut args: Args, standalone: bool) -> Result<()> {
             | Some(Command::Run { .. })
             | Some(Command::ApiBridge { .. })
             | Some(Command::Rpc { .. })
+            | Some(Command::Repl)
     );
     if launches_agent {
         apply_default_tool_profile(args.tool_profile.as_deref());
     }
 
-    args.promote_rpc_mode();
     if let Some(Command::Rpc { session_dir }) = &args.command {
         return rpc::run_rpc_command(&args, session_dir.clone()).await;
     }
@@ -268,15 +280,40 @@ pub(crate) async fn run_main(mut args: Args, standalone: bool) -> Result<()> {
             )
             .await?;
         }
-        Some(Command::CompactText { source, max_tokens }) => compact_text::run(&source, max_tokens).await?,
+        Some(Command::CompactText { source, max_tokens }) => {
+            crate::server::hosted_tenant::enforce_at_startup()?;
+            let text = compact_text::read_source(&source)?;
+            let provider = provider_init::init_provider_for_run(&args.provider, args.model.as_deref()).await?;
+            crate::provider::set_active_provider(provider);
+            compact_text::run(text, max_tokens).await?;
+        }
         Some(Command::Repl) => {
+            crate::server::hosted_tenant::enforce_at_startup()?;
             let (provider, registry) =
                 provider_init::init_provider_and_registry(&args.provider, args.model.as_deref()).await?;
+            crate::provider::set_active_provider(provider.clone());
             let mut agent = agent::Agent::new_with_initial_working_dir(provider, registry, None);
-            if let Some(name) = args.launch.model_preset.as_deref() {
-                agent.apply_named_model_preset(name)?;
-            }
-            agent.repl().await?;
+            let ended = match args.launch.model_preset.as_deref() {
+                Some(name) => agent.apply_named_model_preset(name).map(drop),
+                None => Ok(()),
+            };
+            let ended = match ended {
+                Ok(()) => tokio::select! {
+                    ended = agent.repl() => ended,
+                    // Leaves the shell's next prompt a line of its own.
+                    interrupted = commands::RunInterrupted::wait(), if standalone => {
+                        println!();
+                        Err(interrupted.into())
+                    }
+                },
+                Err(error) => Err(error),
+            };
+            crate::background::global()
+                .stop_live_tasks("Interrupted: `horon repl` ended before the task finished")
+                .await;
+            // An open session of a process that is gone reads as a crash.
+            agent.mark_closed();
+            ended?;
         }
         Some(Command::Update) => {
             // The updater uses reqwest's blocking client, which must not run on a runtime thread.
@@ -388,9 +425,7 @@ pub(crate) async fn run_main(mut args: Args, standalone: bool) -> Result<()> {
             super::cloud_move::run_cli(subcmd)?;
         }
         Some(Command::Pair { list, revoke }) => commands::run_pair_command(list, revoke)?,
-        Some(Command::Permissions) => {
-            anyhow::bail!("the interactive permissions editor is unavailable in this headless build")
-        }
+        Some(Command::Permissions) => commands::run_permissions_command()?,
         Some(Command::ApiCredentials(args)) => super::api_credentials::run(args.action)?,
         Some(Command::Approvals { action }) => match action {
             ApprovalsCommand::Resolve {
@@ -400,7 +435,7 @@ pub(crate) async fn run_main(mut args: Args, standalone: bool) -> Result<()> {
                 note,
             } => {
                 let store = crate::ambient::BlockedApprovalStore::open_default()?;
-                resolve_blocked_approval(&store, &request_id, &tool_call_id, verdict, note.as_deref())?;
+                resolve_blocked_approval(&store, &request_id, tool_call_id.as_deref(), verdict, note.as_deref())?;
             }
             ApprovalsCommand::Grants(_) => unreachable!("handled by startup"),
         },
@@ -574,6 +609,10 @@ where
     }
 }
 
+pub(super) fn try_resolve_resume_id(resume_id: &str) -> Result<String> {
+    resolve_resume_id(resume_id)
+}
+
 fn resolve_resume_id(resume_id: &str) -> Result<String> {
     match session::find_session_by_name_or_id(resume_id) {
         Ok(full_id) => Ok(full_id),
@@ -636,15 +675,22 @@ async fn run_default_command(args: Args) -> Result<()> {
         .await;
     }
 
-    if server_running && explicit_provider_or_model {
-        output::stderr_info("Server already running; provider/model flags only apply when starting a new server.");
+    // A daemon started below runs the named model itself. A running one does not
+    // know it, and a stored session comes back with the model it last used.
+    let session_model = if server_running || args.resume.is_some() {
+        super::launch_overrides::session_model_spec(
+            &args.provider,
+            args.model.as_deref(),
+            args.provider_profile.as_deref(),
+            || super::launch_overrides::stored_session_profile(args.resume.as_deref()),
+        )?
+    } else {
+        None
+    };
+    if server_running && explicit_provider_or_model && session_model.is_none() {
         output::stderr_info(format!(
-            "Current server settings control `/model`. Restart server to apply: --provider {}{}",
-            args.provider.as_arg_value(),
-            args.model
-                .as_ref()
-                .map(|m| format!(" --model {}", m))
-                .unwrap_or_default()
+            "Server already running; --provider only applies when starting a new server. Restart server to apply: --provider {}",
+            args.provider.as_arg_value()
         ));
     }
 
@@ -674,11 +720,18 @@ async fn run_default_command(args: Args) -> Result<()> {
     // installed beside this executable, this process becomes that client, with
     // a resumed session passed along; every other shape (a pipe, `HORON_NO_TUI`,
     // no sibling) keeps the headless message so scripts and CI still see it.
-    super::tui_handoff::run(handoff, (&args).into())
+    let mut launch = super::tui_handoff::ClientLaunch::from(&args);
+    launch.model = session_model.as_deref();
+    super::tui_handoff::run(handoff, launch)
 }
 
 pub(crate) async fn server_is_running() -> bool {
-    server_is_running_at(&server::socket_path()).await
+    let socket = server::socket_path();
+    let running = server_is_running_at(&socket).await;
+    if running {
+        launch_checks::warn_about_another_home(&socket).await;
+    }
+    running
 }
 
 async fn wait_for_existing_reload_server(context: &str) -> bool {
@@ -1004,7 +1057,7 @@ async fn spawn_server_with_lifetime(
     lifetime: ServerLifetime,
 ) -> Result<()> {
     let socket_path = server::socket_path();
-    if server_is_running_at(&socket_path).await {
+    if server_is_running().await {
         startup_profile::mark("server_ready");
         return Ok(());
     }

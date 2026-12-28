@@ -93,6 +93,14 @@ fn end_loop(id: &str) {
     }
 }
 
+/// Whether the session's store refused a write because another process has it.
+fn owned_elsewhere(error: &anyhow::Error) -> bool {
+    use horon_agent_session_store::{StoreError, StoreErrorCode};
+    error
+        .downcast_ref::<StoreError>()
+        .is_some_and(|error| error.code == StoreErrorCode::Busy)
+}
+
 impl AmbientRunnerHandle {
     pub fn new(safety: Arc<SafetySystem>) -> Self {
         let state = AmbientState::load().unwrap_or_default();
@@ -308,7 +316,9 @@ impl AmbientRunnerHandle {
             files.truncate(20);
 
             for entry in files {
-                if let Ok(content) = std::fs::read_to_string(entry.path())
+                let path = entry.path();
+                if std::fs::metadata(&path).is_ok_and(|meta| meta.is_file())
+                    && let Ok(content) = std::fs::read_to_string(&path)
                     && let Ok(transcript) = serde_json::from_str::<crate::safety::AmbientTranscript>(&content)
                 {
                     entries.push(serde_json::json!({
@@ -454,6 +464,7 @@ impl AmbientRunnerHandle {
                         Ok(())
                     }
                     // A loop does not break into a turn, and its runs do not pile up.
+                    // A session in its reconnect grace is free again soon.
                     Err(err) if err.to_string().contains(SESSION_BUSY) => {
                         AmbientManager::new()?.postpone(item, BUSY_RETRY)
                     }
@@ -462,7 +473,11 @@ impl AmbientRunnerHandle {
                             "Ambient runner: live delivery for {} fell back to headless resume: {}",
                             session_id, err
                         ));
-                        self.resume_dead_session_with_reminder(provider, item, session_id).await
+                        match self.resume_dead_session_with_reminder(provider, item, session_id).await {
+                            // Another process, such as `horon run`, is using the session.
+                            Err(error) if owned_elsewhere(&error) => AmbientManager::new()?.postpone(item, BUSY_RETRY),
+                            result => result,
+                        }
                     }
                 }
             }
@@ -623,7 +638,7 @@ impl AmbientRunnerHandle {
                         .unwrap_or(MAX_IDLE_POLL_SECS)
                 };
 
-                logging::info(&format!("Ambient runner: not time to run, sleeping {}s", sleep_secs));
+                logging::debug(&format!("Ambient runner: not time to run, sleeping {}s", sleep_secs));
 
                 tokio::select! {
                     _ = self.inner.wake_notify.notified() => {

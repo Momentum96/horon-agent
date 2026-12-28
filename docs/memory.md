@@ -1,6 +1,6 @@
 # Memory
 
-Memory is off in a new installation. Choose a backend with `horon config set memory.backend <kind>`. In the `wiki` backend each memory is one markdown page under `<home>/memory/wiki/` (the source of truth) with a SQLite index beside it that can always be rebuilt. No embeddings, no network.
+Memory is off in a new installation. Choose a backend with `horon config set memory.backend <kind>`. In the `wiki` backend each memory is one markdown page under `<home>/memory/wiki/` (the source of truth) with a SQLite index beside it that can always be rebuilt. It stores no embeddings, and only `recall` with a query can use the network (below).
 
 ## Scopes
 
@@ -16,11 +16,18 @@ Memory is off in a new installation. Choose a backend with `horon config set mem
 | --- | --- |
 | `remember` | Store a new memory (`content`, optional `category`, `tags`, `scope`) |
 | `learn` | Store a lesson; `scope: "global"` for user-level; refused with `all` |
-| `recall`, `search` | Find memories; `search` matches substrings with case and separators folded (`side-panel` finds `side_panel`) |
+| `recall`, `search` | Find memories; `search` matches substrings with case and separators folded (`side-panel` finds `side_panel`), and shows the memories that hold single words of the query when none has all of it |
 | `list` | Newest first |
 | `update` | Change `content`, `category` or `tags` of one id in place; the id, creation time and links stay |
 | `tag`, `link`, `related` | Organize and follow links between memories |
 | `forget` | Delete one memory |
+
+How `recall` with a `query` picks memories in the `wiki` backend:
+
+| Key for `[agents] memory_jev_provider` | Result |
+| --- | --- |
+| None (`OPENROUTER_API_KEY`, `TYPESAFE_API_KEY`, `AIMLAPI_API_KEY` all unset) | Local keyword match: memories that hold a word of the query, most words first. Nothing leaves the machine |
+| Set | The query and the memories of that scope go to that provider's Jev endpoint, which scores their relevance. A failed request is an error, not a keyword match |
 
 Read one in full with `read memory://<id>`, or list with `read memory://` ([read-addresses.md](read-addresses.md)). `write` and `edit` never change memory.
 
@@ -46,7 +53,7 @@ regardless of `[memory] backend`. It does not inspect other backend stores,
 including remote Hindsight banks. Use `/memory stats` or `/memory diagnose`
 inside a session to inspect the active backend.
 
-`horon volume export|import` backs up memory together with the rest of the user's data ([hosting.md](hosting.md)).
+`horon volume export|import` backs up the memory wiki alone; sessions, configuration and credentials are not in the file ([hosting.md](hosting.md)).
 
 ## Pluggable memory backends
 
@@ -66,6 +73,8 @@ For this session only, `/memory off` stops memory tools, recall and automatic ex
 ACP and RPC protocol sessions default memory to `off` unless `[memory] protocol_enabled = true` or `HORON_AGENT_MEMORY_BACKEND` / `OMP_MEMORY_BACKEND` is set. Subagents inherit their parent session's memory bank and tools without triggering background extraction or consolidation.
 
 Mnemopi links promoted memories and extracted facts to their source. Editing the source updates its promoted copy and removes facts extracted from the old text. Forgetting the source removes those linked entries from recall. For older entries, Horon restores links only when the source can be identified unambiguously. Local reads both current session event logs and legacy snapshots. `/memory sync`, `/memory enqueue` and `/memory rebuild` all schedule summarization at the next Local session start.
+
+For Mnemopi and Hindsight the three commands save only the messages that were not saved yet, so running them again stores nothing twice. Messages from before the backend was selected are left out.
 
 Local skips messages written while memory was off. If a session changed projects, only the part belonging to its final project contributes to that project’s summary. When an older session lacks position metadata and shows a project change, Local skips it.
 

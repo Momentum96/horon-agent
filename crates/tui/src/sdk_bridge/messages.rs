@@ -1,5 +1,5 @@
-use horon_agent_sdk::RuntimeCommand;
 use horon_agent_sdk::api::{ApiEvent, AskSelection};
+use horon_agent_sdk::{Error, RuntimeCommand};
 
 use super::{AttachedSession, SessionRow, SkillRow};
 use crate::context::ContextReport;
@@ -261,8 +261,22 @@ pub enum Incoming {
     },
     /// Output from a command, drawn as information rather than a warning.
     Info(String),
+    /// `/model` switched the session to `name`.
+    ModelSet(String),
+    /// `/clear-context` cleared the model context.
+    ContextCleared,
+    /// `/compact` finished with one structured handoff outcome.
+    Compacted(horon_agent_sdk::HandoffCompaction),
+    /// `/archive` (`true`) or `/restore` (`false`) finished for a session.
+    SessionArchived(bool),
+    /// `/export` wrote the HTML report at the given destination path.
+    Exported(String),
+    /// `/stats` token usage snapshot for the attached session.
+    Stats(Box<horon_agent_sdk::UsageReport>),
     /// The `/session` report, drawn as a panel over the conversation.
-    SessionInfo(String),
+    SessionInfo(Box<super::SessionInfoReport>),
+    /// `/mcp` server listing or probe report.
+    Mcp(Box<super::McpReport>),
     /// The `/context` breakdown, drawn as a panel rather than its JSON text.
     Context(Box<ContextReport>),
     /// Another runtime command's structured answer, drawn as labelled rows.
@@ -315,6 +329,12 @@ pub enum Incoming {
         gone: Vec<String>,
         unverified: usize,
     },
+    /// `/retry` was accepted and the daemon is continuing the failed turn.
+    RetryingTurn,
+    /// The turn a server reload cut off runs again.
+    GoingOn,
+    /// The harness named no turn to continue after a lost connection.
+    NothingGoesOn,
     /// A requested retry ran nothing, and the sentence saying why.
     ///
     /// Separate from a notice because the press already claimed the turn on
@@ -455,6 +475,16 @@ pub enum Incoming {
         /// knew it, and this is a new session in the same directory.
         replaced: bool,
     },
+}
+
+/// What a failure says to the reader: its sentence, without the code in front
+/// of it, which is there for a program to branch on.
+pub(super) fn reason(error: &Error) -> &str {
+    if error.message.trim().is_empty() {
+        error.code()
+    } else {
+        &error.message
+    }
 }
 
 /// How a command's failure is worded in the transcript.

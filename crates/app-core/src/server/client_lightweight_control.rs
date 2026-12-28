@@ -276,6 +276,7 @@ pub(super) async fn handle_lightweight_control_request(
         ensure_lightweight_swarm_member(session_id, sessions, swarm_members, swarms_by_id).await;
     }
 
+    let request = super::comm_target::by_session_id(request, swarm_members).await;
     match request {
         Request::Reload {
             id,
@@ -288,6 +289,22 @@ pub(super) async fn handle_lightweight_control_request(
         // session explicitly. Reuse its live agent, not a new subscribed agent.
         Request::InvalidateOpenAiUsage { id, account_label } => {
             super::provider_control::handle_invalidate_openai_usage(id, account_label, &client_event_tx).await;
+        }
+        Request::NotifyAuthChanged {
+            id,
+            provider,
+            auth,
+            prefer_strongest: _,
+        } => {
+            super::provider_control::handle_notify_auth_changed_unattached(
+                id,
+                provider,
+                auth,
+                provider_template,
+                sessions,
+                &client_event_tx,
+            )
+            .await;
         }
         request @ Request::NotifySession { .. } => {
             handle_notify_session(

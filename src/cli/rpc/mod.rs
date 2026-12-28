@@ -22,6 +22,7 @@ mod tests;
 
 /// Entry point shared by the `rpc` subcommand and the `--mode rpc` flag.
 pub(crate) async fn run_rpc_command(args: &crate::cli::args::Args, session_dir: Option<String>) -> Result<()> {
+    crate::server::hosted_tenant::enforce_at_startup()?;
     let provider = args.provider.clone();
     let (model, provider_profile, resume) = (args.model.clone(), args.provider_profile.clone(), args.resume.clone());
     crate::env::set_var("HORON_AGENT_NON_INTERACTIVE", "1");
@@ -42,13 +43,15 @@ pub(crate) async fn run_rpc_command(args: &crate::cli::args::Args, session_dir: 
         }
     };
     adapter::run(adapter::Start {
-        provider: &provider,
-        model: model.as_deref(),
-        provider_profile: provider_profile.as_deref(),
-        cwd: cwd.as_deref(),
+        launch: link::Launch {
+            provider,
+            model,
+            provider_profile,
+            cwd,
+            connector: None,
+        },
         resume: resume.as_deref(),
         plan_mode: args.plan,
-        connector: None,
         out: Box::new(tokio::io::stdout()),
         input: Box::new(tokio::io::BufReader::new(tokio::io::stdin())),
     })

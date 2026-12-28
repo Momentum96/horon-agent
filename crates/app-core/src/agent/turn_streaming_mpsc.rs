@@ -3,6 +3,7 @@ use super::*;
 
 use super::stream_rules::{MAX_INJECTIONS, STREAM_RULE_POINT, StreamRuleAction, ToolRuleAction, TurnStreamRules};
 
+mod cut_off;
 pub mod prose_repeat;
 mod run;
 mod tool_wait;
@@ -16,9 +17,6 @@ use tool_wait::{reload_interrupted_tool_result, send_tool_diff, send_tool_exit, 
 /// the group-boundary check and a mid-group interrupt write this, so the
 /// transcript reads the same however the interrupt was noticed.
 const USER_INTERRUPT_SKIP: &str = "[Skipped: user interrupted]";
-
-/// Result text for a call skipped because the server is reloading.
-const RELOAD_SKIP: &str = "[Skipped - server reloading]";
 
 use run::incomplete_turn_stop_for_lang;
 
@@ -167,6 +165,7 @@ impl Agent {
             // model. Compare against this after the stream so we can emit a
             // `ModelChanged` and resync the UI/context-limit.
             let model_at_request_start = provider.model().to_string();
+            let window_at_request_start = provider.context_window();
             let credential_at_request_start = provider.active_resolved_credential();
             let resume_session_id = self.provider_session_id.clone();
             self.last_status_detail = None;
@@ -211,9 +210,7 @@ impl Agent {
                                 Ok(stream) => break Some(stream),
                                 Err(e) => {
                                     self.record_failed_credential_route(&e.to_string());
-                                    let attached_client =
-                                        crate::server::session_has_attached_client(&self.session.id);
-                                    match self.handle_provider_error(&e, attached_client).await {
+                                    match self.handle_provider_error(&e, Some(&event_tx)).await {
                                         super::turn_failover::ProviderErrorAction::Resend { .. } => break None,
                                         super::turn_failover::ProviderErrorAction::Stop(error) => return Err(error),
                                         super::turn_failover::ProviderErrorAction::Proceed => {}
@@ -234,18 +231,8 @@ impl Agent {
                                                 Self::MAX_CONTEXT_LIMIT_RETRIES
                                             ));
                                         }
-                                        let _ = event_tx.send(ServerEvent::Compaction {
-                                            trigger: "auto_recovery".to_string(),
-                                            pre_tokens: None,
-                                            post_tokens: None,
-                                            tokens_saved: None,
-                                            duration_ms: None,
-                                            messages_dropped: None,
-                                            messages_compacted: None,
-                                            summary_chars: None,
-                                            active_messages: None,
-                                        });
-                                        continue;
+                                        self.announce_context_recovery(window_at_request_start, &event_tx);
+                                        break None;
                                     }
                                     return Err(e);
                                 }
@@ -389,8 +376,7 @@ impl Agent {
                     Ok(event) => event,
                     Err(e) => {
                         self.record_failed_credential_route(&e.to_string());
-                        let attached_client = crate::server::session_has_attached_client(&self.session.id);
-                        match self.handle_provider_error(&e, attached_client).await {
+                        match self.handle_provider_error(&e, Some(&event_tx)).await {
                             super::turn_failover::ProviderErrorAction::Resend { attempt, max } => {
                                 if !text_content.is_empty() || !tool_calls.is_empty() {
                                     let _ = event_tx.send(ServerEvent::RetryRollback { attempt, max });
@@ -434,17 +420,7 @@ impl Agent {
                                 ));
                             }
                             retry_after_compaction = true;
-                            let _ = event_tx.send(ServerEvent::Compaction {
-                                trigger: "auto_recovery".to_string(),
-                                pre_tokens: None,
-                                post_tokens: None,
-                                tokens_saved: None,
-                                duration_ms: None,
-                                messages_dropped: None,
-                                messages_compacted: None,
-                                summary_chars: None,
-                                active_messages: None,
-                            });
+                            self.announce_context_recovery(window_at_request_start, &event_tx);
                             break;
                         }
                         if self
@@ -695,9 +671,9 @@ impl Agent {
                         if self.is_graceful_shutdown() {
                             logging::info("Graceful shutdown during streaming - checkpointing partial response");
                             let _ = event_tx.send(ServerEvent::TextDelta {
-                                text: "\n\n[generation interrupted - server reloading]".to_string(),
+                                text: cut_off::answer_note().to_string(),
                             });
-                            text_content.push_str("\n\n[generation interrupted - server reloading]");
+                            text_content.push_str(cut_off::answer_note());
                             break;
                         }
                     }
@@ -755,6 +731,7 @@ impl Agent {
                                 name: tool.name.clone(),
                             });
 
+                            provider_native_items.mark_call(text_content.len());
                             tool_calls.push(tool);
                             if current_tool == input_tool_id {
                                 current_tool = None;
@@ -1036,8 +1013,7 @@ impl Agent {
                         retry_after_secs,
                     } => {
                         let stream_error: anyhow::Error = StreamError::new(message.clone(), retry_after_secs).into();
-                        let attached_client = crate::server::session_has_attached_client(&self.session.id);
-                        match self.handle_provider_error(&stream_error, attached_client).await {
+                        match self.handle_provider_error(&stream_error, Some(&event_tx)).await {
                             super::turn_failover::ProviderErrorAction::Resend { attempt, max } => {
                                 if !text_content.is_empty() || !tool_calls.is_empty() {
                                     let _ = event_tx.send(ServerEvent::RetryRollback { attempt, max });
@@ -1080,17 +1056,7 @@ impl Agent {
                                 ));
                             }
                             retry_after_compaction = true;
-                            let _ = event_tx.send(ServerEvent::Compaction {
-                                trigger: "auto_recovery".to_string(),
-                                pre_tokens: None,
-                                post_tokens: None,
-                                tokens_saved: None,
-                                duration_ms: None,
-                                messages_dropped: None,
-                                messages_compacted: None,
-                                summary_chars: None,
-                                active_messages: None,
-                            });
+                            self.announce_context_recovery(window_at_request_start, &event_tx);
                             break;
                         }
                         if self
@@ -1169,6 +1135,10 @@ impl Agent {
                     vec![("mode", "mpsc".to_string())],
                 );
                 continue;
+            }
+
+            if self.is_graceful_shutdown() {
+                Self::close_unfinished_streaming_tools(&mut streaming_tools, &event_tx);
             }
 
             let api_elapsed = api_start.elapsed();
@@ -1254,28 +1224,22 @@ impl Agent {
             stream_rule_state.flush_ledger(&mut self.session.stream_rule_ledger);
 
             // Add assistant message to history
-            let mut content_blocks = Vec::new();
-            if !provider_native_items.is_empty() {
-                content_blocks.extend(provider_native_items.interleave(&text_content));
-            } else if !text_content.is_empty() {
-                content_blocks.push(ContentBlock::Text {
-                    text: text_content.clone(),
-                    cache_control: None,
-                });
-            }
+            let mut reasoning_blocks = Vec::new();
             crate::message::push_reasoning_blocks(
-                &mut content_blocks,
+                &mut reasoning_blocks,
                 &provider_name,
                 &reasoning_content,
                 Some(&reasoning_signature),
                 store_reasoning_content,
             );
             if store_reasoning_content {
-                content_blocks.extend(openai_reasoning_items.iter().cloned());
+                reasoning_blocks.extend(openai_reasoning_items.iter().cloned());
             }
-            for tc in &tool_calls {
-                content_blocks.push(tc.to_tool_use_block());
-            }
+            let content_blocks = provider_native_items.assistant_blocks(
+                &text_content,
+                reasoning_blocks,
+                tool_calls.iter().map(ToolCall::to_tool_use_block),
+            );
 
             let assistant_message_id = if !content_blocks.is_empty() {
                 let token_usage = Some(crate::session::StoredTokenUsage {
@@ -1465,17 +1429,7 @@ impl Agent {
                     "Graceful shutdown - skipping {} tool call(s)",
                     tool_calls.len()
                 ));
-                for tc in &tool_calls {
-                    self.add_message(
-                        Role::User,
-                        vec![ContentBlock::ToolResult {
-                            tool_use_id: tc.id.clone(),
-                            content: "[Skipped - server reloading]".to_string(),
-                            is_error: Some(true),
-                            verdict: Some(crate::tool::ToolVerdict::Interrupted),
-                        }],
-                    );
-                }
+                self.write_shutdown_skipped_calls(&tool_calls, &event_tx);
                 self.save_session()?;
                 break;
             }
@@ -1533,6 +1487,11 @@ impl Agent {
             let mut round_budget =
                 super::round_budget::RoundTokenBudget::seed(&self.registry.compaction(), round_messages).await;
             for group in groups {
+                if self.is_graceful_shutdown() {
+                    self.write_shutdown_skipped_calls(&tool_calls[group.start..], &event_tx);
+                    self.save_session()?;
+                    return Ok(());
+                }
                 // === INJECTION POINT C (before): Check for urgent abort before each group (except first) ===
                 if group.start > 0 && self.has_urgent_interrupt() {
                     let skipped = tool_calls.len() - group.start;
@@ -1592,20 +1551,9 @@ impl Agent {
                         StreamedGroupOutcome::Continue => {}
                     }
                     if self.is_graceful_shutdown() {
-                        // The group was interrupted by a server reload: every
-                        // later call owes a result too, so the next request is
-                        // formed from a valid transcript.
-                        for remaining_tc in &tool_calls[group.end..] {
-                            self.add_message(
-                                Role::User,
-                                vec![ContentBlock::ToolResult {
-                                    tool_use_id: remaining_tc.id.clone(),
-                                    content: RELOAD_SKIP.to_string(),
-                                    is_error: Some(true),
-                                    verdict: Some(crate::tool::ToolVerdict::Interrupted),
-                                }],
-                            );
-                        }
+                        // The group was interrupted by a server reload or cancel:
+                        // every later call owes a terminal event and a result too.
+                        self.write_shutdown_skipped_calls(&tool_calls[group.end..], &event_tx);
                         self.save_session()?;
                         return Ok(());
                     }
@@ -1618,10 +1566,7 @@ impl Agent {
                 let message_id = assistant_message_id.clone().unwrap_or_else(|| self.session.id.clone());
 
                 if let Some(error_msg) = tc.validation_error() {
-                    malformed_calls.push(MalformedToolCallInfo {
-                        name: tc.name.clone(),
-                        error: error_msg.clone(),
-                    });
+                    malformed_calls.push(MalformedToolCallInfo::malformed(&tc.name, &error_msg));
                     logging::warn(&error_msg);
                     let _ = event_tx.send(ServerEvent::ToolDone {
                         id: tc.id.clone(),
@@ -1643,11 +1588,17 @@ impl Agent {
                     continue;
                 }
 
+                if let Some(message) = self.refuse_tool_call(&tc.name) {
+                    self.write_loop_guard_result(tc, &message, &event_tx);
+                    malformed_calls.push(MalformedToolCallInfo::refused(&tc.name, &message));
+                    tool_results_dirty = true;
+                    continue;
+                }
+
                 // A call that passed validation is genuinely valid even if
                 // the tool itself later fails: it resets the malformed-round
                 // bound in handle_malformed_tool_round below.
                 executed_valid_call = true;
-                self.validate_tool_allowed(&tc.name)?;
 
                 let is_native_tool = HORON_AGENT_NATIVE_TOOLS.contains(&tc.name.as_str());
 
@@ -1837,7 +1788,7 @@ impl Agent {
                                 // A one-member group is part of the same round, so
                                 // it spends from the same budget as the concurrent
                                 // groups around it.
-                                let mut output = round_budget.admit(&tc.name, output);
+                                let mut output = round_budget.admit_for(&self.session.id, &tc.name, output);
                                 if let Some(reminder) = rule_passive.take() {
                                     output.output.push_str(&reminder);
                                 }
@@ -1888,10 +1839,10 @@ impl Agent {
                                     ));
                                     break;
                                 }
-                                let error_msg = format!("Error: {}", e);
+                                let error_msg = format!("Error: {}", crate::util::format_error_chain(&e));
                                 self.note_a2ui_round_failure();
                                 let verdict = tool_failure_verdict(&e);
-                                tool_wait::send_queued_approval(&event_tx, &self.session.id, &tc.name, &e);
+                                tool_wait::send_queued_approval(&event_tx, &self.session.id, &e);
                                 let _ = event_tx.send(ServerEvent::ToolDone {
                                     id: tc.id.clone(),
                                     name: tc.name.clone(),
@@ -1950,7 +1901,7 @@ impl Agent {
                             name: tc.name.clone(),
                             output: interrupted_msg.clone(),
                             error: if is_error {
-                                Some("interrupted by reload".to_string())
+                                Some(cut_off::error().to_string())
                             } else {
                                 None
                             },
@@ -1970,18 +1921,8 @@ impl Agent {
                         );
                         self.save_session()?;
 
-                        // Add results for any remaining tools too
-                        for remaining_tc in &tool_calls[(tool_index + 1)..] {
-                            self.add_message(
-                                Role::User,
-                                vec![ContentBlock::ToolResult {
-                                    tool_use_id: remaining_tc.id.clone(),
-                                    content: "[Skipped - server reloading]".to_string(),
-                                    is_error: Some(true),
-                                    verdict: Some(crate::tool::ToolVerdict::Interrupted),
-                                }],
-                            );
-                        }
+                        // Close and record results for any remaining tools too
+                        self.write_shutdown_skipped_calls(&tool_calls[(tool_index + 1)..], &event_tx);
                         self.save_session()?;
                         return Ok(());
                     }
@@ -2142,6 +2083,10 @@ enum StreamedGroupMember {
     RuleBlocked {
         message: String,
     },
+    /// The session does not allow this tool; the message is the error result.
+    Refused {
+        message: String,
+    },
     /// A loop-guard stop earlier in the same group ended the turn before this
     /// call was dispatched.
     Skipped,
@@ -2161,15 +2106,25 @@ enum StreamedGroupOutcome {
 }
 
 impl Agent {
-    /// Emit the terminal event and the stored result of a call the loop guard
-    /// kept from running, at that call's own index.
+    /// Emit the terminal event and the stored result of a call the loop guard,
+    /// a stream rule or the tool policy kept from running, at its own index.
     fn write_loop_guard_result(&mut self, tc: &ToolCall, message: &str, event_tx: &mpsc::UnboundedSender<ServerEvent>) {
+        self.write_unrun_result(tc, message, crate::tool::ToolVerdict::Rejected, event_tx);
+    }
+
+    fn write_unrun_result(
+        &mut self,
+        tc: &ToolCall,
+        message: &str,
+        verdict: crate::tool::ToolVerdict,
+        event_tx: &mpsc::UnboundedSender<ServerEvent>,
+    ) {
         let _ = event_tx.send(ServerEvent::ToolDone {
             id: tc.id.clone(),
             name: tc.name.clone(),
             output: message.to_string(),
             error: Some(message.to_string()),
-            verdict: Some(crate::tool::ToolVerdict::Rejected),
+            verdict: Some(verdict),
         });
         self.add_message(
             Role::User,
@@ -2177,7 +2132,7 @@ impl Agent {
                 tool_use_id: tc.id.clone(),
                 content: message.to_string(),
                 is_error: Some(true),
-                verdict: Some(crate::tool::ToolVerdict::Rejected),
+                verdict: Some(verdict),
             }],
         );
     }
@@ -2199,17 +2154,9 @@ impl Agent {
         event_tx: &mpsc::UnboundedSender<ServerEvent>,
         in_flight: Option<&mut InFlightGuard>,
     ) {
-        // Add tool_results for all remaining skipped tools to maintain valid history
-        for skipped_tc in &tool_calls[first_unwritten..] {
-            self.add_message(
-                Role::User,
-                vec![ContentBlock::ToolResult {
-                    tool_use_id: skipped_tc.id.clone(),
-                    content: USER_INTERRUPT_SKIP.to_string(),
-                    is_error: Some(true),
-                    verdict: Some(crate::tool::ToolVerdict::Interrupted),
-                }],
-            );
+        // Every remaining call keeps its result, and the client that saw it start sees it end.
+        for tc in &tool_calls[first_unwritten..] {
+            self.write_unrun_result(tc, USER_INTERRUPT_SKIP, crate::tool::ToolVerdict::Interrupted, event_tx);
         }
         let injected = self.inject_soft_interrupts(in_flight).await;
         if !injected.is_empty() {
@@ -2269,7 +2216,7 @@ impl Agent {
     /// When the server reloads mid-group, [`super::tool_round::run_group`]
     /// reports the members that produced a result plus the indexes that did
     /// not. Completed work is applied, and every unapplied index of the GROUP
-    /// gets a `[Skipped - server reloading]` result, so the transcript always
+    /// gets a `cut_off::skipped_call` result, so the transcript always
     /// holds exactly one `tool_result` per `tool_use`.
     ///
     /// The loop guard is consulted once here for the whole group, before any
@@ -2305,7 +2252,6 @@ impl Agent {
         // call and an SDK-provided result never reach a tool, but each still
         // owes one tool result and one terminal event at its own index.
         let mut members: Vec<StreamedGroupMember> = Vec::with_capacity(group.len());
-        let mut validation_error: Option<anyhow::Error> = None;
         for index in group.range() {
             let tc = &tool_calls[index];
 
@@ -2314,17 +2260,15 @@ impl Agent {
                 continue;
             }
 
+            if let Some(message) = self.refuse_tool_call(&tc.name) {
+                members.push(StreamedGroupMember::Refused { message });
+                continue;
+            }
+
             // A call that passed validation is genuinely valid even if the tool
             // itself later fails: it resets the malformed-round bound in
             // handle_malformed_tool_round below.
             *executed_valid_call = true;
-            if let Err(error) = self.validate_tool_allowed(&tc.name) {
-                // The members resolved before this one still run and land
-                // first, exactly as they did when the round was one call at a
-                // time.
-                validation_error = Some(error);
-                break;
-            }
 
             let is_native_tool = HORON_AGENT_NATIVE_TOOLS.contains(&tc.name.as_str());
             if let Some((sdk_content, sdk_verdict)) = sdk_tool_results.remove(&tc.id)
@@ -2484,10 +2428,7 @@ impl Agent {
             let tc = &tool_calls[index];
             match member {
                 StreamedGroupMember::Malformed { error } => {
-                    malformed_calls.push(MalformedToolCallInfo {
-                        name: tc.name.clone(),
-                        error: error.clone(),
-                    });
+                    malformed_calls.push(MalformedToolCallInfo::malformed(&tc.name, error));
                     logging::warn(error);
                     let _ = event_tx.send(ServerEvent::ToolDone {
                         id: tc.id.clone(),
@@ -2534,6 +2475,11 @@ impl Agent {
                     self.write_loop_guard_result(tc, message, event_tx);
                     *tool_results_dirty = true;
                 }
+                StreamedGroupMember::Refused { message } => {
+                    malformed_calls.push(MalformedToolCallInfo::refused(&tc.name, message));
+                    self.write_loop_guard_result(tc, message, event_tx);
+                    *tool_results_dirty = true;
+                }
                 StreamedGroupMember::Skipped => {
                     // The stop earlier in this group ended the turn before this
                     // call was dispatched; the result only keeps the transcript
@@ -2571,7 +2517,7 @@ impl Agent {
                             // The tool layer only saw the context size from
                             // before the round; the round's running total is
                             // what refuses a result once the window is spent.
-                            let mut output = round_budget.admit(&tc.name, output);
+                            let mut output = round_budget.admit_for(&self.session.id, &tc.name, output);
                             if let Some(reminder) = rule_passive.get(&index) {
                                 output.output.push_str(reminder);
                             }
@@ -2604,10 +2550,10 @@ impl Agent {
                             *tool_results_dirty = true;
                         }
                         Some(Err(e)) => {
-                            let error_msg = format!("Error: {}", e);
+                            let error_msg = format!("Error: {}", crate::util::format_error_chain(&e));
                             self.note_a2ui_round_failure();
                             let verdict = tool_failure_verdict(&e);
-                            tool_wait::send_queued_approval(event_tx, &self.session.id, &tc.name, &e);
+                            tool_wait::send_queued_approval(event_tx, &self.session.id, &e);
                             let _ = event_tx.send(ServerEvent::ToolDone {
                                 id: tc.id.clone(),
                                 name: tc.name.clone(),
@@ -2640,7 +2586,7 @@ impl Agent {
                             let (skipped, error) = if matches!(stopped, Some(super::tool_round::GroupStop::Interrupt)) {
                                 (USER_INTERRUPT_SKIP.to_string(), "interrupted by user".to_string())
                             } else {
-                                (RELOAD_SKIP.to_string(), "interrupted by reload".to_string())
+                                (cut_off::skipped_call().to_string(), cut_off::error().to_string())
                             };
                             let _ = event_tx.send(ServerEvent::ToolDone {
                                 id: tc.id.clone(),
@@ -2673,9 +2619,6 @@ impl Agent {
             self.publish_inline_tail();
         }
 
-        if let Some(error) = validation_error {
-            return Err(error);
-        }
         // A loop-guard stop wins over a simultaneous interrupt: it ends the
         // turn, and the queued interrupt is injected at the next safe point
         // instead of being claimed here.

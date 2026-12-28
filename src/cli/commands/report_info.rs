@@ -84,6 +84,14 @@ pub(super) fn run_provider_list_command(emit_json: bool) -> Result<()> {
     Ok(())
 }
 
+/// The profile `provider` runs on, as `run --json` reports it, or the runtime's
+/// own name when it runs on none.
+pub(super) fn resolved_provider_name(provider: &dyn crate::provider::Provider) -> String {
+    provider
+        .session_provider_key()
+        .unwrap_or_else(|| crate::provider_catalog::runtime_provider_display_name(provider.name()))
+}
+
 pub(super) async fn run_provider_current_command(
     choice: &ProviderChoice,
     model: Option<&str>,
@@ -94,7 +102,7 @@ pub(super) async fn run_provider_current_command(
     let report = ProviderCurrentReport {
         requested_provider: choice.as_arg_value().to_string(),
         requested_model: model.map(str::to_string),
-        resolved_provider: crate::provider_catalog::runtime_provider_display_name(provider.name()),
+        resolved_provider: resolved_provider_name(provider.as_ref()),
         selected_model: provider.model(),
         ready: unavailable_reason.is_none(),
         unavailable_reason,
@@ -150,7 +158,8 @@ pub(super) fn run_version_command(emit_json: bool) -> Result<()> {
         update_semver: horon_agent_build_meta::update_semver().to_string(),
         git_hash: horon_agent_build_meta::git_hash().to_string(),
         git_tag: horon_agent_build_meta::git_tag().to_string(),
-        build_time: crate::build::current_binary_build_time_string().unwrap_or_else(|| "unknown".to_string()),
+        build_time: crate::build::current_binary_build_time_string(horon_agent_build_meta::BUILD_UNIX_TIME)
+            .unwrap_or_else(|| "unknown".to_string()),
         git_date: horon_agent_build_meta::git_date().to_string(),
         release_build: horon_agent_build_meta::is_release_build(),
         build_profile: horon_agent_build_meta::build_profile().to_string(),
@@ -188,6 +197,12 @@ pub(super) async fn run_usage_command(emit_json: bool) -> Result<()> {
         return Ok(());
     }
 
+    if report.providers.is_empty() && !crate::config::config().providers.is_empty() {
+        println!(
+            "None of the configured providers reports a usage limit. `horon-agent stats` shows the tokens used here."
+        );
+        return Ok(());
+    }
     if report.providers.is_empty() {
         println!("No connected providers");
         println!();

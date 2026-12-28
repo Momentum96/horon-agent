@@ -18,7 +18,7 @@ import math
 import sys
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, TypedDict, cast
 
 from .errors import HarnessError
@@ -129,6 +129,7 @@ _CONTROL_EVENT_KINDS = frozenset(
         "ask_requested",
         "run_needs_human_resume",
         "soft_interrupt_injected",
+        "peer_user_message",
         "soft_interrupts_cancelled",
         "tool_done",
         "background_tool_result",
@@ -671,6 +672,13 @@ class EventStream:
 
     # --- internals ----------------------------------------------------------
 
+    def _events_before_acceptance(self) -> int:
+        """Buffered frames ahead of the first ``message_accepted``, or 0 without one."""
+        for index, (event, _, _) in enumerate(self._queue):
+            if event.get("ev") == "message_accepted":
+                return index
+        return 0
+
     def _take(self) -> dict[str, Any]:
         event, control, size = self._queue.popleft()
         if control:
@@ -1111,18 +1119,9 @@ class HoronAgentClient:
 
         instance = await launch_instance(options)
         try:
-            base = connect_options or ConnectOptions()
+            # Every option the caller set reaches the connection; only the socket is ours.
             client = await HoronAgentClient.connect(
-                ConnectOptions(
-                    socket_path=instance.socket_path,
-                    client_name=base.client_name,
-                    supports_user_response=base.supports_user_response,
-                    supports_ask_requests=base.supports_ask_requests,
-                    supports_permission_requests=base.supports_permission_requests,
-                    max_pending_requests=base.max_pending_requests,
-                    transport=base.transport,
-                    request_timeout_ms=base.request_timeout_ms,
-                )
+                replace(connect_options or ConnectOptions(), socket_path=instance.socket_path)
             )
             client._instance = instance
             return client
@@ -1275,6 +1274,10 @@ class HoronAgentClient:
             return
         self._closed = True
         self._tool_callbacks.close()
+        if error is not None and not isinstance(error, HarnessError):
+            lost = HarnessError("disconnected", f"{_PENDING_ERROR}: {error}")
+            lost.__cause__ = error
+            error = lost
         self._close_error = error or HarnessError("disconnected", _PENDING_ERROR)
         for waiter in list(self._pending.values()):
             if waiter.handle is not None:
@@ -1767,28 +1770,47 @@ class HoronAgentClient:
                 }
             )
             return
-        accepted: asyncio.Task[None] | None = None
-        if wait_for_accept:
-            accepted = asyncio.get_running_loop().create_task(
-                self._wait_for_event(
-                    lambda frame: frame.get("ev") == "message_accepted" and frame.get("session_id") == session_id,
-                    accept_timeout_ms,
-                )
+        await self._send_turn(
+            {
+                "req": "send_message",
+                "session_id": session_id,
+                "content": content,
+                "images": attached_images,
+            },
+            accept_timeout_ms if wait_for_accept else None,
+        )
+
+    async def _send_turn(self, request: dict[str, Any], accept_timeout_ms: float | None) -> None:
+        """Write a message that starts a turn and wait until the agent has it.
+
+        An accepted message gets no reply, so only a refusal answers the request.
+        """
+        if accept_timeout_ms is None:
+            self.notify(request)
+            return
+        session_id = request["session_id"]
+        loop = asyncio.get_running_loop()
+        accepted = loop.create_task(
+            self._wait_for_event(
+                lambda frame: frame.get("ev") == "message_accepted" and frame.get("session_id") == session_id,
+                accept_timeout_ms,
             )
+        )
+        refusal: asyncio.Future[dict[str, Any]] = loop.create_future()
+        refusal.add_done_callback(_consume_future_exception)
+        request_id = self._next_id
+        self._pending[request_id] = _Pending(refusal, None, None)
         try:
-            self.notify(
-                {
-                    "req": "send_message",
-                    "session_id": session_id,
-                    "content": content,
-                    "images": attached_images,
-                }
-            )
-            if accepted is not None:
-                await accepted
+            self.notify(request)
+            waits: set[asyncio.Future[Any]] = {accepted, refusal}
+            await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
         finally:
-            if accepted is not None and not accepted.done():
-                accepted.cancel()
+            self._pending.pop(request_id, None)
+            accepted.cancel()
+        if refusal.done():
+            frame = refusal.result()
+            if frame.get("ev") == "error":
+                raise HarnessError(str(frame.get("code")), str(frame.get("message")))
 
     async def send_system_reminder(self, session_id: str, reminder: str) -> None:
         """Submit a hidden recovery continuation without awaiting message acceptance."""
@@ -1837,29 +1859,15 @@ class HoronAgentClient:
         The reminder guides the model without appearing in the visible transcript.
         """
         reminder = system_reminder.strip() if system_reminder is not None else ""
-        accepted: asyncio.Task[None] | None = None
-        if wait_for_accept:
-            accepted = asyncio.get_running_loop().create_task(
-                self._wait_for_event(
-                    lambda frame: frame.get("ev") == "message_accepted" and frame.get("session_id") == session_id,
-                    accept_timeout_ms,
-                )
-            )
-        try:
-            request: dict[str, Any] = {
-                "req": "send_message",
-                "session_id": session_id,
-                "content": content,
-                "images": images or [],
-            }
-            if reminder:
-                request["system_reminder"] = reminder
-            self.notify(request)
-            if accepted is not None:
-                await accepted
-        finally:
-            if accepted is not None and not accepted.done():
-                accepted.cancel()
+        request: dict[str, Any] = {
+            "req": "send_message",
+            "session_id": session_id,
+            "content": content,
+            "images": images or [],
+        }
+        if reminder:
+            request["system_reminder"] = reminder
+        await self._send_turn(request, accept_timeout_ms if wait_for_accept else None)
 
     async def cancel(self, session_id: str) -> None:
         await self._request_ok({"req": "cancel", "session_id": session_id})
@@ -3011,10 +3019,23 @@ class HoronAgentClient:
         of one turn out. ``text`` includes all narration in the turn. Use
         ``final_text`` for the last framed assistant message. Streaming
         consumers should use :meth:`events` instead.
+
+        ``auto_approve`` allows every tool call of this turn that waits for
+        approval, once each. The daemon holds a call for an answer only on a
+        connection opened with ``supports_permission_requests=True``. On any
+        other connection it refuses the call at once, and there is nothing to
+        answer.
         """
         stream = self.events(session_id)
-        await self.send_message(session_id, content, images or [])
+        try:
+            await self.send_message(session_id, content, images or [])
+        except BaseException:
+            await stream.aclose()
+            raise
 
+        # The end of a turn before this one may still have been on its way when
+        # the message was sent. It answers nothing here.
+        stale = stream._events_before_acceptance()
         result = TurnResult()
         parts: list[AssistantTextMessage] = []
         messages_by_id: dict[str, AssistantTextMessage] = {}
@@ -3040,6 +3061,9 @@ class HoronAgentClient:
             async for event in stream:
                 if on_event is not None:
                     on_event(event)
+                if stale:
+                    stale -= 1
+                    continue
                 kind = event.get("ev")
                 if kind == "text_delta":
                     text = str(event.get("text", ""))
@@ -3078,8 +3102,11 @@ class HoronAgentClient:
                         cache_read_input=event.get("cache_read_input"),
                         cache_creation_input=event.get("cache_creation_input"),
                     )
-                elif kind == "permission_request":
-                    if auto_approve:
+                elif kind in ("permission_request", "approval_pending"):
+                    # The daemon asks with `approval_pending`; `permission_request` is
+                    # the older frame. With `message_pending` another client's turn
+                    # asks, and that client answers.
+                    if auto_approve and event.get("message_pending") is not True:
                         await self.respond_to_permission(session_id, str(event.get("request_id", "")), "allow")
                 elif kind == "turn_stopped":
                     result.stop_reason = event.get("reason")
@@ -3095,6 +3122,14 @@ class HoronAgentClient:
                         )
                     )
                 elif kind == "turn_done":
+                    if event.get("message_pending") is True:
+                        # Another client's turn ran first: none of it answers
+                        # this message.
+                        result = TurnResult()
+                        parts.clear()
+                        messages_by_id.clear()
+                        completed.clear()
+                        continue
                     return finish()
                 elif kind == "error":
                     raise HarnessError(
@@ -3104,7 +3139,7 @@ class HoronAgentClient:
         finally:
             await stream.aclose()
 
-        return finish()
+        raise self._close_error or HarnessError("disconnected", _PENDING_ERROR)
 
     async def run_structured(
         self,

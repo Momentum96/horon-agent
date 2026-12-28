@@ -61,6 +61,7 @@ pub(crate) fn run(command: &ConfigCommand) -> Result<()> {
 }
 
 fn get(key: &str) -> Result<()> {
+    Config::check_managed()?;
     Config::load_strict()?;
     let needle = match key.trim() {
         "display.language" => "language",
@@ -127,7 +128,9 @@ fn set(key: &str, value: &str) -> Result<()> {
             );
             Ok(())
         }
-        _ => anyhow::bail!("Setting '{key}' is not writable via `config set`; edit config.toml directly."),
+        _ => anyhow::bail!(
+            "`config set` does not write '{key}'. It writes language, timezone, memory.backend and memory backend options such as mnemopi.recall_limit; put any other setting in config.toml and run `config check`."
+        ),
     }
 }
 
@@ -157,6 +160,7 @@ fn check(json: bool) -> Result<()> {
 /// config file that does not parse is an error here: the defaults startup would
 /// fall back to are not what the file says.
 fn show(json: bool) -> Result<()> {
+    Config::check_managed()?;
     Config::load_strict()?;
     let settings: Vec<Setting> = effective_settings()
         .into_iter()

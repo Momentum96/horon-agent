@@ -48,7 +48,12 @@ impl AstGrepTool {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AstGrepInput {
+    #[serde(default, rename = "intent")]
+    _intent: Option<String>,
+    #[serde(default, rename = "accept_large_output")]
+    _accept_large_output: Option<bool>,
     pattern: String,
     /// One path or several; `paths` is accepted too, so a call that used the
     /// edit tool's field name still searches what it named instead of
@@ -144,28 +149,46 @@ impl Tool for AstGrepTool {
                 .map(|path| ctx.resolve_path(Path::new(path)))
                 .collect()
         };
-        if let Some(missing) = roots.iter().find(|root| !root.exists()) {
-            anyhow::bail!("Path not found: {}", missing.display());
-        }
         let explicit = explicit_lang
             .map(|name| resolve_lang(Some(name), Path::new("")))
             .transpose()?;
 
         let mut files = Vec::new();
+        let mut seen_files: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
         for root in &roots {
-            if root.is_file() {
-                files.push(root.clone());
+            super::path_policy::enforce_path("read", root, &ctx)?;
+            let meta = match tokio::fs::metadata(root).await {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    anyhow::bail!("Path not found: {}", root.display());
+                }
+                Err(error) => return Err(error.into()),
+            };
+            if meta.is_file() {
+                if explicit.is_some() || Lang::from_path(root).is_some() {
+                    let identity = super::path_policy::resolve_target_realpath(root).unwrap_or_else(|_| root.clone());
+                    if seen_files.insert(identity) {
+                        files.push(root.clone());
+                    }
+                }
+            } else if meta.is_dir() {
+                for walked in files_under(root) {
+                    if super::path_policy::enforce_path("read", &walked, &ctx).is_ok()
+                        && crate::approval_grants::restricted_path_match(&walked, ctx.working_dir.as_deref()).is_none()
+                    {
+                        let identity =
+                            super::path_policy::resolve_target_realpath(&walked).unwrap_or_else(|_| walked.clone());
+                        if seen_files.insert(identity) {
+                            files.push(walked);
+                        }
+                    }
+                }
             } else {
-                files.extend(files_under(root));
+                anyhow::bail!("Not a regular file or directory: {}", root.display());
             }
         }
         let scanned = files.len();
         let base = ctx.resolve_path(Path::new("."));
-        let scan_root = match roots.as_slice() {
-            [root] if root.is_file() => root.parent().unwrap_or(root),
-            [root] => root.as_path(),
-            _ => base.as_path(),
-        };
         let mut grouped: BTreeMap<String, Vec<AstMatch>> = BTreeMap::new();
         let mut compiled: HashMap<Lang, CompiledPattern> = HashMap::new();
         let mut total = 0usize;
@@ -181,7 +204,7 @@ impl Tool for AstGrepTool {
                     None => continue,
                 },
             };
-            let Ok(source) = tokio::fs::read_to_string(&file).await else {
+            let Ok(source) = super::file_write::read_regular_text(&file).await else {
                 continue;
             };
             let matcher = match compiled.entry(lang) {
@@ -194,11 +217,7 @@ impl Tool for AstGrepTool {
             if found.is_empty() {
                 continue;
             }
-            let display = file
-                .strip_prefix(scan_root)
-                .unwrap_or(&file)
-                .to_string_lossy()
-                .replace('\\', "/");
+            let display = super::path_suffix::relative_display(&base, &file);
             let bucket = grouped.entry(display).or_default();
             for found in found {
                 if total >= limit {
@@ -251,9 +270,12 @@ impl AstEditTool {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AstEditInput {
     #[serde(default)]
     intent: Option<String>,
+    #[serde(default, rename = "accept_large_output")]
+    _accept_large_output: Option<bool>,
     ops: Vec<AstEditOp>,
     #[serde(
         default,
@@ -268,6 +290,7 @@ struct AstEditInput {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AstEditOp {
     pattern: String,
     rewrite: String,
@@ -346,24 +369,43 @@ impl Tool for AstEditTool {
             .map(|name| resolve_lang(Some(name), Path::new("")))
             .transpose()?;
 
-        let mut compiled_ops: HashMap<Lang, Vec<CompiledPattern>> = HashMap::new();
-        let mut plans: Vec<FilePlan> = Vec::new();
+        let mut resolved_targets: Vec<(&str, PathBuf)> = Vec::with_capacity(params.paths.len());
+        let mut seen_identities: HashMap<PathBuf, &str> = HashMap::with_capacity(params.paths.len());
         for authored in &params.paths {
             let path = ctx.resolve_path(Path::new(authored));
-            if !path.exists() {
-                anyhow::bail!("File not found: {authored}");
-            }
-            if !path.is_file() {
-                anyhow::bail!("Not a file: {authored}; name the files to rewrite.");
-            }
             super::path_policy::enforce_path("write", &path, &ctx)?;
+            let meta = match tokio::fs::metadata(&path).await {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    anyhow::bail!("File not found: {authored}");
+                }
+                Err(error) => return Err(super::file_write::unreadable_text(authored, &error)),
+            };
+            if !meta.is_file() {
+                anyhow::bail!("Not a regular file: {authored}; name the files to rewrite.");
+            }
+            let identity = super::path_policy::resolve_target_realpath(&path).unwrap_or_else(|_| path.clone());
+            if let Some(first) = seen_identities.insert(identity, authored.as_str()) {
+                if first == authored.as_str() {
+                    anyhow::bail!("Duplicate path in `paths`: {authored} is listed more than once.");
+                }
+                anyhow::bail!("Duplicate path in `paths`: {authored} resolves to the same file as {first}.");
+            }
+            resolved_targets.push((authored.as_str(), path));
+        }
+
+        let _locks = super::file_lock::lock_all(resolved_targets.iter().map(|(_, path)| path.clone())).await;
+
+        let mut compiled_ops: HashMap<Lang, Vec<CompiledPattern>> = HashMap::new();
+        let mut plans: Vec<FilePlan> = Vec::with_capacity(resolved_targets.len());
+        for (authored, path) in resolved_targets {
             let lang = match explicit {
                 Some(lang) => lang,
                 None => resolve_lang(None, &path)?,
             };
-            let original = tokio::fs::read_to_string(&path)
+            let original = super::file_write::read_regular_text(&path)
                 .await
-                .map_err(|error| anyhow::anyhow!("cannot read {authored} as UTF-8 text: {error}"))?;
+                .map_err(|error| super::file_write::unreadable_text(authored, &error))?;
             let patterns = match compiled_ops.entry(lang) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
@@ -377,13 +419,14 @@ impl Tool for AstEditTool {
             let mut rewritten = original.clone();
             let mut replacements = 0usize;
             for (pattern, op) in patterns.iter().zip(&params.ops) {
-                let (next, count) = pattern.rewrite(&rewritten, &op.rewrite)?;
+                let rewrite = super::file_write::in_line_endings_of(&original, &op.rewrite);
+                let (next, count) = pattern.rewrite(&rewritten, &rewrite)?;
                 rewritten = next;
                 replacements += count;
             }
             plans.push(FilePlan {
                 path,
-                display: authored.clone(),
+                display: authored.to_owned(),
                 original,
                 rewritten,
                 replacements,
@@ -427,7 +470,6 @@ impl Tool for AstEditTool {
         // Records what was written also when a later file fails.
         let mut journal = super::undo::Journal::begin(&ctx);
         for plan in &changed {
-            let _lock = super::file_lock::lock(&plan.path).await;
             let before = super::undo::capture(&plan.path).await;
             if before != super::undo::bytes(plan.original.as_bytes()) {
                 anyhow::bail!(

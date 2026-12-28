@@ -16,9 +16,9 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::io::AsyncReadExt;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+mod background_label;
 mod direnv;
 mod foreground_worker;
 mod login_state;
@@ -238,41 +238,6 @@ fn parse_progress_kind(kind: Option<&str>) -> BackgroundTaskProgressKind {
         Some("indeterminate") => BackgroundTaskProgressKind::Indeterminate,
         _ => BackgroundTaskProgressKind::Determinate,
     }
-}
-
-fn summarize_background_command(description: Option<&str>, command: &str) -> String {
-    if let Some(description) = description.map(str::trim).filter(|description| !description.is_empty()) {
-        return truncate_str(description, 28).to_string();
-    }
-
-    let trimmed = command.trim();
-    if trimmed.is_empty() {
-        return "bash".to_string();
-    }
-
-    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-    let start = tokens.iter().position(|token| !token.contains('=')).unwrap_or(0);
-    let tokens = &tokens[start..];
-    if tokens.is_empty() {
-        return truncate_str(trimmed, 28).to_string();
-    }
-
-    let label = match tokens {
-        ["python" | "python3" | "bash" | "sh" | "node", script, ..] => std::path::Path::new(script)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or(script)
-            .to_string(),
-        ["cargo", subcommand, ..] => format!("cargo {}", subcommand),
-        ["npm" | "pnpm" | "yarn", command, script, ..] if *command == "run" => {
-            format!("{} {} {}", tokens[0], command, script)
-        }
-        [first, second, ..] => format!("{} {}", first, second),
-        [first] => first.to_string(),
-        [] => "bash".to_string(),
-    };
-
-    truncate_str(&label, 28).to_string()
 }
 
 fn parse_progress_marker_with_checkpoint(line: &str) -> Option<(BackgroundTaskProgress, bool)> {
@@ -870,18 +835,25 @@ fn validate_bash_cwd(explicit: Option<&str>) -> Result<()> {
 /// Start directory for one call: an explicit `cwd` argument wins, then the
 /// directory the session's previous call ended in, then the session working
 /// directory. A remembered path that no longer exists falls back to the session
-/// directory instead of failing to spawn.
-fn resolve_bash_start_dir(explicit: Option<&str>, ctx: &ToolContext, session_cwd: bool) -> Option<PathBuf> {
+/// directory. A missing session directory is named here, because the failed
+/// spawn would read as if the command were the thing that is missing.
+fn resolve_bash_start_dir(explicit: Option<&str>, ctx: &ToolContext, session_cwd: bool) -> Result<Option<PathBuf>> {
     if let Some(dir) = explicit.map(str::trim).filter(|dir| !dir.is_empty()) {
-        return Some(PathBuf::from(dir));
+        return Ok(Some(PathBuf::from(dir)));
     }
     if session_cwd
         && let Some(dir) = bash_session_cwd(&ctx.session_id)
         && dir.is_dir()
     {
-        return Some(dir);
+        return Ok(Some(dir));
     }
-    ctx.working_dir.clone()
+    if let Some(dir) = ctx.working_dir.as_deref().filter(|dir| !dir.is_dir()) {
+        anyhow::bail!(
+            "The session's working directory does not exist: {}. Create it, or pass `cwd` with a directory that exists.",
+            dir.display()
+        );
+    }
+    Ok(ctx.working_dir.clone())
 }
 
 /// The per-call temp file the child shell writes its final directory into.
@@ -955,9 +927,9 @@ impl Drop for BashCwdCapture {
 
 /// The suffix starts on its own line so a trailing comment, `&`, or heredoc in
 /// the caller's command cannot swallow it, and it re-raises that command's own
-/// status rather than its own.
+/// status rather than its own. The shell's own errors are no output of the command.
 fn with_cwd_capture(command: &str) -> String {
-    format!("{command}\n__st=$?; pwd > \"$HORON_AGENT_CWD_FILE\" 2>/dev/null; exit $__st")
+    format!("{command}\n__st=$?; pwd 2>/dev/null > \"$HORON_AGENT_CWD_FILE\"; exit $__st")
 }
 
 fn client_terminal_env(session_id: &str, capture: Option<&BashCwdCapture>) -> Vec<(String, String)> {
@@ -996,18 +968,18 @@ fn format_client_terminal_output(session_id: &str, outcome: client_terminal::Ter
             format!("{notice}\n\n{body}")
         };
     }
-    let mut formatted = format_command_output(session_id, "client terminal", body, exit_code);
-    if let Some(signal) = signal {
-        formatted.push_str(&format!("\n\nSignal: {signal}"));
-    }
-    formatted
+    format_command_output(session_id, "client terminal", body, exit_code, signal)
 }
 
 /// How a foreground command exited, for the ACP v2 terminal view
 /// (`ToolExit`, sent by the turn loop).
 fn exit_status_metadata(status: &std::process::ExitStatus) -> serde_json::Value {
-    let signal = horon_agent_platform::signal::exit_signal(status).map(horon_agent_platform::signal::signal_name);
-    json!({ "exit_status": { "exit_code": status.code(), "signal": signal } })
+    json!({ "exit_status": { "exit_code": status.code(), "signal": exit_signal_name(status) } })
+}
+
+/// The signal that ended the shell itself, which then has no exit code.
+fn exit_signal_name(status: &std::process::ExitStatus) -> Option<String> {
+    horon_agent_platform::signal::exit_signal(status).map(horon_agent_platform::signal::signal_name)
 }
 
 /// Owns a bridged process until it exits or the calling cell is dropped.
@@ -1048,7 +1020,13 @@ impl Drop for ForegroundChild {
 /// an over-budget result is cut by [`super::artifacts::condense_for_context`],
 /// and an opt-in minimizer replaces progress chatter with a summary that points
 /// at the raw artifact.
-fn format_command_output(session_id: &str, command: &str, output: String, exit_code: Option<i32>) -> String {
+fn format_command_output(
+    session_id: &str,
+    command: &str,
+    output: String,
+    exit_code: Option<i32>,
+    signal: Option<String>,
+) -> String {
     let mut output = if bash_minimizer_enabled() {
         match super::minimizer::minimize(command, &output, exit_code) {
             Some(minimized) => {
@@ -1073,6 +1051,9 @@ fn format_command_output(session_id: &str, command: &str, output: String, exit_c
     if let Some(code) = exit_code.filter(|code| *code != 0) {
         output.push_str(&format!("\n\nExit code: {}", code));
         output.extend(crate::sandbox::denial_note(&output, exit_code));
+    }
+    if let Some(signal) = signal {
+        output.push_str(&format!("\n\nSignal: {signal} (the shell was killed)"));
     }
 
     if output.trim().is_empty() {
@@ -1117,10 +1098,13 @@ impl BashTool {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BashInput {
     command: String,
     #[serde(default)]
     intent: Option<String>,
+    #[serde(default, rename = "accept_large_output")]
+    _accept_large_output: Option<bool>,
     #[serde(default)]
     timeout: Option<u64>,
     #[serde(default)]
@@ -1164,6 +1148,7 @@ struct BashInput {
 
 /// Readiness checks for a named service.
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ReadySpec {
     /// Regex matched against the last 64 KiB of the task's output.
     #[serde(default)]
@@ -1460,6 +1445,11 @@ impl Tool for BashTool {
 
         // An explicit start directory is checked before anything is spawned, so
         // a typo cannot look like a command that ran somewhere unexpected.
+        params.cwd = params.cwd.filter(|dir| !dir.trim().is_empty()).map(|dir| {
+            ctx.resolve_path(std::path::Path::new(dir.trim()))
+                .to_string_lossy()
+                .into_owned()
+        });
         validate_bash_cwd(params.cwd.as_deref())?;
 
         // Live notices are a background-only feature, so an invalid pattern or a
@@ -1605,7 +1595,7 @@ impl BashTool {
         let has_stdin_channel = !bridged && ctx.stdin_request_tx.is_some();
 
         let session_cwd = !bridged && bash_session_cwd_enabled();
-        let start_dir = resolve_bash_start_dir(params.cwd.as_deref(), ctx, session_cwd);
+        let start_dir = resolve_bash_start_dir(params.cwd.as_deref(), ctx, session_cwd)?;
         let direnv = direnv::load(start_dir.as_deref(), ctx).await?;
         let cwd_capture = session_cwd.then(BashCwdCapture::new);
         let command_text = if cwd_capture.is_some() {
@@ -1637,7 +1627,7 @@ impl BashTool {
                 tool_call_id: Some(ctx.tool_call_id.clone()),
             };
             match client_terminal::create(&bridge, &request).await {
-                Ok(terminal_id) => {
+                client_terminal::CreateTerminal::Created(terminal_id) => {
                     let outcome = client_terminal::run(Arc::clone(&bridge), terminal_id, &request).await;
                     // The client ran the wrapped command, so its end directory is
                     // known now; a capture the shell never wrote leaves the session
@@ -1650,7 +1640,8 @@ impl BashTool {
                         ToolOutput::new(format_client_terminal_output(&ctx.session_id, outcome?)).with_title(title),
                     );
                 }
-                Err(error) => crate::logging::warn(&format!(
+                client_terminal::CreateTerminal::Cancelled(error) => return Err(error),
+                client_terminal::CreateTerminal::Unavailable(error) => crate::logging::warn(&format!(
                     "[bash] ACP client terminal could not be created, running locally: {error:#}"
                 )),
             }
@@ -1696,7 +1687,8 @@ impl BashTool {
         if let Some(ref dir) = start_dir {
             command.current_dir(dir);
         }
-        let mut child = command.spawn()?;
+        let mut child = (command.spawn())
+            .map_err(|error| anyhow::anyhow!("Cannot start the shell: {error}. Is `bash` installed and on `PATH`?"))?;
         // The terminal descriptors were moved into `command` for the child; drop
         // the parent's copies now so the master end reports end-of-file once the
         // child exits instead of waiting on a slave the parent still holds.
@@ -1743,7 +1735,7 @@ impl BashTool {
         // dedicated task so that, if it exceeds the foreground timeout, we can hand
         // the still-running task off to the background manager instead of killing it.
         // Arm the process-tree cleanup before the worker can be cancelled.
-        let (mut process_group_guard, shutdown) = foreground_worker::prepare(ctx, child_pid, bridged, has_terminal);
+        let (mut process_group_guard, shutdown) = foreground_worker::prepare(ctx, child_pid, bridged);
         let cancel_on_shutdown = shutdown.is_some();
         let mut child = ForegroundChild {
             child: Some(child),
@@ -1838,7 +1830,13 @@ impl BashTool {
                 }
                 output.push_str(&stderr.text);
             }
-            let mut output = format_command_output(&output_session_id, &output_command, output, status.code());
+            let mut output = format_command_output(
+                &output_session_id,
+                &output_command,
+                output,
+                status.code(),
+                exit_signal_name(&status),
+            );
             if dropped_bytes != 0 {
                 output.push_str(&format!(
                     "\n[horon: shell capture omitted {dropped_bytes} bytes before artifact storage; those bytes are unavailable.]"
@@ -1882,7 +1880,8 @@ impl BashTool {
                 // Timed out, but the command is still running. Instead of killing
                 // it, promote it to a background task so it keeps running, renders
                 // as a background-task card, and the agent is told where to find it.
-                let display_name = summarize_background_command(params.intent.as_deref(), &params.command);
+                let display_name =
+                    background_label::summarize_background_command(params.intent.as_deref(), &params.command);
                 let finalized = crate::background::global().subscribe_finalized();
                 let info = crate::background::global()
                     .adopt_with_options_for_tool_call(
@@ -1897,8 +1896,14 @@ impl BashTool {
                         work_handle,
                     )
                     .await;
-                // The background manager now owns this intentionally promoted worker.
+                // The background manager now owns this intentionally promoted worker,
+                // and the pid lets it end the children of the command too.
                 local_worker.disarm();
+                if child_pid != 0 {
+                    crate::background::global()
+                        .record_task_pid(&info.task_id, child_pid)
+                        .await?;
+                }
                 crate::server::background_work::report_started(
                     &ctx.session_id,
                     &ctx.tool_call_id,
@@ -1971,11 +1976,11 @@ impl BashTool {
         let started_at = Timestamp::now().to_rfc3339();
         let started = Instant::now();
         let manager = crate::background::global();
-        let info = manager.reserve_task_info();
-        let display_name = summarize_background_command(params.intent.as_deref(), &params.command);
+        let info = manager.reserve_task_info()?;
+        let display_name = background_label::summarize_background_command(params.intent.as_deref(), &params.command);
 
         let session_cwd = bash_session_cwd_enabled();
-        let start_dir = resolve_bash_start_dir(params.cwd.as_deref(), ctx, session_cwd);
+        let start_dir = resolve_bash_start_dir(params.cwd.as_deref(), ctx, session_cwd)?;
         let direnv = direnv::load(start_dir.as_deref(), ctx).await?;
         // The state file is only read when the child is seen to exit here. A run
         // that is handed to the background manager never updates the session
@@ -2000,7 +2005,7 @@ impl BashTool {
         }
 
         let mut exits = horon_agent_platform::signal::ChildExits::watch();
-        let mut child = horon_agent_platform::spawn_detached(&mut cmd)?;
+        let mut child = foreground_worker::DetachedChild::new(horon_agent_platform::spawn_detached(&mut cmd)?);
         let pid = child.id();
         let resource_ticket =
             crate::session_processes::register(&ctx.session_id, pid, ProcessKind::Bash, &params.command);
@@ -2012,13 +2017,20 @@ impl BashTool {
 
         loop {
             if let Some(status) = child.try_wait()? {
-                let output = tokio::fs::read_to_string(&info.output_file).await.unwrap_or_default();
+                let output = tokio::fs::read(&info.output_file).await.unwrap_or_default();
+                let output = String::from_utf8_lossy(&output).into_owned();
                 let _ = tokio::fs::remove_file(&info.output_file).await;
                 let _ = tokio::fs::remove_file(&info.status_file).await;
                 if let Some(capture) = cwd_capture.as_ref() {
                     capture.finish(&ctx.session_id);
                 }
-                let mut output = format_command_output(&ctx.session_id, &params.command, output, status.code());
+                let mut output = format_command_output(
+                    &ctx.session_id,
+                    &params.command,
+                    output,
+                    status.code(),
+                    exit_signal_name(&status),
+                );
                 output.push_str(&timeout_clamp_note(timeout.clamped_from));
                 return Ok(ToolOutput::new(output)
                     .with_title(params.intent.clone().unwrap_or_else(|| params.command.clone()))
@@ -2046,6 +2058,7 @@ impl BashTool {
                     .await;
                 // The manager adopts the pid, not this ticket.
                 resource_ticket.detach();
+                child.hand_over();
                 // Detached commands write straight to the output file, so no
                 // in-process reader sees their output. Follow the file to keep
                 // the task's progress bar live.
@@ -2087,6 +2100,11 @@ impl BashTool {
             }
 
             if shutdown_signal.as_ref().map(|signal| signal.is_set()).unwrap_or(false) {
+                // The same signal stops a turn that was cancelled. Only a reload
+                // comes back for the command.
+                if !crate::server::reload_requested() {
+                    anyhow::bail!("Foreground shell stopped with its cancelled turn");
+                }
                 manager
                     .register_detached_task(
                         &info,
@@ -2100,6 +2118,7 @@ impl BashTool {
                     )
                     .await;
                 resource_ticket.detach();
+                child.hand_over();
                 spawn_detached_progress_follower(info.task_id.clone(), info.output_file.clone());
                 let output = format!(
                     "Command continued in background due to reload.\n\nTask ID: {}\nOutput file: {}\nStatus file: {}\n\nUse `wait` with action=\"wait\" and task_id=\"{}\" after reload to wait for completion or the next progress checkpoint.",
@@ -2148,9 +2167,9 @@ impl BashTool {
         };
         let display_name = service
             .clone()
-            .unwrap_or_else(|| summarize_background_command(description.as_deref(), &command));
+            .unwrap_or_else(|| background_label::summarize_background_command(description.as_deref(), &command));
         let session_cwd = bash_session_cwd_enabled();
-        let start_dir = resolve_bash_start_dir(params.cwd.as_deref(), &ctx, session_cwd);
+        let start_dir = resolve_bash_start_dir(params.cwd.as_deref(), &ctx, session_cwd)?;
         let direnv = direnv::load(start_dir.as_deref(), &ctx).await?;
         let session_id_env = ctx.session_id.clone();
         let pty_mode = self.pty_mode(&params);
@@ -2262,8 +2281,8 @@ impl BashTool {
                         ),
                     };
 
-                    let mut stdout_lines = stdout.map(|s| BufReader::new(s).lines());
-                    let mut stderr_lines = stderr.map(|s| BufReader::new(s).lines());
+                    let mut stdout_lines = stdout.map(stream::OutputLines::new);
+                    let mut stderr_lines = stderr.map(stream::OutputLines::new);
                     let mut stdout_done = stdout_lines.is_none();
                     let mut stderr_done = stderr_lines.is_none();
                     let timeout_sleep = timeout_duration.map(tokio::time::sleep);
@@ -2345,10 +2364,11 @@ impl BashTool {
                     if status.success() {
                         Ok(TaskResult::completed(exit_code))
                     } else {
-                        Ok(TaskResult::failed(
-                            exit_code,
-                            format!("Command exited with code {}", exit_code.unwrap_or(-1)),
-                        ))
+                        let error = match exit_signal_name(&status) {
+                            Some(signal) => format!("Command was killed by {signal}"),
+                            None => format!("Command exited with code {}", exit_code.unwrap_or(-1)),
+                        };
+                        Ok(TaskResult::failed(exit_code, error))
                     }
                 },
             )
@@ -2376,13 +2396,7 @@ impl BashTool {
             _ => None,
         };
 
-        let notify_msg = if wake {
-            "The agent will be woken when the task completes."
-        } else if notify {
-            "You will be notified when the task completes."
-        } else {
-            "Notifications disabled. Use `wait` tool to check status."
-        };
+        let notify_msg = super::wake_note::completion(notify, wake);
         let pattern_note = notify::status_note(params.notify_pattern.as_deref());
 
         let stall_msg = match params.stall_wake_seconds {
@@ -2392,8 +2406,7 @@ impl BashTool {
                     .await
                 {
                     Some(effective) => format!(
-                        "Stall watchdog armed: you will be woken after {}s with no output or progress (resets on activity).\n",
-                        effective
+                        "Stall watchdog armed: you will be woken after {effective}s with no output or progress (resets on activity).\n"
                     ),
                     None => String::new(),
                 }

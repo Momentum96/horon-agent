@@ -93,7 +93,9 @@ pub(crate) fn drain_events(app: &mut App) -> Redraw {
                 {
                     if app.session_id.as_deref() == Some(session_id.as_str()) {
                         app.session_title = Some(display_title);
-                        app.transcript.push_notice("session title updated".to_owned());
+                        app.transcript.push_notice(
+                            crate::i18n::screen(app.language, crate::i18n::ScreenKey::NoticeSessionRenamed).to_owned(),
+                        );
                     } else {
                         changed = previously_changed;
                     }
@@ -109,16 +111,80 @@ pub(crate) fn drain_events(app: &mut App) -> Redraw {
             }
             Incoming::Notice(message) => app.warn(message),
             Incoming::SendFailed { text, message, lost } => app.send_failed(&text, &message, lost),
-            Incoming::Info(message) => app.transcript.push_notice(message),
+            Incoming::Info(message) => {
+                app.transcript.push_notice(message);
+                app.scroll.hold_newest();
+            }
+            Incoming::ModelSet(name) => {
+                app.transcript.push_notice(
+                    crate::i18n::detail(app.language, crate::i18n::DetailKey::BridgeModelSet).replace("{name}", &name),
+                );
+                app.scroll.hold_newest();
+            }
+            Incoming::ContextCleared => app.note_context_cleared(),
+            Incoming::Compacted(outcome) => {
+                use horon_agent_sdk::HandoffCompaction;
+                let message = match outcome {
+                    HandoffCompaction::Committed { covered } => {
+                        crate::i18n::detail(app.language, crate::i18n::DetailKey::BridgeCompacted)
+                            .replace("{covered}", &covered.to_string())
+                    }
+                    HandoffCompaction::NothingToCover => {
+                        crate::i18n::detail(app.language, crate::i18n::DetailKey::BridgeCompactNothing).to_string()
+                    }
+                    HandoffCompaction::ProviderError { detail } => {
+                        crate::i18n::detail(app.language, crate::i18n::DetailKey::BridgeCompactFailed)
+                            .replace("{detail}", &detail)
+                    }
+                    HandoffCompaction::Cancelled => {
+                        crate::i18n::detail(app.language, crate::i18n::DetailKey::BridgeCompactCancelled).to_string()
+                    }
+                };
+                app.transcript.push_notice(message);
+                app.scroll.hold_newest();
+            }
+            Incoming::SessionArchived(archived) => {
+                let key = if archived {
+                    crate::i18n::DetailKey::BridgeSessionArchived
+                } else {
+                    crate::i18n::DetailKey::BridgeSessionRestored
+                };
+                app.transcript.push_notice(crate::i18n::detail(app.language, key));
+                app.scroll.hold_newest();
+            }
+            Incoming::Exported(path) => {
+                app.transcript.push_notice(
+                    crate::i18n::notice(app.language, crate::i18n::NoticeKey::ExportDone).replace("{path}", &path),
+                );
+                app.scroll.hold_newest();
+            }
+            Incoming::Stats(report) => {
+                app.transcript
+                    .push_notice(crate::i18n::format_stats(app.language, &report));
+                app.scroll.hold_newest();
+            }
             Incoming::SessionInfo(report) => {
                 // The panel covers the conversation, so a range marked there
                 // must not answer the panel's own copy key.
                 app.selection = None;
-                app.info =
-                    Some(crate::overlays::info::InfoOverlay::new("Session Info", report).with_language(app.language));
+                let title = crate::i18n::screen(app.language, crate::i18n::ScreenKey::SessionInfoTitle);
+                let body = crate::i18n::format_session_info(app.language, &report);
+                app.info = Some(crate::overlays::info::InfoOverlay::new(title, body).with_language(app.language));
             }
-            Incoming::Context(report) => app.transcript.push_context(*report),
-            Incoming::Report(report) => app.transcript.push_report(*report),
+            Incoming::Mcp(report) => {
+                let text = crate::i18n::format_mcp_report(app.language, &report);
+                app.transcript
+                    .push_notice(crate::look::adapt_chrome(&text, &app.symbols).into_owned());
+                app.scroll.hold_newest();
+            }
+            Incoming::Context(report) => {
+                app.transcript.push_context(*report);
+                app.scroll.hold_newest();
+            }
+            Incoming::Report(report) => {
+                app.transcript.push_report(*report);
+                app.scroll.hold_newest();
+            }
             Incoming::Todos {
                 session_id,
                 items,
@@ -204,13 +270,23 @@ pub(crate) fn drain_events(app: &mut App) -> Redraw {
                 // folder the client was launched in.
                 app.apply_session_directory(working_dir.as_deref());
             }
+            Incoming::RetryingTurn => {
+                app.transcript.push_notice(crate::i18n::detail(
+                    app.language,
+                    crate::i18n::DetailKey::RetryContinuing,
+                ));
+                app.scroll.hold_newest();
+            }
+            Incoming::GoingOn => app.going_on(),
+            Incoming::NothingGoesOn => app.nothing_goes_on(),
             Incoming::RetryRefused(message) => app.retry_refused(&message),
             Incoming::RequestFailed(message) => app.request_failed(&message),
             Incoming::MemorySettingsNotice(message) => {
+                let localized = crate::i18n::command_failure(app.language, &message).into_owned();
                 if let Some(overlay) = app.overlay.as_mut() {
-                    overlay.notice(message.clone());
+                    overlay.notice(localized.clone());
                 }
-                app.transcript.push_notice(message);
+                app.transcript.push_notice(localized);
             }
             Incoming::SideStarted { id, session_id } => app.side_started(id, session_id),
             Incoming::SideAppend { id, text } => app.side_append(id, &text),
@@ -401,7 +477,10 @@ pub(crate) fn dispatch(app: &mut App, commands: &Waking<Command>, action: Action
         // A request that never left the client has the same effect as one the
         // harness refused: whatever was waiting for its answer has to stop
         // waiting, and a list left on screen would swallow every key.
-        app.request_failed(&format!("the harness bridge stopped: {error}"));
+        app.request_failed(&format!(
+            "{}: {error}",
+            crate::i18n::session(app.language, crate::i18n::SessionKey::DisconnectBridgeStopped)
+        ));
     }
 }
 
@@ -510,9 +589,9 @@ where
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path.display().to_string());
-            app.transcript.push_notice(format!(
-                "artifact: {name} opened as a private copy; the retained file is unchanged"
-            ));
+            app.transcript.push_notice(
+                crate::i18n::detail(app.language, crate::i18n::DetailKey::ArtifactOpenedCopy).replace("{name}", &name),
+            );
         }
         Err(problem) => app.warn(format!("editor: {problem}")),
     }
@@ -593,7 +672,10 @@ pub(crate) fn sync_mouse_capture(app: &mut App, captured: &mut bool) -> bool {
         return true;
     }
     if !scroll::disable_mouse() {
-        app.warn("mouse: the terminal did not take the release sequence");
+        app.warn(crate::i18n::session(
+            app.language,
+            crate::i18n::SessionKey::MouseReleaseRefused,
+        ));
     }
     *captured = false;
     true
@@ -610,36 +692,56 @@ pub(crate) fn flush_copy(app: &mut App, out: &mut impl std::io::Write, env: impl
     let Some(request) = app.take_copy() else {
         return false;
     };
+    let lang = app.language;
     if let Err(refusal) = clipboard::support(&env) {
-        let message = format!(
-            "copy: {}; {} stays on screen to select with the terminal",
-            refusal.reason(),
-            request.label
-        );
+        let reason = localized_copy_refusal(lang, refusal);
+        let message = crate::i18n::notice(lang, crate::i18n::NoticeKey::CopyTerminalUnsupported)
+            .replace("{reason}", reason)
+            .replace("{label}", &request.label);
         note_on_panel(app, &message);
         app.warn(message);
+        app.scroll.hold_newest();
         return true;
     }
     let prepared = clipboard::prepare(&request.text);
     let Some(sequence) = clipboard::sequence(&prepared) else {
-        let message = format!("copy: {} holds nothing to copy", request.label);
+        let message =
+            crate::i18n::notice(lang, crate::i18n::NoticeKey::CopyHoldsNothing).replace("{label}", &request.label);
         note_on_panel(app, &message);
         app.warn(message);
+        app.scroll.hold_newest();
         return true;
     };
     match clipboard::write(out, &sequence) {
         Ok(()) => {
-            let notice = copy_notice(&request.label, &prepared);
+            let notice = copy_notice(lang, &request.label, &prepared);
             note_on_panel(app, &notice);
             app.transcript.push_notice(notice);
+            app.scroll.hold_newest();
         }
         Err(error) => {
-            let message = format!("copy: the terminal did not take the sequence: {error}");
+            let message = crate::i18n::notice(lang, crate::i18n::NoticeKey::CopyWriteFailed)
+                .replace("{error}", &error.to_string());
             note_on_panel(app, &message);
             app.warn(message);
+            app.scroll.hold_newest();
         }
     }
     true
+}
+
+/// Localize a clipboard OSC 52 refusal reason.
+fn localized_copy_refusal(lang: horon_agent_tool_types::Language, refusal: clipboard::Refusal) -> &'static str {
+    use crate::i18n::{self, NoticeKey};
+    match refusal.reason() {
+        "copying through the terminal is off (HORON_TUI_OSC52)" => i18n::notice(lang, NoticeKey::CopyRefusalDisabled),
+        "tmux passes a copy on only with `set -g set-clipboard on`; with that, start with HORON_TUI_OSC52=1" => {
+            i18n::notice(lang, NoticeKey::CopyRefusalTmux)
+        }
+        "screen forwards no OSC 52" => i18n::notice(lang, NoticeKey::CopyRefusalScreen),
+        "this terminal has not declared OSC 52 support" => i18n::notice(lang, NoticeKey::CopyRefusalUndeclared),
+        other => other,
+    }
 }
 
 /// Repeat a copy's outcome in the `/session` panel's footer while it is open:
@@ -651,17 +753,25 @@ fn note_on_panel(app: &mut App, message: &str) {
 }
 
 /// The line the transcript keeps after a copy left the client.
-fn copy_notice(label: &str, prepared: &Prepared) -> String {
+fn copy_notice(lang: horon_agent_tool_types::Language, label: &str, prepared: &Prepared) -> String {
     let characters = prepared.text.chars().count();
-    let mut line = format!("asked the terminal to copy {label} ({characters} characters");
+    let mut extra = String::new();
     if prepared.truncated {
-        line.push_str(&format!(", cut from {} bytes", prepared.total));
+        extra.push_str(
+            &crate::i18n::notice(lang, crate::i18n::NoticeKey::CopyExtraCutBytes)
+                .replace("{bytes}", &prepared.total.to_string()),
+        );
     }
     if prepared.dropped > 0 {
-        line.push_str(&format!(", {} control characters left out", prepared.dropped));
+        extra.push_str(
+            &crate::i18n::notice(lang, crate::i18n::NoticeKey::CopyExtraDroppedCtrl)
+                .replace("{n}", &prepared.dropped.to_string()),
+        );
     }
-    line.push(')');
-    line
+    crate::i18n::screen(lang, crate::i18n::ScreenKey::NoticeCopied)
+        .replace("{label}", label)
+        .replace("{characters}", &characters.to_string())
+        .replace("{extra}", &extra)
 }
 
 /// Draw the one frame this pass owes, if any.

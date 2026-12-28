@@ -31,6 +31,7 @@ fn done(session: &str) -> ApiEvent {
     ApiEvent::TurnDone {
         session_id: session.to_string(),
         pending_soft_interrupts: None,
+        message_pending: false,
     }
 }
 
@@ -40,6 +41,9 @@ fn approval_pending(request: &str, action: &str) -> ApiEvent {
         request_id: request.to_string(),
         action: action.to_string(),
         expires_at: None,
+        tool_call_id: None,
+        summary: None,
+        message_pending: false,
     }
 }
 
@@ -88,6 +92,48 @@ fn last_line(app: &App) -> String {
 /// Every line of the drawn prompt block, joined, for a text search.
 fn drawn(app: &App) -> String {
     app.prompt_lines().join("\n")
+}
+
+fn approval_for(request: &str, call: &str, summary: Option<&str>) -> ApiEvent {
+    ApiEvent::ApprovalPending {
+        session_id: "s1".to_string(),
+        request_id: request.to_string(),
+        action: "bash".to_string(),
+        expires_at: None,
+        tool_call_id: Some(call.to_string()),
+        summary: summary.map(str::to_string),
+        message_pending: false,
+    }
+}
+
+/// Parallel calls of one tool ask in any order, and a call `toolbox` makes has
+/// no line of its own: each prompt still shows what its own answer lets run.
+#[test]
+fn a_prompt_shows_the_command_of_the_call_its_event_names() {
+    let mut app = app();
+    app.pending_turn = true;
+    for (call, name, input) in [
+        ("c1", "bash", r#"{"command":"echo first"}"#),
+        ("c2", "bash", r#"{"command":"echo second"}"#),
+        ("c3", "toolbox", r#"{"action":"run","tool":"bash"}"#),
+    ] {
+        app.apply_event(&tool_start(call, name));
+        app.apply_event(&tool_input(call, input));
+    }
+    app.apply_event(&approval_for("r2", "c2", None));
+    app.apply_event(&approval_for("r1", "c1", None));
+    app.apply_event(&approval_for("r3", "c3", Some("echo\ninside")));
+    app.apply_event(&approval_pending("r4", "bash"));
+
+    for (request, command) in [("r2", "echo second"), ("r1", "echo first"), ("r3", "echo inside")] {
+        assert!(drawn(&app).contains(&format!("bash: {command}")), "{}", drawn(&app));
+        let Some(Action::Approval { request_id, .. }) = app.on_key(key(KeyCode::Char('n'))) else {
+            panic!("`n` did not answer {request}");
+        };
+        assert_eq!(request_id, request);
+    }
+    // An older daemon names no call: two candidates are left unnamed.
+    assert!(!drawn(&app).contains("echo"), "{}", drawn(&app));
 }
 
 #[test]
@@ -205,13 +251,37 @@ fn an_unrelated_line_of_the_same_tool_is_never_paired_with_a_later_approval() {
         "the prompt showed a call that was already answered:\n{lines}"
     );
 
-    // The request that has no line of its own shows the name alone, even though
-    // an older `bash` line is right there.
-    let mut lone = app();
-    lone.apply_event(&tool_start("c1", "bash"));
-    lone.apply_event(&tool_input("c1", r#"{"command":"sleep 2; ls -la"}"#));
-    lone.apply_event(&approval_pending("r_missing", "bash"));
-    assert_eq!(lone.prompt_lines()[0], "! approval needed: bash");
+    // A request that no line names is about the call it holds, which is still
+    // running. With two running calls either could be it, so neither is shown.
+    let mut held = app();
+    held.apply_event(&tool_start("c1", "bash"));
+    held.apply_event(&tool_input("c1", r#"{"command":"sleep 2; ls -la"}"#));
+    held.apply_event(&approval_pending("r_held", "bash"));
+    assert_eq!(held.prompt_lines()[0], "! approval needed: bash: sleep 2; ls -la");
+
+    let mut either = app();
+    either.apply_event(&tool_start("c1", "bash"));
+    either.apply_event(&tool_start("c2", "bash"));
+    either.apply_event(&approval_pending("r_either", "bash"));
+    assert_eq!(either.prompt_lines()[0], "! approval needed: bash");
+}
+
+#[test]
+fn a_prompt_leaves_the_keys_to_a_draft_until_the_typing_pauses() {
+    let mut app = app();
+    app.pending_turn = true;
+    app.on_key(key(KeyCode::Char('m')));
+    app.apply_event(&approval_pending("r1", "bash"));
+    assert_eq!(app.on_key(key(KeyCode::Char('y'))), None);
+    assert_eq!(app.input.text(), "my");
+
+    // The draft rested: the same key answers now.
+    app.typed_at = None;
+    assert!(matches!(
+        app.on_key(key(KeyCode::Char('y'))),
+        Some(Action::Approval { approved: true, .. })
+    ));
+    assert_eq!(app.input.text(), "my");
 }
 
 #[test]
@@ -280,5 +350,232 @@ fn an_ask_walks_to_the_second_question_and_leaves_a_line_when_it_finishes() {
         last_line(&app).contains("you answered the ask tool (2 answers)"),
         "the ask confirmation line is missing: {}",
         last_line(&app)
+    );
+}
+
+/// A provider switch goes ahead by itself, so its countdown is never hidden
+/// behind another decision, Esc refuses it, and the switch takes it down.
+#[test]
+fn a_failover_countdown_comes_first_and_esc_refuses_it() {
+    let countdown = || ApiEvent::AskRequested {
+        session_id: "s1".to_string(),
+        ask_id: "failover_1".to_string(),
+        questions: vec![question("switch", false, &["Resend now", "Do not resend"])],
+    };
+    let mut app = app();
+    app.apply_event(&approval_pending("r1", "bash"));
+    app.apply_event(&countdown());
+    assert!(drawn(&app).contains("Do not resend"), "{}", drawn(&app));
+    match app.on_key(esc()) {
+        Some(Action::Ask { answers, .. }) => assert_eq!(answers[0].selected, ["Do not resend"]),
+        other => panic!("Esc did not refuse the switch: {other:?}"),
+    }
+
+    app.apply_event(&countdown());
+    app.apply_event(&ApiEvent::FailoverSwitched {
+        session_id: "s1".to_string(),
+        chain_id: "c1".to_string(),
+        from: "main:a".to_string(),
+        to: "spare:b".to_string(),
+        reason: "HTTP 503".to_string(),
+        attempt: 1,
+        max: 1,
+    });
+    assert!(!drawn(&app).contains("Do not resend"), "{}", drawn(&app));
+    assert!(last_line(&app).contains("resent to spare:b"), "{}", last_line(&app));
+}
+
+#[test]
+fn korean_disconnect_withdraw_and_cli_switch_help_stay_consistent() {
+    let mut ko = app();
+    ko.language = crate::i18n::Language::Ko;
+    ko.apply_event(&approval_pending("r1", "bash"));
+    ko.disconnect("the harness connection closed");
+    assert_eq!(ko.banner.as_deref(), Some("하네스 연결이 닫혔습니다"));
+    assert_eq!(last_line(&ko), "연결이 끊어졌습니다. 요청 1건 철회됨");
+
+    let mut ko_cancel = app();
+    ko_cancel.language = crate::i18n::Language::Ko;
+    ko_cancel.apply_event(&approval_pending("r2", "bash"));
+    ko_cancel.withdraw_prompts("the turn was cancelled");
+    assert_eq!(last_line(&ko_cancel), "턴이 취소되었습니다. 요청 1건 철회됨");
+
+    let mut ko_ask = app();
+    ko_ask.language = crate::i18n::Language::Ko;
+    ko_ask.apply_event(&ApiEvent::AskRequested {
+        session_id: "s1".to_string(),
+        ask_id: "a1".to_string(),
+        questions: vec![question("q1", false, &["yes", "no"])],
+    });
+    ko_ask.apply_event(&done("s1"));
+    assert_eq!(last_line(&ko_ask), "턴이 끝났습니다. 질문 1건 철회됨");
+
+    let mut en = app();
+    en.language = crate::i18n::Language::En;
+    en.apply_event(&approval_pending("r3", "bash"));
+    en.disconnect("the harness connection closed");
+    assert_eq!(en.banner.as_deref(), Some("the harness connection closed"));
+    assert_eq!(last_line(&en), "the connection was lost; 1 prompt withdrawn");
+
+    assert!(
+        crate::help::USAGE.contains("/switch [name] switch the model, or pick one from the list (same as /model)"),
+        "{}",
+        crate::help::USAGE
+    );
+    assert!(
+        !crate::help::USAGE.contains("move to another stored session"),
+        "{}",
+        crate::help::USAGE
+    );
+}
+
+#[test]
+fn mcp_report_and_note_prefix_localize_without_changing_english() {
+    use crate::i18n::{Language, format_mcp_report};
+    use crate::sdk_bridge::{McpProbeReport, McpReport, McpServerRow};
+
+    let empty = McpReport::List(Vec::new());
+    assert_eq!(
+        format_mcp_report(Language::En, &empty),
+        "Trusted MCP servers\nNo servers in the trusted configuration."
+    );
+    assert_eq!(
+        format_mcp_report(Language::Ko, &empty),
+        "신뢰된 MCP 서버\n신뢰된 설정에 등록된 서버가 없습니다."
+    );
+
+    let populated = McpReport::List(vec![McpServerRow {
+        name: "docs".to_string(),
+        transport: "stdio".to_string(),
+        enabled: true,
+    }]);
+    assert_eq!(
+        format_mcp_report(Language::En, &populated),
+        "Trusted MCP servers\ndocs · stdio · enabled"
+    );
+    assert_eq!(
+        format_mcp_report(Language::Ko, &populated),
+        "신뢰된 MCP 서버\ndocs · stdio · 활성"
+    );
+
+    let probe = McpReport::Probe(Box::new(McpProbeReport {
+        server: "docs".to_string(),
+        transport: "stdio".to_string(),
+        tools: true,
+        tool_count: 3,
+        resources: false,
+        prompts: true,
+    }));
+    assert_eq!(
+        format_mcp_report(Language::En, &probe),
+        "MCP probe connected: docs\nTransport: stdio\nTools: true (3 available)\nResources: false\nPrompts: true"
+    );
+    assert_eq!(
+        format_mcp_report(Language::Ko, &probe),
+        "MCP 연결 확인됨: docs\n전송 방식: stdio\n도구: true (3개 사용 가능)\n리소스: false\n프롬프트: true"
+    );
+
+    let mut ko_app = app();
+    ko_app.language = Language::Ko;
+    let ko_look = crate::item_lines::Look::new(&ko_app, 80);
+    let ko_note = crate::item_lines::note("한글 메모", &ko_look);
+    assert_eq!(ko_note.line().spans[0].content.as_ref(), "메모: ");
+    assert_eq!(ko_note.indent(), 6);
+
+    let mut en_app = app();
+    en_app.language = Language::En;
+    let en_look = crate::item_lines::Look::new(&en_app, 80);
+    let en_note = crate::item_lines::note("english note", &en_look);
+    assert_eq!(en_note.line().spans[0].content.as_ref(), "note: ");
+    assert_eq!(en_note.indent(), 6);
+}
+
+#[test]
+fn shortlist_todo_failover_language_and_models_empty_localize_without_changing_english() {
+    use crate::i18n::{Language, SessionKey, session};
+
+    let mut ko_app = app();
+    ko_app.language = Language::Ko;
+    ko_app.apply_model_shortlist(&["".to_string(), "m1".to_string(), "m1".to_string()]);
+    assert!(
+        last_line(&ko_app).contains("`m1`이 중복되어"),
+        "expected Korean duplicate shortlist warning: {}",
+        last_line(&ko_app)
+    );
+
+    ko_app.open_models();
+    ko_app.show_models(Vec::new(), None);
+    let backend = ratatui::backend::TestBackend::new(80, 24);
+    let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+    crate::draw(&mut terminal, &mut ko_app).expect("draw");
+    let buf = terminal.backend().buffer();
+    let mut rendered = String::new();
+    for y in 0..buf.area.height {
+        let mut x = 0;
+        while x < buf.area.width {
+            let sym = buf[(x, y)].symbol();
+            rendered.push_str(sym);
+            x += unicode_width::UnicodeWidthStr::width(sym).max(1) as u16;
+        }
+        rendered.push('\n');
+    }
+    assert!(
+        rendered.contains("하네스가 보고한 모델이 없습니다"),
+        "expected Korean empty models picker:\n{rendered}"
+    );
+    ko_app.on_key(esc());
+
+    ko_app.run_language("ui ko");
+    assert_eq!(last_line(&ko_app), "언어: ko · 한국어 (직접 지정)");
+
+    ko_app.failover_switched("main:a", "spare:b", "HTTP 503");
+    assert!(
+        last_line(&ko_app).contains("main:a이 요청을 처리하지 못해 (HTTP 503) spare:b"),
+        "expected Korean failover notice: {}",
+        last_line(&ko_app)
+    );
+
+    let mut en_app = app();
+    en_app.language = Language::En;
+    en_app.run_language("ui en");
+    assert_eq!(last_line(&en_app), "language: en · English (user)");
+
+    en_app.failover_switched("main:a", "spare:b", "HTTP 503");
+    assert_eq!(
+        last_line(&en_app),
+        "main:a could not serve the prompt (HTTP 503); it was resent to spare:b, which the session uses from now on"
+    );
+
+    assert_eq!(
+        session(Language::En, SessionKey::TodoNotAttached),
+        "todo: not attached to a session"
+    );
+    assert_eq!(
+        session(Language::Ko, SessionKey::TodoNotAttached),
+        "할 일: 연결된 세션이 없습니다"
+    );
+    assert_eq!(
+        session(Language::En, SessionKey::MouseReleaseRefused),
+        "mouse: the terminal did not take the release sequence"
+    );
+    assert_eq!(
+        session(Language::Ko, SessionKey::MouseReleaseRefused),
+        "마우스: 터미널이 마우스 해제 시퀀스를 받아들이지 않았습니다"
+    );
+    assert_eq!(
+        session(Language::En, SessionKey::SettingsDaemonMemoryUnsupported),
+        "This daemon does not support editing the selected memory setting."
+    );
+    assert_eq!(
+        session(Language::Ko, SessionKey::SettingsDaemonMemoryUnsupported),
+        "이 데몬은 선택한 메모리 설정 편집을 지원하지 않습니다."
+    );
+    assert_eq!(
+        session(Language::En, SessionKey::LiveFallbackTextActive),
+        "live voice: {reason}; text session stays active"
+    );
+    assert_eq!(
+        session(Language::Ko, SessionKey::LiveFallbackTextActive),
+        "실시간 음성: {reason}. 텍스트 세션은 그대로 유지됩니다"
     );
 }

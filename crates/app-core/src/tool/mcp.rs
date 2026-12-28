@@ -4,26 +4,21 @@
 #[path = "mcp_remote_management_tests.rs"]
 mod remote_management_tests;
 
-use crate::mcp::{ContentBlock, McpManager, McpServerConfig, dispatch_name, render_resource_content};
+use crate::mcp::{McpManager, McpServerConfig, dispatch_name};
 use crate::tool::{Tool, ToolContext, ToolOutput};
 use anyhow::Result;
 use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
+#[path = "mcp_inputs.rs"]
+mod inputs;
 #[path = "mcp_resources.rs"]
 mod resources;
 
-#[derive(Debug, Deserialize)]
-struct McpSearchInput {
-    #[serde(default)]
-    server: Option<String>,
-    #[serde(default)]
-    query: Option<String>,
-}
+use inputs::{McpCallInput, McpSearchInput, McpToolInput};
 
 #[derive(Debug, Serialize)]
 struct McpSearchResult {
@@ -312,14 +307,6 @@ impl Tool for McpSearchTool {
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct McpCallInput {
-    server: String,
-    tool: String,
-    #[serde(default)]
-    arguments: Value,
-}
-
 /// Fixed MCP execution surface used when individual server definitions are deferred.
 pub struct McpCallTool {
     manager: Arc<RwLock<McpManager>>,
@@ -434,65 +421,15 @@ impl Tool for McpCallTool {
             return proxy.execute(arguments, ctx).await;
         }
 
-        let manager = self.manager.read().await;
-        let result = manager
-            .call_tool(&params.server, &params.tool, params.arguments)
-            .await?;
-        drop(manager);
-
-        let mut output_parts = Vec::with_capacity(result.content.len());
-        for block in result.content {
-            match block {
-                ContentBlock::Text { text } => output_parts.push(text),
-                ContentBlock::Image { data, mime_type } => {
-                    output_parts.push(format!("[Image: {} ({} bytes)]", mime_type, data.len()));
-                }
-                ContentBlock::Resource { resource } => {
-                    output_parts.push(render_resource_content(resource));
-                }
-            }
-        }
-        let output = output_parts.join("\n");
-        let output = if accept_large_output {
-            output
-        } else {
-            crate::mcp::budget::fit_to_budget(&output, crate::mcp::budget::MCP_RESULT_TOKEN_BUDGET)
+        let handle = {
+            let manager = self.manager.read().await;
+            manager.resolve_tool_handle(&params.server, &params.tool).await?
         };
-        let title = format!("mcp:{}:{}", params.server, params.tool);
-        if result.is_error {
-            Ok(ToolOutput::new(format!("Error: {}", output)).with_title(title))
-        } else {
-            Ok(ToolOutput::new(output).with_title(title))
-        }
-    }
-}
+        let result = handle.call_tool(&params.tool, params.arguments).await?;
 
-#[derive(Debug, Deserialize)]
-struct McpToolInput {
-    action: String,
-    #[serde(default)]
-    server: Option<String>,
-    #[serde(default)]
-    command: Option<String>,
-    #[serde(default, deserialize_with = "super::serde_coerce::optional_string_array")]
-    args: Option<Vec<String>>,
-    #[serde(default)]
-    env: Option<HashMap<String, String>>,
-    #[serde(default)]
-    url: Option<String>,
-    #[serde(default)]
-    headers: Option<HashMap<String, String>>,
-    #[serde(default)]
-    transport: Option<String>,
-    /// Resource URI for `read_resource`.
-    #[serde(default)]
-    uri: Option<String>,
-    /// Prompt name for `get_prompt`.
-    #[serde(default)]
-    name: Option<String>,
-    /// Prompt arguments for `get_prompt`; the server expands them.
-    #[serde(default)]
-    arguments: Option<Value>,
+        let title = format!("mcp:{}:{}", params.server, params.tool);
+        Ok(crate::mcp::tool_output(result, title, accept_large_output))
+    }
 }
 
 fn connection_config(params: &McpToolInput, configured: Option<McpServerConfig>) -> Result<McpServerConfig> {
@@ -662,6 +599,19 @@ impl Tool for McpManagementTool {
         })
     }
 
+    /// `connect` and `reload` start stdio servers or reach remote ones, whether
+    /// the call names the command or a configured server.
+    fn effects_for_input(&self, input: &Value) -> super::ToolEffects {
+        use super::ToolEffects;
+        match input.get("action").and_then(Value::as_str) {
+            Some("connect" | "reload") => self
+                .effects()
+                .union(ToolEffects::process())
+                .union(ToolEffects::network()),
+            _ => self.effects(),
+        }
+    }
+
     async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolOutput> {
         let accept_large_output = super::accepts_large_output(&input);
         let params: McpToolInput = serde_json::from_value(input)?;
@@ -695,10 +645,25 @@ impl Tool for McpManagementTool {
             _ => Ok(ToolOutput::new(format!(
                 "Unknown action: {}. Use 'list', 'connect', 'disconnect', 'reload', 'status', 'logout', 'resources', 'read_resource', 'prompts', or 'get_prompt'.",
                 params.action
-            ))),
+            ))
+            .with_verdict(horon_agent_tool_types::ToolVerdict::Failed)),
         };
 
         match &result {
+            Ok(output) if output.verdict == Some(horon_agent_tool_types::ToolVerdict::Failed) => {
+                crate::logging::event_warn(
+                    "MCP_LIFECYCLE",
+                    vec![
+                        ("phase", "management_done".to_string()),
+                        ("action", action),
+                        ("server", server),
+                        ("session_id", ctx.session_id),
+                        ("tool_call_id", ctx.tool_call_id),
+                        ("status", "error".to_string()),
+                        ("elapsed_ms", started.elapsed().as_millis().to_string()),
+                    ],
+                )
+            }
             Ok(_) => crate::logging::event_info(
                 "MCP_LIFECYCLE",
                 vec![
@@ -1012,8 +977,9 @@ impl McpManagementTool {
                     ],
                 );
                 Ok(
-                    ToolOutput::new(format!("Failed to connect to '{}': {}{}", server_name, e, auth_hint))
-                        .with_title("MCP: Connection failed"),
+                    ToolOutput::new(format!("Failed to connect to '{}': {:#}{}", server_name, e, auth_hint))
+                        .with_title("MCP: Connection failed")
+                        .with_verdict(horon_agent_tool_types::ToolVerdict::Failed),
                 )
             }
         }

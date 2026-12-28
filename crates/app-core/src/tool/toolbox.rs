@@ -165,15 +165,23 @@ impl Tool for ToolboxTool {
     }
 
     async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolOutput> {
-        let stray = match &input {
+        let rescue_stray = matches!(
+            &input,
             Value::Object(map)
                 if map.get("action").and_then(Value::as_str) == Some("run")
-                    && map.get("args").is_none_or(Value::is_null) =>
-            {
-                stray_args(&input)
-            }
-            _ => None,
-        };
+                    && map.get("args").is_none_or(Value::is_null)
+        );
+        let stray = stray_args(&input);
+        if !rescue_stray && let Some(Value::Object(extra)) = &stray {
+            let mut keys: Vec<&str> = extra.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            let action = input.get("action").and_then(Value::as_str).unwrap_or("toolbox");
+            bail!(
+                "unknown field(s) for toolbox {action}: {}; expected only `action`, `tool`, `args`",
+                keys.join(", ")
+            );
+        }
+        let stray = rescue_stray.then_some(stray).flatten();
         let input: Input = serde_json::from_value(input)?;
         let registry = self
             .registry
@@ -406,7 +414,8 @@ async fn list(registry: &Registry, ctx: &ToolContext) -> Result<ToolOutput> {
         .into_iter()
         .filter(|definition| definition.name != TOOLBOX_TOOL && !is_mcp_surface(&definition.name))
         .filter(|definition| {
-            tiers.tier(&definition.name) == LoadMode::Discoverable
+            definition.defer_loading
+                || tiers.tier(&definition.name) == LoadMode::Discoverable
                 || (listed_mcp_surface && is_fixed_mcp_surface(&definition.name))
         })
         .filter(|definition| reachable(registry, policy.as_ref(), &tiers, &definition.name))

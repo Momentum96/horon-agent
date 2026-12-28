@@ -19,12 +19,6 @@ use super::{Action, App};
 use crate::overlays::picker::{Kind, Outcome, Picker, Row};
 use crate::sdk_bridge::BackgroundJobRow;
 
-/// The title the list is drawn with.
-const TITLE: &str = "Background jobs";
-
-/// What the list says when the session is running nothing.
-const EMPTY: &str = "this session is running no background work";
-
 /// Output lines a row's preview shows, within what the bridge already keeps.
 const OUTPUT_LINES: usize = 4;
 
@@ -41,7 +35,9 @@ impl App {
     /// have ended, or started on another client, since the last read, and a
     /// stale row would offer a cancellation that can only be refused.
     pub(crate) fn open_jobs(&mut self) -> Option<Action> {
-        self.picker = Some(Picker::loading(Kind::Jobs, TITLE, EMPTY));
+        let title = crate::i18n::ui(self.language, crate::i18n::UiKey::PickerTitleJobs);
+        let empty = crate::i18n::screen(self.language, crate::i18n::ScreenKey::PickerEmptyJobs);
+        self.picker = Some(Picker::loading(Kind::Jobs, title, empty).with_language(self.language));
         Some(Action::BackgroundJobs)
     }
 
@@ -69,19 +65,25 @@ impl App {
         reason: Option<&str>,
         jobs: Result<Vec<BackgroundJobRow>, horon_agent_sdk::Error>,
     ) {
+        let lang = self.language;
         if accepted {
-            self.transcript
-                .push_notice(format!("cancelling background job {call_id}"));
+            self.transcript.push_notice(
+                crate::i18n::action(lang, crate::i18n::ActionKey::JobsCancelling).replace("{call_id}", call_id),
+            );
         } else {
-            let refusal = refusal_text(reason);
-            self.transcript
-                .push_notice(format!("could not cancel background job {call_id}: {refusal}"));
+            let refusal = refusal_text(lang, reason);
+            self.transcript.push_notice(
+                crate::i18n::action(lang, crate::i18n::ActionKey::JobsCancelFailed)
+                    .replace("{call_id}", call_id)
+                    .replace("{refusal}", &refusal),
+            );
         }
         match jobs {
             Ok(jobs) => self.show_jobs(jobs),
-            Err(error) => self.warn(format!(
-                "could not refresh the background jobs; the rows may be stale: {error}"
-            )),
+            Err(error) => self.warn(
+                crate::i18n::action(lang, crate::i18n::ActionKey::JobsRefreshFailed)
+                    .replace("{error}", &error.to_string()),
+            ),
         }
     }
 
@@ -140,9 +142,9 @@ impl App {
         let call_id = job.call_id.clone();
         let cancellable = job.cancellable();
         if !cancellable {
-            self.warn(format!(
-                "job {label} is a tool call; only a background terminal can be cancelled here"
-            ));
+            self.warn(
+                crate::i18n::action(self.language, crate::i18n::ActionKey::JobsNotTerminal).replace("{label}", &label),
+            );
             return None;
         }
         Some(Action::CancelBackgroundTerminal(call_id))
@@ -158,8 +160,8 @@ impl App {
                 // call id: the selection has to name the job even when two
                 // jobs share a command line.
                 Row::new(job_label(job), index.to_string())
-                    .with_detail(format!("{} · running", job.kind))
-                    .with_preview(job_preview(job))
+                    .with_detail(crate::i18n::session_format::format_job_detail(&job.kind, self.language))
+                    .with_preview(job_preview(job, self.language))
                     .with_search(job_search(job))
             })
             .collect()
@@ -167,13 +169,14 @@ impl App {
 }
 
 /// What the daemon's refusal means, in a sentence rather than a code.
-fn refusal_text(reason: Option<&str>) -> String {
+fn refusal_text(lang: horon_agent_tool_types::Language, reason: Option<&str>) -> String {
+    use crate::i18n::{ActionKey, action};
     match reason {
-        Some("unknown") => "this session does not know that job".to_string(),
-        Some("final") => "the job already ended".to_string(),
-        Some("not_cancellable") => "the job is not a background terminal".to_string(),
+        Some("unknown") => action(lang, ActionKey::JobsRefusalUnknown).to_string(),
+        Some("final") => action(lang, ActionKey::JobsRefusalFinal).to_string(),
+        Some("not_cancellable") => action(lang, ActionKey::JobsRefusalNotCancellable).to_string(),
         Some(other) if !other.trim().is_empty() => other.trim().to_string(),
-        _ => "the daemon refused the cancellation".to_string(),
+        _ => action(lang, ActionKey::JobsRefusalDefault).to_string(),
     }
 }
 
@@ -191,32 +194,33 @@ fn job_label(job: &BackgroundJobRow) -> String {
 /// Kind, state and the ids share one line, and the output keeps at most the
 /// four lines the pane has room for, so the last line — the key that acts on
 /// the row — is never the one cut off.
-fn job_preview(job: &BackgroundJobRow) -> Vec<String> {
+fn job_preview(job: &BackgroundJobRow, lang: horon_agent_tool_types::Language) -> Vec<String> {
+    let command = job.command.as_deref().map(|cmd| cut(cmd, FIELD_CHARS));
+    let cwd = job.cwd.as_deref().map(|dir| cut(dir, FIELD_CHARS));
+    let call_id = cut(&job.call_id, LABEL_CHARS);
+    let task_id = cut(&job.task_id, LABEL_CHARS);
     let mut lines = Vec::with_capacity(OUTPUT_LINES + 4);
-    if let Some(command) = &job.command {
-        lines.push(format!("command: {}", cut(command, FIELD_CHARS)));
-    }
-    if let Some(cwd) = &job.cwd {
-        lines.push(format!("cwd: {}", cut(cwd, FIELD_CHARS)));
-    }
-    lines.push(format!(
-        "{} · running · call {} · task {}",
-        job.kind,
-        cut(&job.call_id, LABEL_CHARS),
-        cut(&job.task_id, LABEL_CHARS)
+    lines.extend(crate::i18n::session_format::format_job_meta_lines(
+        &job.kind,
+        command.as_deref(),
+        cwd.as_deref(),
+        &call_id,
+        &task_id,
+        lang,
     ));
     if job.output.is_empty() {
-        lines.push("no output yet".to_string());
+        lines.push(crate::i18n::action(lang, crate::i18n::ActionKey::JobsNoOutputYet).to_string());
     } else {
         for line in job.output.iter().take(OUTPUT_LINES) {
             lines.push(format!("  {line}"));
         }
     }
-    lines.push(if job.cancellable() {
-        "delete cancels this terminal; the session and other jobs keep running".to_string()
+    let hint_key = if job.cancellable() {
+        crate::i18n::ScreenKey::JobsHintCancel
     } else {
-        "a tool-call job cannot be cancelled from this list".to_string()
-    });
+        crate::i18n::ScreenKey::JobsHintNoCancel
+    };
+    lines.push(crate::i18n::screen(lang, hint_key).to_string());
     lines
 }
 
@@ -228,12 +232,15 @@ fn job_search(job: &BackgroundJobRow) -> Vec<String> {
     vec![job.call_id.clone(), job.task_id.clone()]
 }
 
-/// The first `limit` characters of a value, with control characters removed.
+/// The first `limit` characters of a value, with ANSI escape sequences and
+/// control characters removed.
 ///
 /// The command, the directory and the output all come from the daemon and are
 /// drawn as text: a control character left in one could reach the terminal.
 fn cut(text: &str, limit: usize) -> String {
-    text.chars()
+    let stripped = crate::look::strip_ansi_escapes(text);
+    stripped
+        .chars()
         .filter(|character| !character.is_control())
         .take(limit)
         .collect()

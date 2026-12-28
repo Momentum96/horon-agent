@@ -24,7 +24,7 @@ horon-tui - terminal client for the horon-agent harness
 Usage: horon-tui [--socket <path>] [--session <id> | --resume] [--cwd <dir>]
                  [--add-dir <dir>]... [--config <file>]... [--gallery[=<scene>]]
                  [--language <auto|en|ko|jp|zh|es>] [--timezone <tz>]
-                 [--model-preset <name>]
+                 [--model-preset <name>] [--model <name>]
                  [--plan] [--goal <objective> --goal-budget <tokens>]
                  [--motion <full|reduced|static>]
                  [--spinner-interval <ms>] [--max-fps <n>]
@@ -41,6 +41,8 @@ Options:
   --goal-budget <tokens>    Set the new goal's token ceiling
   --model-preset <name>     Apply a model preset from [model_presets] to the
                             session before anything else
+  --model <name>            Switch the session to this model, as /model does;
+                            wins over the preset
   --cwd <dir>               Working directory for a newly created session
   --add-dir <dir>           Extra workspace directory for the session; must
                             exist, and repeats add several (repeatable)
@@ -108,8 +110,8 @@ Keys:
   Alt-L          copy the last answer to the terminal clipboard
   Alt-C          copy the newest code block to the terminal clipboard
   While a replay plays, space pauses, left/right seek five seconds,
-  +/- change the speed, home/end jump to the start or the end, and esc
-  stops it.
+  +/- change the speed, home/end jump to the start or the end, up/down
+  or page up/down scroll, and esc or q stops it.
   Bindings are remapped in $HORON_HOME/keybindings.toml, and /help lists
   the keys in force. Copying uses the terminal's OSC 52 sequence: a
   terminal or a multiplexer that does not take it keeps the text on
@@ -155,7 +157,7 @@ Commands:
   /quit          leave
   /record [path] record the conversation to a local file (stop, status)
   /rename <title> save a title for the current session
-  /replay [path] play a recording, or the newest one (stop)
+  /replay [path] play a recording, or the newest one (esc or q stops)
   /resume [id]   pick a main session or resume any session by ID
   /settings      open the settings screen, generated from the registry
   /side [question]
@@ -164,7 +166,7 @@ Commands:
                  draft
   /stats         show the attached session's recorded token usage
   /swarm         list this session's swarm children and parent, and attach to one
-  /switch [id]   move to another stored session, or pick one from the list
+  /switch [name] switch the model, or pick one from the list (same as /model)
   /tools         browse the current session's enabled tools
   /unpin [id]    take a session out of the pinned group
   /update        install the latest release and keep open sessions connected

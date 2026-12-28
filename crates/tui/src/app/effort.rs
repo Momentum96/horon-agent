@@ -8,6 +8,7 @@
 //! error the transcript shows, and the status line keeps the level it had.
 
 use super::{Action, App};
+use crate::i18n::{self, DetailKey, Language};
 use crate::overlays::picker::{Kind, Picker, Row};
 
 /// The levels the client offers, from the least reasoning to the most.
@@ -19,22 +20,62 @@ fn ladder_text() -> String {
 }
 
 /// What `/effort` says about a name the ladder does not hold.
-fn outside(name: &str) -> String {
-    format!("unknown reasoning effort `{name}`; use one of {}", ladder_text())
+fn outside(lang: Language, name: &str) -> String {
+    i18n::detail(lang, DetailKey::EffortUnknown)
+        .replace("{name}", name)
+        .replace("{ladder}", &ladder_text())
 }
 
-/// One line saying what a level asks the model to do, for a picker row.
-pub(super) fn describe(level: &str) -> &'static str {
-    match level {
-        "none" => "no reasoning before the answer",
-        "minimal" => "the least reasoning this provider allows",
-        "low" => "a little reasoning before answering",
-        "medium" => "the provider's own balance",
-        "high" => "more reasoning, and slower answers",
-        "xhigh" => "a lot of reasoning for hard questions",
-        "max" => "the most reasoning this provider allows",
-        _ => "",
+/// One line saying what a level asks the model to do, for a picker row or
+/// argument completion, localized in `lang`.
+pub(super) fn describe_in(lang: Language, level: &str) -> &'static str {
+    let key = match level {
+        "none" => DetailKey::EffortDescNone,
+        "minimal" => DetailKey::EffortDescMinimal,
+        "low" => DetailKey::EffortDescLow,
+        "medium" => DetailKey::EffortDescMedium,
+        "high" => DetailKey::EffortDescHigh,
+        "xhigh" => DetailKey::EffortDescXhigh,
+        "max" => DetailKey::EffortDescMax,
+        _ => return "",
+    };
+    i18n::detail(lang, key)
+}
+
+/// The lines the model list shows while one of its rows is selected.
+pub(super) fn model_preview(
+    lang: Language,
+    model: &str,
+    provider: Option<&str>,
+    current: bool,
+    shortlist: &[String],
+) -> Vec<String> {
+    let mut lines = vec![i18n::detail(lang, DetailKey::ModelPreviewModel).replace("{model}", model)];
+    if let Some(provider) = provider {
+        lines.push(i18n::detail(lang, DetailKey::ModelPreviewProvider).replace("{provider}", provider));
     }
+    lines.push(
+        i18n::detail(
+            lang,
+            if current {
+                DetailKey::ModelPreviewCurrent
+            } else {
+                DetailKey::ModelPreviewNotCurrent
+            },
+        )
+        .to_string(),
+    );
+    if !shortlist.is_empty() {
+        lines.push(match shortlist.iter().position(|entry| entry.as_str() == model) {
+            Some(index) => {
+                i18n::detail(lang, DetailKey::ModelPreviewShortlistEntry).replace("{n}", &(index + 1).to_string())
+            }
+            None if current => i18n::detail(lang, DetailKey::ModelPreviewNotInShortlistCurrent).to_string(),
+            None => i18n::detail(lang, DetailKey::ModelPreviewNotInShortlist).to_string(),
+        });
+    }
+    lines.push(i18n::detail(lang, DetailKey::ModelPreviewEnterSwitches).replace("{model}", model));
+    lines
 }
 
 impl App {
@@ -52,7 +93,7 @@ impl App {
         // level: the client spells it back the one way the ladder does.
         let wanted = typed.to_ascii_lowercase();
         let Some(level) = LADDER.iter().copied().find(|entry| *entry == wanted) else {
-            self.warn(outside(typed));
+            self.warn(outside(self.language, typed));
             return None;
         };
         self.ask_effort(level)
@@ -72,22 +113,19 @@ impl App {
         let start = current
             .and_then(|level| LADDER.iter().position(|entry| *entry == level))
             .unwrap_or(0);
+        let lang = self.language;
         let rows = LADDER
             .iter()
             .map(|level| {
                 let marked = current == Some(*level);
                 Row::new(*level, *level)
                     .marked(marked)
-                    .with_preview(vec![describe(level).to_string()])
+                    .with_preview(vec![describe_in(lang, level).to_string()])
             })
             .collect();
-        self.picker = Some(Picker::at(
-            Kind::Efforts,
-            "Select reasoning effort",
-            rows,
-            "the ladder is empty",
-            start,
-        ));
+        let title = i18n::ui(lang, i18n::UiKey::PickerTitleEffort);
+        let empty = i18n::detail(lang, DetailKey::EffortLadderEmpty);
+        self.picker = Some(Picker::at(Kind::Efforts, title, rows, empty, start).with_language(lang));
         None
     }
 
@@ -126,16 +164,20 @@ impl App {
     /// request deadline would report a failure the daemon applies later anyway.
     pub(crate) fn ask_effort(&mut self, level: &str) -> Option<Action> {
         if self.disconnected {
-            self.warn("the harness connection is gone; the reasoning effort cannot change");
+            self.warn(crate::i18n::screen(
+                self.language,
+                crate::i18n::ScreenKey::NoticeEffortDisconnected,
+            ));
             return None;
         }
         if self.pending_turn {
             // A notice, like every other answer to a command during a turn: the
             // level was accepted, it is the sending that waits.
             self.effort_after_turn = Some(level.to_string());
-            self.transcript.push_notice(format!(
-                "the turn is still running; the reasoning effort changes to {level} once it ends"
-            ));
+            self.transcript.push_notice(
+                crate::i18n::screen(self.language, crate::i18n::ScreenKey::NoticeEffortDeferred)
+                    .replace("{level}", level),
+            );
             return None;
         }
         self.effort_requested = Some(level.to_string());
@@ -152,9 +194,9 @@ impl App {
     pub(crate) fn ask_model(&mut self, name: &str) -> Option<Action> {
         if self.pending_turn {
             self.model_after_turn = Some(name.to_string());
-            self.transcript.push_notice(format!(
-                "the turn is still running; the model changes to {name} once it ends"
-            ));
+            self.transcript.push_notice(
+                crate::i18n::screen(self.language, crate::i18n::ScreenKey::NoticeModelDeferred).replace("{name}", name),
+            );
             return None;
         }
         // The cycle keys step from here until an answer names the model: the
@@ -171,7 +213,10 @@ impl App {
     /// instead.
     pub(crate) fn pick_model(&mut self) -> Option<Action> {
         if self.disconnected {
-            self.warn("the harness connection is gone; there is no model to pick");
+            self.warn(crate::i18n::screen(
+                self.language,
+                crate::i18n::ScreenKey::NoticeModelDisconnected,
+            ));
             return None;
         }
         self.open_models()
@@ -231,7 +276,9 @@ impl App {
             if self.effort_requested.as_deref() == Some(level.as_str()) {
                 self.effort_requested = None;
             }
-            self.transcript.push_notice(format!("reasoning effort set to {level}"));
+            self.transcript.push_notice(
+                crate::i18n::screen(self.language, crate::i18n::ScreenKey::NoticeEffortSet).replace("{level}", &level),
+            );
         }
     }
 }

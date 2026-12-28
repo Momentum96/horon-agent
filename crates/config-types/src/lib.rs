@@ -217,14 +217,16 @@ impl std::fmt::Display for UpdateChannel {
     }
 }
 
-/// Cross-provider failover behavior when the same input would be resent elsewhere.
+/// What happens to a prompt its provider profile cannot serve.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum CrossProviderFailoverMode {
-    /// Show a 3-second cancelable countdown, then resend on another provider.
+    /// Show a 3-second cancelable countdown, then resend on another profile. A
+    /// client that cannot show it gets the error instead.
     #[default]
     Countdown,
-    /// Do not resend the prompt to another provider automatically.
+    /// Never resend the prompt to another profile on its own, unattended runs
+    /// included.
     #[serde(alias = "off", alias = "false", alias = "disabled", alias = "none")]
     Manual,
 }
@@ -459,15 +461,16 @@ impl ApprovalMode {
     }
 }
 
-/// An unknown `approval_mode` falls back to the default without discarding
-/// the other settings in the file.
+/// An unknown `approval_mode` asks before every call that is not read-only,
+/// without discarding the other settings in the file: a misspelled restriction
+/// must not lift it. `config check` names the value.
 impl<'de> Deserialize<'de> for ApprovalMode {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
         let value = String::deserialize(deserializer)?;
-        Ok(Self::parse(&value).unwrap_or_default())
+        Ok(Self::parse(&value).unwrap_or(Self::All))
     }
 }
 
@@ -510,8 +513,8 @@ impl BashInterceptorMode {
     }
 }
 
-/// Lenient like [`ApprovalMode`]: an unrecognized value falls back to `off`
-/// rather than discarding every other setting in the file.
+/// Lenient: an unrecognized value falls back to `off` rather than discarding
+/// every other setting in the file.
 impl<'de> Deserialize<'de> for BashInterceptorMode {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -580,15 +583,15 @@ impl SecretsMode {
     }
 }
 
-/// Lenient like [`ApprovalMode`]: an unrecognized value must not make the whole
-/// config file unreadable.
+/// Like [`ApprovalMode`], an unrecognized value keeps the rest of the file and
+/// reads as the strictest mode.
 impl<'de> Deserialize<'de> for SecretsMode {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
         let value = String::deserialize(deserializer)?;
-        Ok(Self::parse(&value).unwrap_or_default())
+        Ok(Self::parse(&value).unwrap_or(Self::Block))
     }
 }
 
@@ -1024,10 +1027,10 @@ pub struct ProviderConfig {
     pub openai_native_compaction_threshold_tokens: usize,
     /// Preserve provider-native reasoning/thinking items for future-turn context when supported.
     pub preserve_reasoning_context: bool,
-    /// How to handle cross-provider failover when the same input would be resent elsewhere.
+    /// Whether a prompt the active profile cannot serve may move to another one.
     pub cross_provider_failover: CrossProviderFailoverMode,
-    /// Whether horon-agent should automatically try another account on the same provider
-    /// before falling back to a different provider.
+    /// Whether that may be a profile with the same endpoint and another
+    /// credential. Such a profile is tried before one at a different endpoint.
     pub same_provider_account_failover: bool,
     /// Pin the `gemini` provider to Code Assist OAuth even when a Gemini
     /// Developer API key (`gemini.env` / `GEMINI_API_KEY`) is present. Without
@@ -1051,10 +1054,9 @@ pub struct ProviderConfig {
     /// Maximum exponential-backoff delay between transient-error retries.
     /// Default: 30 seconds. Overridable via `HORON_AGENT_RETRY_BACKOFF_CAP_SECS`.
     pub retry_backoff_cap_secs: u64,
-    /// Let an unattended run switch to another auto-switch account on its own
-    /// when the provider refuses the request, instead of waiting for the
-    /// interactive countdown. Off by default: an attended session keeps the
-    /// countdown and the human's cancel. Default: false.
+    /// Let an unattended run move to another profile on its own when the active
+    /// one cannot serve the request. An attended session keeps the countdown and
+    /// the human's cancel either way. Default: false.
     pub autonomous_failover: bool,
     /// Automatic route switches allowed per execution chain before the run gives
     /// up with a final error. `0` disables switching without changing

@@ -17,16 +17,8 @@
 use horon_agent_sdk::RuntimeCommand;
 
 use super::{Action, App};
+use crate::i18n::{self, DetailKey};
 use crate::overlays::picker::{Kind, Picker};
-
-/// The line a session list says when the directory holds nothing.
-const NO_SESSIONS: &str = "no sessions in this directory";
-
-/// The title the `/swarm` list is drawn with.
-const SWARM_TITLE: &str = "Swarm children";
-
-/// What the `/swarm` list says when the harness reports no child.
-const NO_SWARM: &str = "no swarm children reported for this session";
 
 impl App {
     /// Start a new session in the directory the client is working in.
@@ -50,11 +42,12 @@ impl App {
     /// session a client is attached to. omp's `pin` binds a stored OAuth account;
     /// this build keeps none, so it is answered rather than ignored.
     pub(crate) fn run_session(&mut self, arguments: &str) -> Option<Action> {
+        let lang = self.language;
         let mut words = arguments.split_whitespace();
         match (words.next(), words.next()) {
             (None | Some("info"), None) => {
                 if self.disconnected {
-                    self.warn("the harness connection is gone; there is no session to describe");
+                    self.warn(i18n::detail(lang, DetailKey::SessionInfoDisconnected));
                     return None;
                 }
                 Some(Action::SessionInfo)
@@ -64,18 +57,18 @@ impl App {
                     return None;
                 }
                 let Some(old) = self.session_id.clone() else {
-                    self.warn("no session is attached; there is nothing to delete");
+                    self.warn(i18n::detail(lang, DetailKey::SessionDeleteNone));
                     return None;
                 };
                 self.new_session_pending = true;
                 Some(Action::DeleteSession(old))
             }
             (Some("pin"), _) => {
-                self.warn("/session pin: this build stores no OAuth accounts to pin; a session uses its provider profile's key");
+                self.warn(i18n::detail(lang, DetailKey::SessionPinUnsupported));
                 None
             }
             _ => {
-                self.warn("usage: /session [info|delete]");
+                self.warn(i18n::detail(lang, DetailKey::SessionUsage));
                 None
             }
         }
@@ -94,8 +87,18 @@ impl App {
         if !id.is_empty() {
             return Some(Action::Attach(id.to_string()));
         }
-        self.picker = Some(Picker::loading(Kind::Sessions, title, NO_SESSIONS));
+        let empty = crate::i18n::screen(self.language, crate::i18n::ScreenKey::PickerEmptySessions);
+        self.picker = Some(Picker::loading(Kind::Sessions, title, empty).with_language(self.language));
         Some(Action::Sessions)
+    }
+
+    /// Say that the model starts over while the conversation stays on screen.
+    pub(crate) fn note_context_cleared(&mut self) {
+        self.transcript.push_notice(crate::i18n::detail(
+            self.language,
+            crate::i18n::DetailKey::BridgeContextCleared,
+        ));
+        self.scroll.hold_newest();
     }
 
     /// `/clear-context` and `/compact`: ask the daemon to reset or compact the
@@ -106,7 +109,7 @@ impl App {
         arguments: &str,
     ) -> Option<Action> {
         if !arguments.trim().is_empty() {
-            self.warn(format!("/{} takes no arguments", command.name()));
+            self.warn(i18n::detail(self.language, DetailKey::CommandTakesNoArgs).replace("{cmd}", command.name()));
             return None;
         }
         self.session_change_allowed(command.name())
@@ -122,13 +125,14 @@ impl App {
     /// the bare name, not the whole command.
     pub(crate) fn run_swarm(&mut self, arguments: &str) -> Option<Action> {
         let arguments = arguments.trim();
+        let lang = self.language;
         if self.disconnected {
-            let reason = if arguments.is_empty() {
-                "the harness connection is gone; there are no swarm children to list"
+            let key = if arguments.is_empty() {
+                DetailKey::SwarmListDisconnected
             } else {
-                "the harness connection is gone; swarm commands cannot run"
+                DetailKey::SwarmCmdDisconnected
             };
-            self.warn(reason);
+            self.warn(i18n::detail(lang, key));
             return None;
         }
         if !arguments.is_empty() {
@@ -137,14 +141,16 @@ impl App {
                 arguments: arguments.split_whitespace().map(str::to_string).collect(),
             });
         }
-        self.picker = Some(Picker::loading(Kind::Swarm, SWARM_TITLE, NO_SWARM));
+        let title = crate::i18n::ui(self.language, crate::i18n::UiKey::PickerTitleSwarm);
+        let empty = crate::i18n::screen(self.language, crate::i18n::ScreenKey::PickerEmptySwarm);
+        self.picker = Some(Picker::loading(Kind::Swarm, title, empty).with_language(self.language));
         Some(Action::Swarm)
     }
 
     pub(crate) fn rename_session(&mut self, arguments: &str) -> Option<Action> {
         let title = arguments.trim();
         if title.is_empty() || title.chars().any(char::is_control) {
-            self.warn("enter a title without control characters: /rename <title>");
+            self.warn(i18n::detail(self.language, DetailKey::RenameInvalidTitle));
             return None;
         }
         self.session_change_allowed("rename")
@@ -162,25 +168,25 @@ impl App {
     /// is running would leave that turn's events arriving for a conversation the
     /// client no longer shows, which is the same reason a typed `/switch` waits.
     pub(super) fn session_change_allowed(&mut self, name: &str) -> bool {
+        let lang = self.language;
         if self.pending_turn {
             self.transcript
-                .push_notice(format!("the turn is still running; /{name} works once it ends"));
+                .push_notice(i18n::detail(lang, DetailKey::SessionChangeTurnRunning).replace("{name}", name));
             return false;
         }
         // The turn flag is already down when a held change leaves, and one
         // leaves per pass: a session change here would drop the other, or send
         // it to a session it was never asked for.
         if self.model_after_turn.is_some() || self.effort_after_turn.is_some() {
-            self.transcript.push_notice(format!(
-                "a held model or effort change is still being applied; /{name} works in a moment"
-            ));
+            self.transcript
+                .push_notice(i18n::detail(lang, DetailKey::SessionChangeHeldPending).replace("{name}", name));
             return false;
         }
         if self.disconnected {
             // A warning, not a notice: the client is unusable for sending, and a
             // refused session change is a consequence of that rather than an
             // ordinary answer.
-            self.warn("the harness connection is gone; there is no session to change to");
+            self.warn(i18n::detail(lang, DetailKey::SessionChangeDisconnected));
             return false;
         }
         true

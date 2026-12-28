@@ -446,6 +446,81 @@ async fn anthropic_tool_round_trip_carries_the_result_by_tool_use_id() {
     .expect("round trip finishes within the deadline");
 }
 
+/// Current models refuse a request whose thinking blocks were signed over
+/// another system prompt. The conversation goes on without those blocks, and the
+/// next request does not send them again.
+#[tokio::test]
+async fn anthropic_thinking_the_endpoint_refuses_is_left_out_from_then_on() {
+    tokio::time::timeout(DEADLINE, async {
+        let wire = WireProtocol::AnthropicMessages;
+        let refusal = json!({"type": "error", "error": {
+            "type": "invalid_request_error",
+            "message": "messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation."
+        }});
+        let first = [
+            sse_frame(json!({"type": "content_block_start", "index": 0,
+                "content_block": {"type": "thinking", "thinking": "", "signature": "signed"}})),
+            sse_frame(json!({"type": "content_block_stop", "index": 0})),
+            sse_frame(json!({"type": "message_stop"})),
+        ];
+        let parts: Vec<&str> = first.iter().map(String::as_str).collect();
+        let server = MockServer::start_sequence(vec![
+            Reply::sse(&parts),
+            Reply::status(400, &refusal.to_string()),
+            empty_reply(wire),
+            empty_reply(wire),
+        ]);
+        let provider = wire_provider(&format!("{}/v1", server.url), wire, "claude-opus-5-5");
+        let mut stream = provider
+            .complete(&[Message::user("hi")], &[], "system", None)
+            .await
+            .expect("first stream opens");
+        let thinking = collect(&mut stream).await.into_iter().find_map(|event| match event {
+            StreamEvent::ProviderNative { provider, item } => Some(ContentBlock::ProviderNative { provider, item }),
+            _ => None,
+        });
+
+        // A name no provider accepts must not end the session either.
+        let answer = Message {
+            role: Role::Assistant,
+            content: vec![
+                thinking.expect("the signed block is stored"),
+                ContentBlock::ToolUse {
+                    id: "toolu_1".to_string(),
+                    name: "files.read!".to_string(),
+                    input: json!({}),
+                    thought_signature: None,
+                },
+            ],
+            timestamp: None,
+            tool_duration_ms: None,
+        };
+        let history = [
+            Message::user("hi"),
+            answer,
+            Message::tool_result("toolu_1", "unknown tool", true),
+        ];
+        for _ in 0..2 {
+            let mut stream = provider
+                .complete(&history, &[], "another system", None)
+                .await
+                .expect("the conversation goes on");
+            collect(&mut stream).await;
+        }
+
+        let thinking_sent: Vec<usize> = (1..4)
+            .map(|index| matching(&recorded_body(&server, index), "type", "thinking").len())
+            .collect();
+        assert_eq!(thinking_sent, [1, 0, 0]);
+        assert_eq!(
+            matching(&recorded_body(&server, 3), "type", "tool_use")[0]["name"],
+            json!("files_read_")
+        );
+    })
+    .await
+    .expect("round trip finishes within the deadline");
+}
+
 #[tokio::test]
 async fn gemini_tool_round_trip_addresses_the_output_by_function_name() {
     tokio::time::timeout(DEADLINE, async {
@@ -519,6 +594,65 @@ async fn gemini_tool_round_trip_addresses_the_output_by_function_name() {
     .expect("round trip finishes within the deadline");
 }
 
+/// A history from another model holds calls without a signature and maybe an
+/// image type Gemini cannot read; either one makes it refuse every request.
+#[test]
+fn gemini_reads_a_history_from_another_model() {
+    use super::gemini::build_generate_content_request;
+
+    let call = |id: &str| ContentBlock::ToolUse {
+        id: id.to_string(),
+        name: "read".to_string(),
+        input: json!({}),
+        thought_signature: None,
+    };
+    let message = |role, content| Message {
+        role,
+        content,
+        timestamp: None,
+        tool_duration_ms: None,
+    };
+    let history = [
+        Message::user("look"),
+        message(Role::Assistant, vec![call("a"), call("b")]),
+        message(
+            Role::User,
+            vec![ContentBlock::Image {
+                media_type: "image/gif".to_string(),
+                data: "R0lG".to_string(),
+            }],
+        ),
+    ];
+    let body = |model, effort| build_generate_content_request(model, &history, &[], "", Some(effort), None);
+
+    let newer = body("gemini-4-argon", "xhigh");
+    let calls = &newer["contents"][1]["parts"];
+    assert_eq!(calls[0]["thoughtSignature"], json!("skip_thought_signature_validator"));
+    assert_eq!(calls[1].get("thoughtSignature"), None);
+    let image = &newer["contents"][2]["parts"][0];
+    assert!(
+        image["text"].as_str().is_some_and(|text| text.contains("image/gif")),
+        "{image}"
+    );
+
+    let older = body("models/gemini-2.5-pro", "high");
+    assert_eq!(older["contents"][1]["parts"][0].get("thoughtSignature"), None);
+
+    // The levels each model documents.
+    for (model, effort, level) in [
+        ("gemini-4-argon", "xhigh", "HIGH"),
+        ("gemini-4-argon", "minimal", "LOW"),
+        ("gemini-3.8-flash", "minimal", "LOW"),
+        ("gemini-3.6-flash", "minimal", "MINIMAL"),
+        ("gemini-3.6-flash", "xhigh", "HIGH"),
+        ("gemini-helium", "minimal", "MINIMAL"),
+        ("gemini-4-neon", "xhigh", "XHIGH"),
+    ] {
+        let sent = &body(model, effort)["generationConfig"]["thinkingConfig"]["thinkingLevel"];
+        assert_eq!(sent, &json!(level), "{model} {effort}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // (d) `extra_body` wins over a field the builder generated, on every wire
 
@@ -533,3 +667,90 @@ async fn gemini_tool_round_trip_addresses_the_output_by_function_name() {
 
 // ---------------------------------------------------------------------------
 // (h) The Chat Completions wire is unchanged by the switch
+
+#[test]
+fn gemini_parser_saturates_overflowing_token_counts_without_panicking() {
+    use super::gemini::GeminiParser;
+    use super::sse::WireParser;
+    use std::collections::VecDeque;
+
+    let mut parser = GeminiParser::new();
+    let mut out = VecDeque::new();
+    let payload = json!({
+        "candidates": [{"content": {"parts": [{"text": "ok"}]}, "finishReason": "STOP"}],
+        "usageMetadata": {
+            "promptTokenCount": 10,
+            "candidatesTokenCount": u64::MAX,
+            "thoughtsTokenCount": 5
+        }
+    })
+    .to_string();
+
+    parser.parse(&payload, &mut out);
+    parser.finish(&mut out);
+
+    assert!(
+        out.iter().any(|event| matches!(
+            event,
+            StreamEvent::TokenUsage {
+                input_tokens: Some(10),
+                output_tokens: Some(u64::MAX),
+                ..
+            }
+        )),
+        "expected saturated output_tokens=u64::MAX, got {out:?}"
+    );
+    assert!(
+        out.iter()
+            .any(|event| matches!(event, StreamEvent::TextDelta(text) if text == "ok")),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn anthropic_parser_closes_unterminated_block_when_index_is_reused() {
+    use super::anthropic::AnthropicParser;
+    use super::sse::WireParser;
+    use std::collections::VecDeque;
+
+    let mut parser = AnthropicParser::new("test-anthropic");
+    let mut out = VecDeque::new();
+
+    parser.parse(
+        &json!({
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "thinking", "thinking": "step 1"}
+        })
+        .to_string(),
+        &mut out,
+    );
+    // Reuse index 0 for a text block without an intervening content_block_stop.
+    parser.parse(
+        &json!({
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "text", "text": "answer"}
+        })
+        .to_string(),
+        &mut out,
+    );
+    parser.parse(
+        r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#,
+        &mut out,
+    );
+    parser.parse(r#"{"type":"message_stop"}"#, &mut out);
+
+    let thinking_end = out
+        .iter()
+        .position(|event| matches!(event, StreamEvent::ThinkingEnd))
+        .expect("previous thinking block must close before index reuse");
+    let text_delta = out
+        .iter()
+        .position(|event| matches!(event, StreamEvent::TextDelta(text) if text == "answer"))
+        .expect("replacement text block must stream");
+    assert!(
+        thinking_end < text_delta,
+        "ThinkingEnd must precede reused-index TextDelta: {out:?}"
+    );
+}

@@ -13,6 +13,7 @@
 //! [`Managed`] first and is refused when the file says otherwise.
 
 use super::{Config, collect_unknown_config_keys, overlay};
+use crate::config::tool_surface::unknown_access_values;
 use crate::config::{ModelRole, NamedProviderType, config};
 use anyhow::{Context, ensure};
 use std::path::{Path, PathBuf};
@@ -305,7 +306,7 @@ pub(in crate::config) fn enforce(config: &mut Config) {
 
 /// The settings of the file at `path`, or `None` when there is none.
 fn read(path: &Path) -> anyhow::Result<Option<Table>> {
-    let text = match std::fs::read_to_string(path) {
+    let text = match crate::restricted_paths::read_regular_file(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).with_context(|| format!("Cannot read {}", path.display())),
@@ -339,6 +340,8 @@ fn check(table: &Table) -> anyhow::Result<()> {
     let wanted = Value::Table(table.clone());
     let unknown = collect_unknown_config_keys(&wanted)?;
     ensure!(unknown.is_empty(), "unknown: {}", unknown.join(", "));
+    let unknown = unknown_access_values(&wanted);
+    ensure!(unknown.is_empty(), "{}", unknown.join("; "));
 
     // Many settings read a value they do not know as their default. In a user's
     // file that is lenient; here it would drop a policy without a word. A value

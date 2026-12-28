@@ -43,6 +43,11 @@ impl ColorDepth {
         if var("NO_COLOR").is_some_and(|value| !value.is_empty()) {
             return Self::None;
         }
+        let term = var("TERM");
+        let term = term.as_deref().unwrap_or("");
+        if term == "dumb" {
+            return Self::None;
+        }
         let colorterm = var("COLORTERM");
         let colorterm = colorterm.as_deref().unwrap_or("").to_ascii_lowercase();
         if colorterm == "truecolor" || colorterm == "24bit" {
@@ -59,11 +64,6 @@ impl ColorDepth {
             )
         {
             return Self::TrueColor;
-        }
-        let term = var("TERM");
-        let term = term.as_deref().unwrap_or("");
-        if term == "dumb" {
-            return Self::None;
         }
         // A terminal's own entry names it even over SSH, where `COLORTERM`
         // is rarely forwarded: these draw RGB.
@@ -307,6 +307,42 @@ pub fn nearest_256(color: Color) -> Color {
     }
 }
 
+/// The sixteen-colour ANSI palette entry closest to `color`; non-RGB colours
+/// outside the 16-colour set fall back to `Color::Reset`.
+pub fn nearest_16(color: Color) -> Color {
+    let Color::Rgb(red, green, blue) = color else {
+        return match color {
+            Color::Indexed(index) if index >= 16 => Color::Reset,
+            other => other,
+        };
+    };
+    const ANSI16: [(Color, u8, u8, u8); 16] = [
+        (Color::Black, 0, 0, 0),
+        (Color::Red, 170, 0, 0),
+        (Color::Green, 0, 170, 0),
+        (Color::Yellow, 170, 85, 0),
+        (Color::Blue, 0, 0, 170),
+        (Color::Magenta, 170, 0, 170),
+        (Color::Cyan, 0, 170, 170),
+        (Color::Gray, 170, 170, 170),
+        (Color::DarkGray, 85, 85, 85),
+        (Color::LightRed, 255, 85, 85),
+        (Color::LightGreen, 85, 255, 85),
+        (Color::LightYellow, 255, 255, 85),
+        (Color::LightBlue, 85, 85, 255),
+        (Color::LightMagenta, 255, 85, 255),
+        (Color::LightCyan, 85, 255, 255),
+        (Color::White, 255, 255, 255),
+    ];
+    ANSI16
+        .into_iter()
+        .min_by_key(|(_, r2, g2, b2)| {
+            let d = |a: u8, b: u8| (i32::from(a) - i32::from(b)).pow(2);
+            d(red, *r2) + d(green, *g2) + d(blue, *b2)
+        })
+        .map_or(Color::Reset, |(entry, ..)| entry)
+}
+
 /// Whether a surface colour is light, so its fixed palette entries are too.
 fn is_light(color: Color) -> bool {
     match color {
@@ -349,6 +385,14 @@ mod tests {
         );
         assert_eq!(ColorDepth::detect(env(&[("TERM", "xterm")])), ColorDepth::Ansi16);
         assert_eq!(ColorDepth::detect(env(&[("TERM", "dumb")])), ColorDepth::None);
+        assert_eq!(
+            ColorDepth::detect(env(&[
+                ("TERM", "dumb"),
+                ("COLORTERM", "truecolor"),
+                ("TERM_PROGRAM", "tern"),
+            ])),
+            ColorDepth::None
+        );
         assert_eq!(
             ColorDepth::detect(env(&[("TERM", "xterm-ghostty")])),
             ColorDepth::TrueColor
@@ -432,5 +476,15 @@ mod tests {
         assert_eq!(theme.transcript.user_text, Color::Reset);
         assert_eq!(theme.surface.surface, Color::Reset);
         assert_eq!(theme.status.status_bg, Color::Reset);
+    }
+
+    #[test]
+    fn nearest_16_maps_rgb_to_ansi16_and_never_emits_rgb_or_256_index() {
+        assert_eq!(nearest_16(Color::Rgb(200, 10, 40)), Color::Red);
+        assert_eq!(nearest_16(Color::Rgb(85, 85, 255)), Color::LightBlue);
+        assert_eq!(nearest_16(Color::Rgb(255, 255, 255)), Color::White);
+        assert_eq!(nearest_16(Color::Rgb(0, 0, 0)), Color::Black);
+        assert_eq!(nearest_16(Color::Indexed(12)), Color::Indexed(12));
+        assert_eq!(nearest_16(Color::Indexed(196)), Color::Reset);
     }
 }

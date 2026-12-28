@@ -33,16 +33,18 @@ pub(super) fn tool_failure_verdict(error: &anyhow::Error) -> crate::tool::ToolVe
 pub(super) fn send_queued_approval(
     event_tx: &tokio::sync::mpsc::UnboundedSender<ServerEvent>,
     session_id: &str,
-    tool_name: &str,
     error: &anyhow::Error,
 ) {
-    if let Some(approval) = error.downcast_ref::<crate::tool::QueuedToolApproval>()
+    crate::tool::run_approval::record_receipt(session_id, error);
+    if let Some(approval) = error.downcast_ref::<crate::tool::approval_subject::QueuedToolApproval>()
         && !crate::server::session_has_attached_client(session_id)
     {
         let event = ServerEvent::ApprovalPending {
             request_id: approval.request_id.clone(),
-            action: tool_name.to_string(),
+            action: approval.tool.clone(),
             expires_at: None,
+            tool_call_id: approval.subject.tool_call_id.clone(),
+            summary: approval.subject.summary.clone(),
         };
         send_cli_report(event_tx, event);
     }
@@ -100,7 +102,12 @@ pub(super) async fn wait_for_tool(
             }
         } => {
             if shutdown.is_set() {
-                if allow_reload_handoff {
+                // Only a server reload hands a bash call a drain window to finish
+                // on its own. A user cancel (`reload_requested() == false`) must
+                // stop immediately so the 500ms cooperative cancel window never
+                // times out and hard-aborts the turn before ToolDone & ToolResult
+                // are emitted for the cancelled call and its skipped siblings.
+                if allow_reload_handoff && crate::server::reload_requested() {
                     match tokio::time::timeout(RELOAD_HANDOFF_DRAIN, &mut *handle).await {
                         Ok(res) => ToolWait::Finished(unwrap_tool_join(res)),
                         Err(_) => ToolWait::Reloaded,
@@ -281,6 +288,7 @@ pub(super) fn tool_background_command(tool_name: &str, input: &serde_json::Value
 
 pub(super) fn reload_interrupted_tool_result(tc: &ToolCall, elapsed_secs: f64) -> (String, bool) {
     let action = tc.input.get("action").and_then(|value| value.as_str()).unwrap_or("");
+    let cause = super::cut_off::cause();
     let is_wait_like = (matches!(tc.name.as_str(), "wait" | "bg") && action == "wait")
         || (tc.name == "swarm" && matches!(action, "await_members" | "run_plan"));
 
@@ -288,18 +296,12 @@ pub(super) fn reload_interrupted_tool_result(tc: &ToolCall, elapsed_secs: f64) -
         let input = serde_json::to_string(&tc.input).unwrap_or_else(|_| "{}".to_string());
         return (
             format!(
-                "[Tool '{}' wait interrupted by server reload after {:.1}s. The underlying operation may still be running. Resume the wait by rerunning the same tool call with input: {}]",
+                "[Tool '{}' wait {cause} after {:.1}s. The underlying operation may still be running. Resume the wait by rerunning the same tool call with input: {}]",
                 tc.name, elapsed_secs, input
             ),
             false,
         );
     }
 
-    (
-        format!(
-            "[Tool '{}' interrupted by server reload after {:.1}s]",
-            tc.name, elapsed_secs
-        ),
-        true,
-    )
+    (format!("[Tool '{}' {cause} after {:.1}s]", tc.name, elapsed_secs), true)
 }

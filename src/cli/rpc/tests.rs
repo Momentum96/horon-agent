@@ -63,17 +63,18 @@ fn start_host(connector: link::Connector) -> Host {
 fn start_host_with_plan(connector: link::Connector, plan_mode: bool) -> Host {
     let (output_writer, output_reader) = tokio::io::duplex(1 << 20);
     let (input_writer, input_reader) = tokio::io::duplex(1 << 20);
-    let provider = ProviderChoice::Auto;
     let input: Input = Box::new(BufReader::new(input_reader));
     let serve = tokio::spawn(async move {
         adapter::run(adapter::Start {
-            provider: &provider,
-            model: None,
-            provider_profile: None,
-            cwd: None,
+            launch: link::Launch {
+                provider: ProviderChoice::Auto,
+                model: None,
+                provider_profile: None,
+                cwd: None,
+                connector: Some(connector),
+            },
             resume: None,
             plan_mode,
-            connector: Some(connector),
             out: Box::new(output_writer),
             input,
         })
@@ -249,6 +250,214 @@ async fn prompt_streams_one_turn_and_reports_once() {
     host.close().await;
 }
 
+/// The frames of one prompt, up to and including its `session_settled`.
+async fn prompt_frames(host: &mut Host, id: &str) -> Vec<Value> {
+    let (_, response) = host.response(json!(id)).await;
+    assert_eq!(response["success"], true, "{response}");
+    let mut frames = Vec::new();
+    loop {
+        let frame = host.recv().await;
+        let settled = frame["type"] == "session_settled";
+        frames.push(frame);
+        if settled {
+            return frames;
+        }
+    }
+}
+
+fn of_type<'a>(frames: &'a [Value], kind: &str) -> Vec<&'a Value> {
+    frames.iter().filter(|frame| frame["type"] == kind).collect()
+}
+
+/// The daemon ends a response before it runs the response's tool calls, so
+/// usage and tool output arrive after `message_end`.
+#[tokio::test]
+async fn tool_output_after_the_response_ends_belongs_to_its_step() {
+    let (connector, mut daemons) = scripted_daemon();
+    let mut host = start_host(connector);
+    let mut daemon = daemons.recv().await.expect("a daemon connection");
+    daemon.handshake().await;
+    host.handshake().await;
+
+    host.send(json!({"id": "p1", "type": "prompt", "message": "run it"}))
+        .await;
+    let message_id = daemon.recv_type("message").await["id"].clone();
+    daemon.send(json!({"type": "ack", "id": message_id})).await;
+    daemon
+        .send(json!({"type": "tool_start", "id": "c1", "name": "bash"}))
+        .await;
+    daemon
+        .send(json!({"type": "tool_input", "id": "c1", "delta": "{\"command\":\"ls\"}"}))
+        .await;
+    daemon
+        .send(json!({"type": "tool_exec", "id": "c1", "name": "bash"}))
+        .await;
+    daemon.send(json!({"type": "message_end"})).await;
+    daemon.send(json!({"type": "tokens", "input": 12, "output": 3})).await;
+    daemon
+        .send(json!({"type": "tool_done", "id": "c1", "name": "bash", "output": "tool-out"}))
+        .await;
+    daemon.send(json!({"type": "text_delta", "text": "done"})).await;
+    daemon.send(json!({"type": "message_end"})).await;
+    daemon.send(json!({"type": "done", "id": message_id})).await;
+
+    let frames = prompt_frames(&mut host, "p1").await;
+    let starts = of_type(&frames, "tool_execution_start");
+    let ends = of_type(&frames, "tool_execution_end");
+    assert_eq!((starts.len(), ends.len()), (1, 1), "{frames:?}");
+    assert_eq!(starts[0]["args"], json!({"command": "ls"}));
+    assert_eq!(ends[0]["result"]["content"][0]["text"], "tool-out");
+    let turns = of_type(&frames, "turn_end");
+    assert_eq!(turns.len(), 2, "{frames:?}");
+    assert_eq!(turns[0]["toolResults"][0]["content"][0]["text"], "tool-out");
+    assert_eq!(turns[0]["message"]["usage"]["input"], 12);
+    host.close().await;
+}
+
+/// A cancelled turn's own `done` precedes the cancel's `interrupted`, which
+/// then must not end the next prompt; a failed one says why.
+#[tokio::test]
+async fn cancelled_and_failed_prompts_say_so() {
+    let (connector, mut daemons) = scripted_daemon();
+    let mut host = start_host(connector);
+    let mut daemon = daemons.recv().await.expect("a daemon connection");
+    daemon.handshake().await;
+    host.handshake().await;
+
+    host.send(json!({"id": "p1", "type": "prompt", "message": "go"})).await;
+    let message_id = daemon.recv_type("message").await["id"].clone();
+    host.send(json!({"id": "a1", "type": "abort"})).await;
+    daemon.recv_type("cancel").await;
+    daemon.send(json!({"type": "text_delta", "text": "half"})).await;
+    daemon
+        .send(json!({"type": "turn_stopped", "reason": "interrupted", "message": "cancelled"}))
+        .await;
+    daemon.send(json!({"type": "done", "id": message_id})).await;
+    daemon.send(json!({"type": "interrupted"})).await;
+    daemon.send(json!({"type": "done", "id": message_id})).await;
+    let frames = prompt_frames(&mut host, "p1").await;
+    assert_eq!(of_type(&frames, "prompt_result")[0]["status"], "aborted");
+    assert_eq!(of_type(&frames, "turn_end")[0]["message"]["stopReason"], "aborted");
+
+    // Live daemons can terminate an aborted turn with `interrupted` directly
+    // (before any `turn_stopped`); the assistant message must still close with
+    // `stopReason: "aborted"`.
+    host.send(json!({"id": "p1b", "type": "prompt", "message": "go directly"}))
+        .await;
+    let _message_id = daemon.recv_type("message").await["id"].clone();
+    host.send(json!({"id": "a1b", "type": "abort"})).await;
+    daemon.recv_type("cancel").await;
+    daemon.send(json!({"type": "text_delta", "text": "부분"})).await;
+    daemon.send(json!({"type": "interrupted"})).await;
+    let direct_frames = prompt_frames(&mut host, "p1b").await;
+    assert_eq!(of_type(&direct_frames, "prompt_result")[0]["status"], "aborted");
+    assert_eq!(
+        of_type(&direct_frames, "message_end")[1]["message"]["stopReason"],
+        "aborted"
+    );
+    assert_eq!(
+        of_type(&direct_frames, "turn_end")[0]["message"]["stopReason"],
+        "aborted"
+    );
+
+    host.send(json!({"id": "p2", "type": "prompt", "message": "again"}))
+        .await;
+    let message_id = daemon.recv_type("message").await["id"].clone();
+    daemon.send(json!({"type": "ack", "id": message_id})).await;
+    daemon.send(json!({"type": "text_delta", "text": "half"})).await;
+    daemon
+        .send(json!({"type": "turn_stopped", "reason": "failure", "message": "HTTP 400"}))
+        .await;
+    daemon
+        .send(json!({"type": "error", "id": message_id, "message": "HTTP 400"}))
+        .await;
+    let frames = prompt_frames(&mut host, "p2").await;
+    let result = of_type(&frames, "prompt_result")[0];
+    assert_eq!(
+        (&result["status"], &result["error"]),
+        (&json!("error"), &json!("HTTP 400"))
+    );
+    assert_eq!(of_type(&frames, "turn_end")[0]["message"]["stopReason"], "error");
+    assert_eq!(of_type(&frames, "notice").len(), 1, "{frames:?}");
+    host.close().await;
+}
+
+/// An acknowledged replacement is a prompt of its own, so one that is overtaken
+/// before it runs still ends with a result.
+#[tokio::test]
+async fn a_replacement_prompt_that_never_runs_is_reported() {
+    let (connector, mut daemons) = scripted_daemon();
+    let mut host = start_host(connector);
+    let mut daemon = daemons.recv().await.expect("a daemon connection");
+    daemon.handshake().await;
+    host.handshake().await;
+
+    host.send(json!({"id": "p1", "type": "prompt", "message": "go"})).await;
+    let message_id = daemon.recv_type("message").await["id"].clone();
+    for command in [
+        json!({"id": "p2", "type": "abort_and_prompt", "message": "second"}),
+        json!({"id": "p3", "type": "abort_and_prompt", "message": "third"}),
+        json!({"id": "a1", "type": "abort"}),
+    ] {
+        host.send(command).await;
+        daemon.recv_type("cancel").await;
+    }
+    daemon
+        .send(json!({"type": "turn_stopped", "reason": "interrupted", "message": "cancelled"}))
+        .await;
+    daemon.send(json!({"type": "done", "id": message_id})).await;
+
+    let mut results = prompt_frames(&mut host, "p1").await;
+    results.extend([
+        host.recv().await,
+        host.recv().await,
+        host.recv().await,
+        host.recv().await,
+    ]);
+    let ended: Vec<_> = of_type(&results, "prompt_result")
+        .iter()
+        .map(|frame| {
+            (
+                frame["id"].clone(),
+                frame["status"].clone(),
+                frame["agentInvoked"].clone(),
+            )
+        })
+        .collect();
+    let aborted = |id: &str, invoked: bool| (json!(id), json!("aborted"), json!(invoked));
+    assert_eq!(ended, [aborted("p1", true), aborted("p2", false), aborted("p3", false)]);
+    assert_eq!(of_type(&results, "session_settled").len(), 3, "{results:?}");
+    host.close().await;
+}
+
+#[tokio::test]
+async fn a_command_after_the_daemon_went_away_attaches_the_session_again() {
+    let (connector, mut daemons) = scripted_daemon();
+    let mut host = start_host(connector);
+    let mut daemon = daemons.recv().await.expect("a daemon connection");
+    daemon.handshake().await;
+    host.handshake().await;
+
+    host.send(json!({"id": "p1", "type": "prompt", "message": "go"})).await;
+    daemon.recv_type("message").await;
+    drop(daemon);
+    let frames = prompt_frames(&mut host, "p1").await;
+    assert_eq!(of_type(&frames, "prompt_result")[0]["status"], "error");
+
+    host.send(json!({"id": "p2", "type": "prompt", "message": "again"}))
+        .await;
+    let mut daemon = daemons.recv().await.expect("a second daemon connection");
+    let subscribe = daemon.recv_type("subscribe").await;
+    assert_eq!(subscribe["target_session_id"], SESSION_ID);
+    daemon.send(json!({"type": "ack", "id": subscribe["id"]})).await;
+    let history = daemon.recv_type("get_history").await;
+    daemon.send(history_frame(history["id"].as_u64().unwrap())).await;
+    let message = daemon.recv_type("message").await;
+    assert_eq!(message["content"], "again");
+    daemon.send(json!({"type": "done", "id": message["id"]})).await;
+    host.close().await;
+}
+
 struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
 
 impl EnvRestore {
@@ -340,4 +549,69 @@ async fn bash_command_enforces_policy_gates() {
     let resp = run_rpc_bash(false, "printf rpc-ok".to_string()).await;
     assert_eq!(resp["success"], true, "{resp}");
     assert_eq!(resp["data"]["output"], "rpc-ok");
+}
+
+#[tokio::test]
+async fn tool_execution_end_sets_is_error_from_failure_verdict_when_error_field_is_absent() {
+    let (connector, mut daemons) = scripted_daemon();
+    let mut host = start_host(connector);
+    let mut daemon = daemons.recv().await.expect("a daemon connection");
+    daemon.handshake().await;
+    host.handshake().await;
+
+    host.send(json!({"id": "p1", "type": "prompt", "message": "run tools"}))
+        .await;
+    let msg = daemon.recv_type("message").await;
+    let id = msg["id"].as_u64().unwrap();
+    daemon.send(json!({"type": "ack", "id": id})).await;
+    daemon
+        .send(json!({"type": "tool_start", "id": "t-fail", "name": "eval"}))
+        .await;
+    daemon
+        .send(json!({"type": "tool_exec", "id": "t-fail", "name": "eval"}))
+        .await;
+    daemon
+        .send(json!({
+            "type": "tool_done",
+            "id": "t-fail",
+            "name": "eval",
+            "output": "ZeroDivisionError",
+            "verdict": "failed"
+        }))
+        .await;
+    daemon
+        .send(json!({"type": "tool_start", "id": "t-partial", "name": "bash"}))
+        .await;
+    daemon
+        .send(json!({"type": "tool_exec", "id": "t-partial", "name": "bash"}))
+        .await;
+    daemon
+        .send(json!({
+            "type": "tool_done",
+            "id": "t-partial",
+            "name": "bash",
+            "output": "half done",
+            "verdict": "partial"
+        }))
+        .await;
+    daemon.send(json!({"type": "done", "id": id})).await;
+
+    let mut ends = Vec::new();
+    while ends.len() < 2 {
+        let frame = host.recv().await;
+        if frame["type"] == "tool_execution_end" {
+            ends.push((
+                frame["toolCallId"].as_str().unwrap_or("").to_string(),
+                frame["isError"].as_bool(),
+            ));
+        }
+    }
+    assert_eq!(
+        ends,
+        vec![
+            ("t-fail".to_string(), Some(true)),
+            ("t-partial".to_string(), Some(false)),
+        ]
+    );
+    host.close().await;
 }

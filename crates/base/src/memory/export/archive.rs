@@ -17,8 +17,9 @@
 //! # Import
 //!
 //! [`import`] unpacks into a **new, empty** store; a store root that already
-//! holds anything is refused, because merging two wikis would silently resolve
-//! two pages with one id. It then checks the archive structurally and
+//! holds a page or any other file of the user is refused, because merging two
+//! wikis would silently resolve two pages with one id. The folders, index and
+//! lock that reading an empty store leaves behind do not count. It then checks the archive structurally and
 //! cryptographically before writing a single page:
 //!
 //! * a path that is absolute, escapes with `..`, or is a symlink, hardlink,
@@ -219,6 +220,10 @@ pub fn import_with_key(layout: &VolumeLayout, source: &Path, provider: &dyn KeyP
 fn import_inner(layout: &VolumeLayout, source: &Path, provider: Option<&dyn KeyProvider>) -> Result<ImportReport> {
     let store_root = layout.store_root();
     ensure_empty_target(&store_root)?;
+    let meta = std::fs::metadata(source).with_context(|| format!("cannot open the archive {}", source.display()))?;
+    if !meta.is_file() {
+        bail!("the archive {} is not a regular file", source.display());
+    }
     let file = std::fs::File::open(source).with_context(|| format!("cannot open the archive {}", source.display()))?;
     let mut archive = tar::Archive::new(std::io::BufReader::new(file));
     let mut entries: HashMap<String, Vec<u8>> = HashMap::new();
@@ -327,7 +332,7 @@ fn import_inner(layout: &VolumeLayout, source: &Path, provider: Option<&dyn KeyP
                 .ok_or_else(|| anyhow!("this archive is encrypted with `{ENCRYPTION_AES_256_GCM}` without a key_id"))?;
             let Some(provider) = provider else {
                 bail!(
-                    "this archive is encrypted with `{ENCRYPTION_AES_256_GCM}` (key `{key_id}`); supply a key provider to import it"
+                    "this archive is encrypted with `{ENCRYPTION_AES_256_GCM}` (key `{key_id}`); give its key with --key-env or --key-file"
                 );
             };
             let material = provider
@@ -425,24 +430,42 @@ fn import_inner(layout: &VolumeLayout, source: &Path, provider: Option<&dyn KeyP
     })
 }
 
-/// Refuse a store root that already holds anything, so an import can never
-/// merge two wikis.
+/// Refuse a store root that already holds a page or a file this store did not
+/// derive, so an import can never merge two wikis.
 fn ensure_empty_target(store_root: &Path) -> Result<()> {
     match std::fs::read_dir(store_root) {
-        Ok(mut entries) => {
-            if let Some(entry) = entries.next() {
+        Ok(entries) => {
+            for entry in entries {
                 let entry = entry.context("cannot list the existing store")?;
-                bail!(
-                    "the import target {} is not empty (it holds `{}`); import into a new home",
-                    store_root.display(),
-                    entry.file_name().to_string_lossy()
-                );
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let derived = name.starts_with(store::INDEX_FILE_NAME)
+                    || name == ".write.lock"
+                    || (name == "wiki" && holds_no_file(&entry.path())?);
+                if !derived {
+                    bail!(
+                        "the import target {} is not empty (it holds `{name}`); import into a new home",
+                        store_root.display()
+                    );
+                }
             }
             Ok(())
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(anyhow!(error).context(format!("cannot inspect {}", store_root.display()))),
     }
+}
+
+/// Whether `directory` is a real folder with nothing but such folders in it.
+fn holds_no_file(directory: &Path) -> Result<bool> {
+    if !std::fs::symlink_metadata(directory)?.is_dir() {
+        return Ok(false);
+    }
+    for entry in std::fs::read_dir(directory)? {
+        if !holds_no_file(&entry?.path())? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Whether an archive entry path is one this importer accepts.
@@ -522,5 +545,25 @@ fn metadata_for(page: &horon_agent_memory_types::MemoryPage, path: &str) -> Page
         confidence: page.confidence,
         source: page.source.clone(),
         body_bytes: page.body.len() as u64,
+    }
+}
+
+#[cfg(test)]
+mod fifo_tests {
+    use super::*;
+
+    #[test]
+    fn volume_import_refuses_fifo_archive_without_blocking() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fifo = dir.path().join("hang.tar");
+        if std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .is_ok_and(|status| status.success() && fifo.exists())
+        {
+            let layout = VolumeLayout::for_home(dir.path().join("vol"));
+            let err = import(&layout, &fifo).expect_err("FIFO archive must be refused");
+            assert!(err.to_string().contains("not a regular file"), "{err}");
+        }
     }
 }

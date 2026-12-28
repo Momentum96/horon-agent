@@ -453,10 +453,15 @@ pub(super) struct DaemonSession {
     /// The absolute cwd the client gave at session/new, load or resume. Shared
     /// with the side channel, whose v2 command permission subject names it.
     pub(super) cwd: Arc<Mutex<Option<PathBuf>>>,
+    /// What the client set the session up with, to attach it again.
+    setup: StdMutex<Option<SessionSetup>>,
     /// Prompt and foreground state of an ACP v2 session; unset on v1.
     pub(super) v2: std::sync::OnceLock<Arc<v2::state::V2Session>>,
     /// The tool calls this connection advertises `capabilities.cancel` for.
     cancelable: Arc<v2::cancel::CancelRegistry>,
+    /// Native Tern presentation state (tool card & live subagent/image/job
+    /// translation); active only for direct Tern clients.
+    pub(super) tern_state: Arc<Mutex<tern::TernSessionState>>,
     tasks: [JoinHandle<()>; 2],
     #[cfg(test)]
     send_log: StdMutex<Vec<SendRecord>>,
@@ -497,6 +502,14 @@ impl DaemonSession {
             Arc::clone(&cancelable),
         ));
         let side = tokio::spawn(run_side_channel(side_rx, Arc::clone(&side_channel), Arc::clone(&link)));
+        let home = match crate::storage::horon_agent_dir() {
+            Ok(dir) => Some(dir),
+            Err(err) => {
+                crate::logging::info(&format!("ACP: home dir unavailable for Tern state: {err:#}"));
+                None
+            }
+        };
+        let tern_state = Arc::new(Mutex::new(tern::TernSessionState::new(session_id.clone(), home)));
         Self {
             session_id,
             link,
@@ -509,8 +522,10 @@ impl DaemonSession {
             permissions: Arc::default(),
             client_calls: Arc::default(),
             cwd: Arc::default(),
+            setup: StdMutex::default(),
             cancelable,
             v2: std::sync::OnceLock::new(),
+            tern_state,
             tasks: [pump, side],
             #[cfg(test)]
             send_log: StdMutex::default(),
@@ -519,6 +534,22 @@ impl DaemonSession {
 
     pub(super) fn next_id(&self) -> u64 {
         self.link.next_id()
+    }
+
+    /// Whether the daemon connection of this session has ended.
+    pub(super) fn is_closed(&self) -> bool {
+        lock_routes(&self.routes).closed
+    }
+
+    pub(super) fn remember_setup(&self, setup: &SessionSetup) {
+        *self.setup.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(setup.clone());
+    }
+
+    pub(super) fn setup(&self) -> Option<SessionSetup> {
+        self.setup
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// The tool calls this connection advertises `capabilities.cancel` for.
@@ -1074,6 +1105,31 @@ pub(super) async fn request_model_catalog(session: &DaemonSession) -> Result<Box
     };
     let mut reply = session.request(id, &request).await?;
     wait_for_history(&mut reply, id).await
+}
+
+pub(super) async fn request_refresh_model_list(session: &DaemonSession) -> Result<Vec<String>> {
+    let id = session.next_id();
+    let request = Request::RuntimeCommand {
+        id,
+        command: "refresh_model_list".to_owned(),
+        args: Vec::new(),
+    };
+    let mut reply = session.request(id, &request).await?;
+    loop {
+        match reply.next().await? {
+            ServerEvent::RuntimeCommandResult { id: reply_id, data, .. } if reply_id == id => {
+                let Some(items) = data.get("models").and_then(Value::as_array) else {
+                    return Ok(Vec::new());
+                };
+                let models = items.iter().filter_map(Value::as_str).map(str::to_owned).collect();
+                return Ok(models);
+            }
+            ServerEvent::Error {
+                id: reply_id, message, ..
+            } if reply_id == id => anyhow::bail!(message),
+            _ => {}
+        }
+    }
 }
 
 async fn wait_for_history(reply: &mut EventStream, request_id: u64) -> Result<Box<SessionHistory>> {

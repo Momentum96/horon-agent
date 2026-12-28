@@ -104,7 +104,12 @@ impl BatchTool {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BatchInput {
+    #[serde(default, rename = "intent")]
+    _intent: Option<String>,
+    #[serde(default, rename = "accept_large_output")]
+    _accept_large_output: Option<bool>,
     tool_calls: Vec<ToolCallInput>,
 }
 
@@ -365,7 +370,7 @@ impl Tool for BatchTool {
                 Err(e) => {
                     error_count += 1;
                     failed_tools.push(tool_name.clone());
-                    output.push_str(&format!("Error: {}", e));
+                    output.push_str(&format!("Error: {}", crate::util::format_error_chain(&e)));
                 }
             }
             output.push_str("\n\n");

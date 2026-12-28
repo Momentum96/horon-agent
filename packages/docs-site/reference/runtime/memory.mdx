@@ -193,7 +193,9 @@ scope (`crates/base/src/memory/backend.rs`).
 - **Embeddings are not stored.** They are derived data. The dense and hybrid
   helpers in `crates/base/src/memory/retrieval.rs` still score vectors a caller
   supplies in the same call, but no production path asks for one today: recall is
-  Jev's and local search is the substring match that `search` has always done.
+  Jev's when a key for it exists, and otherwise a local match of the query's words
+  (`crates/app-core/src/tool/memory.rs` `keyword_recall`); local search is the
+  substring match that `search` has always done.
   `backfill_embeddings` reports zero because there is nothing on disk to backfill.
   A memory stored by the JSON format keeps its vector only in the original JSON
   file, which migration never touches.
@@ -402,6 +404,8 @@ Edit in `/settings` → **Memory**, or inspect an effective value with `horon co
 Local project bank identifiers derive from the git primary worktree root (`ProjectIdentity` in `crates/base/src/memory_backends/bank.rs`) so linked worktrees of the same repository share project memory. Secret patterns (AWS, GitHub, npm, Slack, Google, OpenAI `sk-`, JWT, keyword credentials) and internal protocol XML tags are stripped before writing to disk or enqueuing outbound HTTP payloads (`crates/base/src/memory_backends/redact.rs`).
 
 Mnemopi links promoted memories and extracted facts to their source. Editing the source updates its promoted copy and removes facts extracted from the old text. Forgetting the source removes those linked entries from recall. For older entries, Horon restores links only when the source can be identified unambiguously. Local reads both current session event logs and legacy snapshots. `/memory sync`, `/memory enqueue` and `/memory rebuild` all schedule summarization at the next Local session start.
+
+For Mnemopi and Hindsight the three commands save only the messages that were not saved yet, so running them again stores nothing twice. Messages from before the backend was selected are left out.
 
 Local skips messages written while memory was off. If a session changed projects, only the part belonging to its final project contributes to that project’s summary. When an older session lacks position metadata and shows a project change, Local skips it.
 

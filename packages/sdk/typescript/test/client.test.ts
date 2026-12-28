@@ -118,6 +118,7 @@ test("stream-chat prints early model information and fails on a model error", as
 });
 
 test("run() collects a full turn and auto-approves permissions", async () => {
+  const answered: string[][] = [];
   const server = await startMockHarness({
     onRequest(request, send) {
       if (request.req === "send_message") {
@@ -133,6 +134,10 @@ test("run() collects a full turn and auto-approves permissions", async () => {
           tool_name: "bash",
           description: "ls",
         });
+        // Another client's turn runs first, and its question is not ours.
+        const pending = { v: 1, ev: "approval_pending", session_id: s, action: "write" };
+        send({ ...pending, request_id: "theirs", message_pending: true });
+        send({ ...pending, request_id: "p2" });
         send({ v: 1, ev: "text_delta", session_id: s, text: "hello " });
         send({ v: 1, ev: "text_delta", session_id: s, text: "world" });
         send({
@@ -149,16 +154,80 @@ test("run() collects a full turn and auto-approves permissions", async () => {
         send({ v: 1, ev: "turn_done", session_id: s });
       }
       if (request.req === "permission_response") {
+        answered.push([request.request_id, request.decision]);
         send({ v: 1, reply_to: request.id, ev: "ok" });
       }
     },
   });
   const client = await HoronAgentClient.connect({ socketPath: server.socketPath });
   const turn = await client.run("s1", "hi", { autoApprove: true });
+  assert.deepEqual(answered, [
+    ["p1", "allow"],
+    ["p2", "allow"],
+  ]);
   assert.equal(turn.text, "hello world");
   assert.equal(turn.reasoning, "think");
   assert.deepEqual(turn.toolCalls, [{ callId: "c1", name: "bash", output: "ok", error: undefined }]);
   assert.deepEqual(turn.usage, { input: 10, output: 4, cacheReadInput: undefined });
+  void client.close();
+  await server.close();
+});
+
+test("run() fails when the connection closes before the turn ends", async () => {
+  const server = await startMockHarness({
+    onRequest(request, send) {
+      if (request.req !== "send_message") return;
+      send({ v: 1, ev: "message_accepted", session_id: "s1" });
+      send({ v: 1, ev: "text_delta", session_id: "s1", text: "half an ans" });
+    },
+  });
+  const client = await HoronAgentClient.connect({ socketPath: server.socketPath });
+  const closed = assert.rejects(client.run("s1", "hi"), (error: HarnessError) => error.code === "disconnected");
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  await server.close();
+  await closed;
+});
+
+test("run() skips the turn of another client that ran first", async () => {
+  const server = await startMockHarness({
+    onRequest(request, send) {
+      if (request.req !== "send_message") return;
+      send({ v: 1, ev: "text_delta", session_id: "s1", text: "earlier" });
+      send({ v: 1, ev: "turn_done", session_id: "s1" });
+      send({ v: 1, ev: "message_accepted", session_id: "s1" });
+      send({ v: 1, ev: "text_delta", session_id: "s1", text: "theirs" });
+      send({ v: 1, ev: "turn_stopped", session_id: "s1", reason: "interrupted", message: "stopped" });
+      send({ v: 1, ev: "turn_done", session_id: "s1", message_pending: true });
+      send({ v: 1, ev: "text_delta", session_id: "s1", text: "ours" });
+      send({ v: 1, ev: "turn_done", session_id: "s1" });
+    },
+  });
+  const client = await HoronAgentClient.connect({ socketPath: server.socketPath });
+  const turn = await client.run("s1", "hi");
+  assert.deepEqual([turn.text, turn.finalText, turn.stopReason], ["ours", "ours", undefined]);
+  void client.close();
+  await server.close();
+});
+
+test("a refused message fails its own run only", async () => {
+  let finishFirst = () => {};
+  const server = await startMockHarness({
+    onRequest(request, send) {
+      if (request.req !== "send_message") return;
+      if (request.content === "first") {
+        send({ v: 1, ev: "message_accepted", session_id: "s1" });
+        finishFirst = () => send({ v: 1, ev: "turn_done", session_id: "s1" });
+      } else {
+        send({ v: 1, reply_to: request.id, ev: "error", code: "internal", message: "busy" });
+      }
+    },
+  });
+  const client = await HoronAgentClient.connect({ socketPath: server.socketPath });
+  const first = client.run("s1", "first");
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  await assert.rejects(client.run("s1", "second"), /busy/);
+  finishFirst();
+  assert.equal((await first).stopReason, undefined);
   void client.close();
   await server.close();
 });

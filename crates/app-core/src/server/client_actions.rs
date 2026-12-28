@@ -48,6 +48,11 @@ pub(super) async fn handle_notify_session(request: Request, ctx: NotifySessionCo
             .any(|connection| connection.session_id == session_id)
     };
 
+    // Without a client nothing here would run a queued message: it would wait
+    // for whoever opens the session next. The refusal sends the caller back to
+    // resume the session itself, at once when it is not live and otherwise
+    // when it has left its reconnect grace.
+    let may_queue = target_has_client && !only_if_idle;
     let ran_immediately = if target_has_client || only_if_idle {
         super::live_turn::run_live_system_turn_if_idle(
             &session_id,
@@ -66,7 +71,7 @@ pub(super) async fn handle_notify_session(request: Request, ctx: NotifySessionCo
         false
     };
 
-    let refused = only_if_idle && !ran_immediately;
+    let refused = !may_queue && !ran_immediately;
     let notified = if ran_immediately || refused {
         false
     } else {
@@ -587,7 +592,10 @@ fn clone_split_session(
     // starts uncompacted; the full fork keeps the parent's compaction.
     if let Some(boundary) = boundary {
         let boundary = boundary.trim();
-        anyhow::ensure!(!boundary.is_empty(), "fork requires a recorded boundary");
+        anyhow::ensure!(
+            !boundary.is_empty(),
+            "Invalid request: fork requires a recorded boundary"
+        );
         child.inherit_history_before(&parent, boundary)?;
         child.compaction = None;
     } else {
@@ -793,7 +801,11 @@ async fn run_split_request(
             );
             let _ = client_event_tx.send(ServerEvent::Error {
                 id,
-                message: format!("{failure}: {e}"),
+                // A boundary that is gone is the request's fault, and says so.
+                message: match e.to_string() {
+                    refused if refused.starts_with("Invalid request: ") => refused,
+                    error => format!("{failure}: {error}"),
+                },
                 retry_after_secs: None,
             });
             return;

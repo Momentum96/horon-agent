@@ -39,9 +39,12 @@ pub(super) const DESCRIPTION: &str = "Edit lines named by `read` anchors. All op
 pub(super) const FIELDS: &[&str] = &["ops", "move_to", "delete"];
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct HashlineEditInput {
     #[serde(default)]
     intent: Option<String>,
+    #[serde(default, rename = "accept_large_output")]
+    _accept_large_output: Option<bool>,
     file_path: String,
     #[serde(default)]
     ops: Vec<HashlineOp>,
@@ -78,13 +81,14 @@ impl HashlineEditInput {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct HashlineOp {
     start_anchor: String,
     /// `""` is read as omitted, so the op covers its start line alone.
     #[serde(default, deserialize_with = "super::serde_coerce::opt_string_empty_as_none")]
     end_anchor: Option<String>,
     #[serde(default)]
-    new_text: String,
+    new_text: Option<String>,
     #[serde(default)]
     kind: HashlineOpKind,
     #[serde(default)]
@@ -171,13 +175,18 @@ fn parse_anchor(raw: &str) -> Result<Anchor> {
     })
 }
 
-/// One trailing newline separates lines; it is not content.
+/// One trailing line ending separates lines; it is not content. Carriage
+/// returns from CRLF input are stripped because [`render`] writes the target
+/// file's own line endings.
 fn new_text_parts(new_text: &str) -> Vec<&str> {
-    let text = new_text.strip_suffix('\n').unwrap_or(new_text);
-    if text.is_empty() {
+    if new_text.is_empty() {
         return Vec::new();
     }
-    text.split('\n').collect()
+    let text = new_text.strip_suffix('\n').unwrap_or(new_text);
+    let text = text.strip_suffix('\r').unwrap_or(text);
+    text.split('\n')
+        .map(|part| part.strip_suffix('\r').unwrap_or(part))
+        .collect()
 }
 
 /// Re-anchors a stale anchor by searching within ±20 lines for its tag.
@@ -189,7 +198,7 @@ fn new_text_parts(new_text: &str) -> Vec<&str> {
 fn relocate(anchor: &Anchor, lines: &[&str]) -> Option<usize> {
     let line = anchor.line;
     let low = line.saturating_sub(20).max(1);
-    let high = (line + 20).min(lines.len());
+    let high = line.saturating_add(20).min(lines.len());
     let mut hit = None;
     for candidate in low..=high {
         if candidate == line {
@@ -266,26 +275,18 @@ fn resolve_ops<'a>(
             }
         };
         let single_line = matches!(op.kind, HashlineOpKind::InsertBefore | HashlineOpKind::InsertAfter);
-        let mut end = if single_line {
-            Anchor {
-                raw: start.raw.clone(),
-                line: start.line,
-                tag: start.tag,
-            }
+        let explicit_end = if single_line {
+            None
         } else {
             match op.end_anchor.as_deref() {
                 Some(raw) => match parse_anchor(raw) {
-                    Ok(anchor) => anchor,
+                    Ok(anchor) => Some(anchor),
                     Err(error) => {
                         failures.push(format!("{}{error}", label(index)));
                         continue;
                     }
                 },
-                None => Anchor {
-                    raw: start.raw.clone(),
-                    line: start.line,
-                    tag: start.tag,
-                },
+                None => None,
             }
         };
 
@@ -294,15 +295,24 @@ fn resolve_ops<'a>(
             failures.push(format!("{}{error}", label(index)));
             continue;
         }
-        if end.line != start.line
-            && let Err(error) = resolve_one_anchor(&mut end, lines, file_path, &mut notes)
-        {
-            failures.push(format!("{}{error}", label(index)));
-            continue;
-        }
-        if single_line {
-            end.line = start.line;
-        }
+        let mut end = match explicit_end {
+            Some(mut end) if end.raw != start.raw => {
+                if let Err(error) = resolve_one_anchor(&mut end, lines, file_path, &mut notes) {
+                    failures.push(format!("{}{error}", label(index)));
+                    continue;
+                }
+                end
+            }
+            Some(mut end) => {
+                end.line = start.line;
+                end
+            }
+            None => Anchor {
+                raw: start.raw.clone(),
+                line: start.line,
+                tag: start.tag,
+            },
+        };
 
         if start.line > end.line {
             failures.push(format!(
@@ -337,7 +347,22 @@ fn resolve_ops<'a>(
 
         let parts = match op.kind {
             HashlineOpKind::Delete => Vec::new(),
-            _ => new_text_parts(&op.new_text),
+            kind => match op.new_text.as_deref() {
+                Some(new_text) => new_text_parts(new_text),
+                None => {
+                    let kind_label = match kind {
+                        HashlineOpKind::Replace => "replace",
+                        HashlineOpKind::InsertBefore => "insert_before",
+                        HashlineOpKind::InsertAfter => "insert_after",
+                        HashlineOpKind::Delete => unreachable!(),
+                    };
+                    failures.push(format!(
+                        "{}`new_text` is required for `{kind_label}` (pass `new_text: \"\"` or `kind: \"delete\"` to delete a span)",
+                        label(index)
+                    ));
+                    continue;
+                }
+            },
         };
         resolved.push(ResolvedOp {
             start: start.line,
@@ -407,6 +432,11 @@ fn render(raw_parts: &[&str], ops: &[ResolvedOp<'_>], base_len: usize) -> String
         }
     };
 
+    // Split at `\n`, a line of a CRLF file keeps its `\r`; only what follows the
+    // last line end has none. New text takes the ending of the line it is put at.
+    let crlf_file =
+        matches!(raw_parts, [lines @ .., _] if !lines.is_empty() && lines.iter().all(|line| line.ends_with('\r')));
+
     let mut ordered: Vec<&ResolvedOp<'_>> = ops.iter().collect();
     ordered.sort_by_key(|op| op.start);
     let mut cursor = 0usize;
@@ -416,27 +446,27 @@ fn render(raw_parts: &[&str], ops: &[ResolvedOp<'_>], base_len: usize) -> String
         for &part in &raw_parts[cursor..start] {
             push_part(part, false);
         }
+        let anchor_cr = raw_parts.get(end).is_some_and(|line| line.ends_with('\r'));
         match op.kind {
             HashlineOpKind::Replace | HashlineOpKind::Delete => {
-                let add_cr = raw_parts.get(end).is_some_and(|line| line.ends_with('\r'));
-                for &part in &op.parts {
-                    push_part(part, add_cr);
+                for (index, &part) in op.parts.iter().enumerate() {
+                    push_part(part, anchor_cr || (crlf_file && index + 1 < op.parts.len()));
                 }
             }
             HashlineOpKind::InsertBefore => {
                 for &part in &op.parts {
-                    push_part(part, false);
+                    push_part(part, anchor_cr || crlf_file);
                 }
                 for &part in &raw_parts[start..=end] {
                     push_part(part, false);
                 }
             }
             HashlineOpKind::InsertAfter => {
-                for &part in &raw_parts[start..=end] {
-                    push_part(part, false);
+                for (index, &part) in raw_parts[start..=end].iter().enumerate() {
+                    push_part(part, crlf_file && start + index == end && !op.parts.is_empty());
                 }
-                for &part in &op.parts {
-                    push_part(part, false);
+                for (index, &part) in op.parts.iter().enumerate() {
+                    push_part(part, anchor_cr || (crlf_file && index + 1 < op.parts.len()));
                 }
             }
         }
@@ -444,6 +474,14 @@ fn render(raw_parts: &[&str], ops: &[ResolvedOp<'_>], base_len: usize) -> String
     }
     for &part in &raw_parts[cursor..] {
         push_part(part, false);
+    }
+    // When a file has no trailing newline (`raw_parts` does not end with `""`),
+    // deleting its last line(s) can leave the preceding line's `\r` at EOF
+    // with no `\n` after it. Strip that orphaned carriage return.
+    let had_trailing_newline = raw_parts.last() == Some(&"");
+    let had_trailing_cr = raw_parts.last().is_some_and(|last| last.ends_with('\r'));
+    if !had_trailing_newline && !had_trailing_cr && out.ends_with('\r') {
+        out.pop();
     }
     out
 }
@@ -551,6 +589,9 @@ pub(super) async fn execute(input: Value, ctx: ToolContext) -> Result<ToolOutput
         anyhow::bail!("`ops` must contain at least one anchored edit, or name `move_to` or `delete`.");
     }
     let path = ctx.resolve_path(Path::new(&params.file_path));
+    if path.symlink_metadata().is_ok_and(|meta| meta.file_type().is_symlink()) && !path.exists() {
+        anyhow::bail!("{} is a dangling symbolic link", params.file_path);
+    }
     if !path.exists() {
         anyhow::bail!("File not found: {}", params.file_path);
     }
@@ -575,7 +616,7 @@ pub(super) async fn execute(input: Value, ctx: ToolContext) -> Result<ToolOutput
             if let Some(refusal) = super::generated_guard::refusal(&resolved, destination) {
                 anyhow::bail!(refusal);
             }
-            if resolved.exists() {
+            if resolved.symlink_metadata().is_ok() {
                 anyhow::bail!(
                     "`move_to` destination already exists: {destination}. Choose a new path; `hashline_edit` never overwrites a destination."
                 );
@@ -587,27 +628,39 @@ pub(super) async fn execute(input: Value, ctx: ToolContext) -> Result<ToolOutput
 
     let mut stripped_prefix_lines = 0usize;
     for op in &mut params.ops {
-        let (stripped, count) = super::write::strip_hashline_prefixes(&op.new_text);
-        if count > 0 {
-            op.new_text = stripped.into_owned();
-            stripped_prefix_lines += count;
+        if let Some(new_text) = &mut op.new_text {
+            let (stripped, count) = super::write::strip_hashline_prefixes(new_text);
+            if count > 0 {
+                *new_text = stripped.into_owned();
+                stripped_prefix_lines += count;
+            }
         }
     }
 
     let _locks =
         super::file_lock::lock_all(std::iter::once(path.clone()).chain(move_destination.iter().cloned())).await;
-    let content = tokio::fs::read_to_string(&path)
+    if let (FileLevelOp::Move(destination), Some(dest)) = (&file_op, &move_destination)
+        && dest.symlink_metadata().is_ok()
+    {
+        anyhow::bail!(
+            "`move_to` destination already exists: {destination}. Choose a new path; `hashline_edit` never overwrites a destination."
+        );
+    }
+    let content = super::file_write::read_regular_text(&path)
         .await
-        .map_err(|error| anyhow::anyhow!("cannot read {} as UTF-8 text: {error}", params.file_path))?;
+        .map_err(|error| super::file_write::unreadable_text(&params.file_path, &error))?;
     let (content, notebook) = super::notebook::open(&path, content);
 
     let (ops, new_content): (Vec<ResolvedOp<'_>>, Cow<'_, str>) = if params.ops.is_empty() {
         (Vec::new(), Cow::Borrowed(content.as_str()))
     } else {
-        let lines: Vec<&str> = content.lines().collect();
-        let resolved = resolve_ops(&params.ops, &content, &lines, &params.file_path)?;
-        let raw_parts: Vec<&str> = content.split('\n').collect();
-        let rendered = render(&raw_parts, &resolved, content.len());
+        // The anchors name the text `read` printed, which has no byte order mark.
+        let (mark, text) = super::file_write::split_byte_order_mark(&content);
+        let lines: Vec<&str> = text.lines().collect();
+        let resolved = resolve_ops(&params.ops, text, &lines, &params.file_path)?;
+        let raw_parts: Vec<&str> = text.split('\n').collect();
+        let mut rendered = render(&raw_parts, &resolved, content.len());
+        rendered.insert_str(0, mark);
         (resolved, Cow::Owned(rendered))
     };
     let new_text = new_content.as_ref();
@@ -779,9 +832,35 @@ pub(super) async fn execute(input: Value, ctx: ToolContext) -> Result<ToolOutput
         }
     }
 
-    Ok(super::file_diff::attach(
-        ToolOutput::new(body).with_title(params.file_path.clone()),
-        diff,
+    let file_change = match &file_op {
+        FileLevelOp::None => super::file_diff::FileChange {
+            path: path.clone(),
+            old_path: None,
+            old_text: Some(content.clone()),
+            new_text: new_text.to_string(),
+            deleted: false,
+            created: false,
+        },
+        FileLevelOp::Delete => super::file_diff::FileChange {
+            path: path.clone(),
+            old_path: None,
+            old_text: Some(content.clone()),
+            new_text: String::new(),
+            deleted: true,
+            created: false,
+        },
+        FileLevelOp::Move(_) => super::file_diff::FileChange {
+            path: move_destination.clone().unwrap_or_else(|| path.clone()),
+            old_path: Some(path.clone()),
+            old_text: Some(content.clone()),
+            new_text: new_text.to_string(),
+            deleted: false,
+            created: false,
+        },
+    };
+    Ok(super::file_diff::attach_file_changes(
+        super::file_diff::attach(ToolOutput::new(body).with_title(params.file_path.clone()), diff),
+        vec![file_change],
     ))
 }
 

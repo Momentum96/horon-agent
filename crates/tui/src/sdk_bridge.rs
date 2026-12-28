@@ -15,7 +15,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::Duration;
 
-use horon_agent_sdk::api::{ApiEvent, ApiRequest, HandoffCompaction, PermissionDecision};
+use horon_agent_sdk::api::{ApiEvent, ApiRequest, PermissionDecision};
 use horon_agent_sdk::{
     ConnectOptions, Error, ErrorKind, EventStream, HistoryMessage, HoronAgentClient, RuntimeCommand, SessionInfo,
 };
@@ -38,6 +38,7 @@ mod side;
 mod skills;
 mod steer;
 mod swarm;
+mod upkeep;
 
 #[cfg(test)]
 mod pump_tests;
@@ -47,6 +48,11 @@ mod side_tests;
 pub use jobs::BackgroundJobRow;
 pub use messages::{Command, Incoming, WithdrawPurpose};
 pub use package_commands::PackageOutcome;
+pub use runtime::{
+    McpProbeReport, McpReport, McpServerRow, SessionFileStatus, SessionInfoReport, SessionListingInfo,
+    SessionMessageCounts, SessionMessagesInfo, SessionUsageInfo,
+};
+pub(crate) use sessions::strip_user_system_reminders;
 pub use swarm::SwarmRow;
 
 /// The longest the bridge rests before it looks again.
@@ -115,8 +121,10 @@ pub struct ForkRow {
     pub label: String,
     /// A short second column naming the message's place in the history.
     pub detail: String,
-    /// Lines the preview pane shows while this row is selected.
-    pub preview: Vec<String>,
+    /// Single-line text of the recorded user message (empty when textless).
+    pub message_text: String,
+    /// Stored messages that precede this boundary in the original session.
+    pub kept: usize,
 }
 
 /// A session the bridge attached to, and what the client needs to show it.
@@ -337,13 +345,10 @@ fn run_worker(opened: Opened, commands: Receiver<Command>, events: Waking<Incomi
     }
     // The list behind `/skills`, read once so the first `/skills` already has
     // rows and so a listed name resolves before the user opens it.
-    if !report_skills(&events, skills::read(&client, &session_id, false)) {
-        return;
-    }
-    // The commands the installed packages supply, read for the same reason: a
-    // listed name resolves before the user types it, and `/help` lists the
-    // section without a round trip.
-    if !report_package_commands(&events, package_commands::read(&client, &session_id)) {
+    // The commands the installed packages supply are read with it, for the same
+    // reason: `/help` lists the section without a round trip.
+    let mut upkeep = upkeep::Upkeep::default();
+    if !upkeep.read_lists(&events, &client, &session_id) {
         return;
     }
     if !report_todos(&events, &client, &session_id) {
@@ -362,6 +367,7 @@ fn run_worker(opened: Opened, commands: Receiver<Command>, events: Waking<Incomi
         // reported even while the client sits idle with nothing to send.
         let mut refresh_todos = false;
         let mut refresh_usage = false;
+        let mut seen = Vec::new();
         // Named on every pass, because a command can put another stream in place.
         stream.unpark_on_event(thread::current());
         let step = pump(
@@ -376,17 +382,20 @@ fn run_worker(opened: Opened, commands: Receiver<Command>, events: Waking<Incomi
                         // window the percentage divides by and the price the
                         // estimate was made at. The event reaches the UI on its
                         // own; this is the one place the reading is refreshed.
-                        // An identity event that names the model already read
-                        // (an effort change, a repeat after an attach) says
-                        // nothing new about the route, so it costs no request.
+                        // The identity event right after an attach names the
+                        // model already read and costs no request. A later one
+                        // can, for the same model: a server that refused a long
+                        // request may have stated a smaller window.
                         Some(ApiEvent::ModelInfo {
                             session_id: owner,
                             model,
                             ..
-                        }) if owner == &session_id && *model != usage_model => {
-                            usage_model = model.clone();
-                            refresh_usage = true
-                        }
+                        }) if owner == &session_id && *model != usage_model.take() => refresh_usage = true,
+                        Some(
+                            event @ (ApiEvent::FailoverSwitched { .. }
+                            | ApiEvent::SessionRecovery { .. }
+                            | ApiEvent::TurnDone { .. }),
+                        ) => seen.push(event.clone()),
                         Some(_) | None => {}
                     }
                 })
@@ -395,6 +404,9 @@ fn run_worker(opened: Opened, commands: Receiver<Command>, events: Waking<Incomi
             &session_id,
         );
         if !matches!(step, Step::UiGone | Step::Closed) {
+            if !upkeep.serve(&events, &client, &session_id, seen) {
+                return;
+            }
             if refresh_todos && !report_todos(&events, &client, &session_id) {
                 return;
             }
@@ -411,7 +423,7 @@ fn run_worker(opened: Opened, commands: Receiver<Command>, events: Waking<Incomi
             // The session survives it, so the worker attaches to it again.
             Step::Closed => {
                 let followed = (&mut client, &mut stream, &mut session_id, &mut working_dir);
-                if !reconnect::recover(&dial, &socket, &events, followed) {
+                if !reconnect::recover(&dial, &socket, &events, followed, &mut upkeep) {
                     return;
                 }
             }
@@ -583,15 +595,9 @@ fn run_worker(opened: Opened, commands: Receiver<Command>, events: Waking<Incomi
                             // holds now, never the ones captured before the
                             // request: a create replaced the client, and an
                             // attach moved the id.
-                            if resets_session && !report_skills(&events, skills::read(&client, &session_id, false)) {
-                                return;
-                            }
-                            // The package commands belong to the session too:
-                            // the new one supplies its own set, so the list is
-                            // read against it before the client offers any.
-                            if resets_session
-                                && !report_package_commands(&events, package_commands::read(&client, &session_id))
-                            {
+                            // The new session has skills and package commands of
+                            // its own.
+                            if resets_session && !upkeep.read_lists(&events, &client, &session_id) {
                                 return;
                             }
                             if resets_session
@@ -603,7 +609,7 @@ fn run_worker(opened: Opened, commands: Receiver<Command>, events: Waking<Incomi
                         }
                         Err(error) => {
                             let lost = lost_connection(&error);
-                            let message = format!("{description}: {error}");
+                            let message = format!("{description}: {}", messages::reason(&error));
                             let failure = match sent_text {
                                 Some(text) => Incoming::SendFailed { text, message, lost },
                                 None if sets_memory => Incoming::MemorySettingsNotice(message),
@@ -732,42 +738,6 @@ fn report_usage(events: &Waking<Incoming>, client: &HoronAgentClient, session_id
     }
 }
 
-/// Send the skill list the client did not ask for, reporting whether the UI is
-/// still listening.
-///
-/// A list read on the client's own behalf is not a command the user gave, so a
-/// failure is one notice rather than a refused command: `request_failed` also
-/// settles state that belongs to the user's own requests. A harness too old to
-/// know the command is silent, which `skills::read` decided by answering `None`.
-fn report_skills(events: &Waking<Incoming>, result: Result<Option<Incoming>, Error>) -> bool {
-    match result {
-        Ok(Some(incoming)) => events.send(incoming).is_ok(),
-        Ok(None) => true,
-        Err(error) => {
-            let notice = Incoming::Notice(format!("could not list the skills: {error}"));
-            events.send(notice).is_ok()
-        }
-    }
-}
-
-/// Send the package command list the client reads for itself, reporting whether
-/// the UI is still listening.
-///
-/// A harness without the capability answered `None`, which is a session that
-/// supplies no package command rather than a failure. Any other refusal is one
-/// notice: the read was the client's own, not a command the user gave, so it
-/// must not settle state belonging to their requests.
-fn report_package_commands(events: &Waking<Incoming>, result: Result<Option<Incoming>, Error>) -> bool {
-    match result {
-        Ok(Some(incoming)) => events.send(incoming).is_ok(),
-        Ok(None) => true,
-        Err(error) => {
-            let notice = Incoming::Notice(format!("could not list the package commands: {error}"));
-            events.send(notice).is_ok()
-        }
-    }
-}
-
 /// What waiting on the command queue produced.
 #[derive(Debug)]
 enum CommandPoll {
@@ -864,7 +834,7 @@ fn serve(client: &HoronAgentClient, session_id: &str, command: Command) -> Resul
         Command::BackgroundJobs => jobs::read(client, session_id).map(Some),
         // The report is the harness's own renderer output, so `/export` asks it
         // for the document and only writes the file here.
-        Command::Export { path } => export::run(client, session_id, &path).map(|message| Some(Incoming::Info(message))),
+        Command::Export { path } => export::run(client, session_id, &path).map(|path| Some(Incoming::Exported(path))),
         Command::CancelBackgroundTerminal(call_id) => jobs::cancel(client, session_id, &call_id).map(Some),
         // The daemon's allow-listed settings, read when the screen asks. A
         // server too old to answer is a state the screen explains, never an
@@ -873,7 +843,10 @@ fn serve(client: &HoronAgentClient, session_id: &str, command: Command) -> Resul
         // The run id is read from the daemon first, so a refusal is the daemon's
         // own sentence rather than the worker's generic failure.
         Command::Retry => Ok(Some(retry::retry(client, session_id).unwrap_or_else(|error| {
-            Incoming::RetryRefused(format!("could not continue the failed turn: {error}"))
+            Incoming::RetryRefused(format!(
+                "could not continue the failed turn: {}",
+                messages::reason(&error)
+            ))
         }))),
         // The effort is answered here rather than in `apply` because the level
         // on the status line comes from the runtime report, not from the set
@@ -917,37 +890,23 @@ fn serve(client: &HoronAgentClient, session_id: &str, command: Command) -> Resul
         } => package_commands::run(client, session_id, &package_id, &command, &arguments, &display).map(Some),
         Command::Stats => runtime::stats(client, session_id).map(Some),
         Command::Resources => runtime::resources(client, session_id).map(Some),
-        other => apply(client, session_id, other).map(|message| message.map(Incoming::Info)),
+        other => apply(client, session_id, other),
     }
 }
 
 /// Perform one command whose result is a line of information.
-fn apply(client: &HoronAgentClient, session_id: &str, command: Command) -> Result<Option<String>, Error> {
+fn apply(client: &HoronAgentClient, session_id: &str, command: Command) -> Result<Option<Incoming>, Error> {
     match command {
         Command::Text(text, images) => client.send_message(session_id, &text, images, None).map(|_| None),
         Command::Model(name) => client
             .set_model(session_id, &name)
-            .map(|()| Some(format!("model set to {name}"))),
-        Command::Context(crate::commands::ContextCommand::Clear) => client
-            .clear(session_id)
-            .map(|()| Some("model context cleared; previous conversation remains in saved history".to_owned())),
-        Command::Context(crate::commands::ContextCommand::Compact) => {
-            client.compact_handoff(session_id).map(|outcome| {
-                let message = match outcome {
-                    HandoffCompaction::Committed { covered } => {
-                        format!("model context compacted: summarized {covered} messages")
-                    }
-                    HandoffCompaction::NothingToCover => {
-                        "model context unchanged: there is nothing to compact".to_owned()
-                    }
-                    HandoffCompaction::ProviderError { detail } => {
-                        format!("model context unchanged: compaction failed: {detail}")
-                    }
-                    HandoffCompaction::Cancelled => "model context unchanged: compaction was cancelled".to_owned(),
-                };
-                Some(message)
-            })
+            .map(|()| Some(Incoming::ModelSet(name))),
+        Command::Context(crate::commands::ContextCommand::Clear) => {
+            client.clear(session_id).map(|()| Some(Incoming::ContextCleared))
         }
+        Command::Context(crate::commands::ContextCommand::Compact) => client
+            .compact_handoff(session_id)
+            .map(|outcome| Some(Incoming::Compacted(outcome))),
         Command::InitialTitle {
             session_id: owner,
             title,
@@ -964,11 +923,10 @@ fn apply(client: &HoronAgentClient, session_id: &str, command: Command) -> Resul
         Command::Archive { session_id, archived } => {
             if archived {
                 client.archive_session(&session_id)?;
-                Ok(Some("session archived; open /archived to restore it".to_owned()))
             } else {
                 client.restore_session(&session_id)?;
-                Ok(Some("session restored".to_owned()))
             }
+            Ok(Some(Incoming::SessionArchived(archived)))
         }
         // Answered before they reach this point: they carry a structure rather
         // than a line. The attach retargets the connection the worker holds and
@@ -1152,17 +1110,30 @@ fn same_path(left: &str, right: &str) -> bool {
 
 /// The title a row shows, when the record has one worth showing.
 fn title_of(session: &SessionInfo) -> Option<String> {
-    let title = session
-        .title
-        .as_deref()
-        .map(str::trim)
-        .filter(|title| !title.is_empty())?;
-    Some(cut(title))
+    let title = session.title.as_deref()?;
+    let cleaned = cut(title);
+    (!cleaned.is_empty()).then_some(cleaned)
 }
 
-/// A label cut to what a row can carry.
+/// A label stripped of ANSI/control characters, whitespace-collapsed, and cut
+/// to what a row can carry.
 pub(super) fn cut(text: &str) -> String {
-    text.chars().take(LABEL_CHARS).collect()
+    let stripped = crate::look::strip_ansi_escapes(text);
+    let sanitized: String = stripped
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let mut out = String::new();
+    for (idx, word) in sanitized.split_whitespace().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        out.push_str(word);
+        if out.chars().count() >= LABEL_CHARS {
+            return out.chars().take(LABEL_CHARS).collect::<String>().trim_end().to_string();
+        }
+    }
+    out
 }
 
 /// Whether the failure means the connection itself is gone.

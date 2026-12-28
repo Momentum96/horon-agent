@@ -13,9 +13,9 @@ Outside those modes, `[agents] swarm_delegation` controls automatic `task` guida
 | One child | `swarm` `action: "spawn"` with `label`, `initial_message` (or `prompt`), optional `agent`, `model`, `effort`, `isolation`, `output_schema` |
 | Several children in one call | `action: "spawn_many"` with `tasks: [{label, initial_message, ...}]` and optional shared `context`; labels must be unique |
 | What is running | `action: "list"` or `"status"`; `/swarm` in the terminal client |
-| Wait for children | `action: "await_members"`, or `wait` `wait` |
+| Wait for children | `action: "await_members"` (wakes you with the reports; with `wake: false` the user sees them and you have them at the next turn), or `wait` `wait` |
 | Read a finished child's result | `read agent://<id>` or `read history://<id>` |
-| Talk to a child | `action: "message"`, `"dm"`, `"broadcast"`, or the `irc` tool ([irc.md](irc.md)) |
+| Talk to a child | `action: "message"`, `"dm"`, `"broadcast"`, or the `irc` tool ([irc.md](irc.md)). Name it by `label`, friendly name or session id |
 | Stop or clean up | `action: "stop"`, `"cleanup"` |
 | Named roles available | `action: "list_agent_defs"`, or `horon agents` |
 | Models a child can use | `action: "list_models"` |
@@ -28,7 +28,15 @@ Outside those modes, `[agents] swarm_delegation` controls automatic `task` guida
 | `worktree` | Its own git worktree |
 | `clone` | Its own clone |
 
-Use `worktree` or `clone` when children edit files in parallel.
+Use `worktree` or `clone` when children edit files in parallel. `clone` needs a file system with copy-on-write copies (APFS, Btrfs, XFS); elsewhere the spawn says so and `worktree` is the choice.
+
+`iso_apply` says what happens to the child's work when it ends:
+
+| `iso_apply` | Result |
+| --- | --- |
+| `apply` (default) | Its changes are committed and merged into the branch you are on. A conflict stops the merge and keeps the checkout |
+| `keep` | The checkout and its branch stay for you to look at |
+| `drop` | The checkout is removed, unless it has uncommitted changes |
 
 ## Model a child runs
 
@@ -106,7 +114,7 @@ Each child runs on the first value set in this order; `inherit` at any step stop
 - Editing a built-in writes a copy to `~/.horon/agents/<name>.md` (or the project with `--project`) that shadows it; `reset` removes that copy and the role's `[subagents.<name>]` settings. Built-ins cannot be renamed or deleted.
 - `task`, `all` and `inherit` are reserved names. A name is lowercase letters, digits, `-` and `_`.
 - After an upgrade, an existing `~/.horon/agents/` or project file named `default`, `plan`, `memory`, `worker` or `tiny` shadows the new built-in of that name. To keep it under another name, move the file and change its `name:`; `horon agents reset <name>` deletes it and restores the built-in.
-- `set`, here and in `/subagents`, rewrites `config.toml` from the parsed settings like other commands that save settings: comments and keys this version does not recognize are not kept.
+- `set`, here and in `/subagents`, changes only that role's keys in `config.toml`, like other commands that save settings: comments and the rest of the file stay.
 - The root session's delegation guidance names the core roles and up to 16 custom roles with one-line descriptions; project roles appear only in a trusted workspace.
 
 ## Shared context

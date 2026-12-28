@@ -5,14 +5,11 @@ use super::{Action, App};
 use crate::commands::Local;
 use crate::links;
 use crate::overlays::picker::{Kind, Picker, Row};
-use crate::voice::live::{CONSENT as LIVE_CONSENT, LiveOutcome, LivePhase, LiveStart, USAGE as LIVE_USAGE};
-use crate::voice::{CONSENT, Outcome, Phase, Start, USAGE};
+use crate::voice::live::{LiveOutcome, LivePhase, LiveStart};
+use crate::voice::{Outcome, Phase, Start};
 
 /// Assistant answers `/links` reads back from the transcript.
 const LINK_ANSWERS: usize = 8;
-
-/// What `/links` says, and the list draws, when no answer held a link.
-const NO_LINKS: &str = "no http links in the recent answers";
 
 impl App {
     /// Answer a built-in command that the client owns.
@@ -66,7 +63,7 @@ impl App {
                 if crate::resume_hint::holds_conversation(self.transcript.items()) {
                     self.cleared_conversation.clone_from(&self.session_id);
                 }
-                self.transcript.clear();
+                self.transcript.clear_pane();
                 self.scroll = Default::default();
                 None
             }
@@ -102,7 +99,10 @@ impl App {
             Local::Tools => self.open_tools(),
             Local::Mcp => {
                 if self.disconnected {
-                    self.warn("the harness connection is gone; MCP servers cannot be inspected");
+                    self.warn(crate::i18n::detail(
+                        self.language,
+                        crate::i18n::DetailKey::McpDisconnected,
+                    ));
                     return None;
                 }
                 Some(Action::Runtime {
@@ -132,7 +132,10 @@ impl App {
             Local::Jobs => self.open_jobs(),
             // `/resume` lists main sessions when no id is given and
             // moves to the session itself when one is.
-            Local::Resume => self.change_session("resume", "Resume session", arguments),
+            Local::Resume => {
+                let title = crate::i18n::ui(self.language, crate::i18n::UiKey::PickerTitleResume);
+                self.change_session("resume", title, arguments)
+            }
             Local::Archived => self.open_archived_sessions(),
             Local::Rename => self.rename_session(arguments),
             // `/swarm` opens this session's children; an argument after it still
@@ -165,14 +168,27 @@ impl App {
             }
             // `/export` names a destination and nothing else: the document is
             // rendered by the harness from its redacted projection, so the
-            // client only carries the path.
-            Local::Export => match arguments.trim() {
-                "" => {
-                    self.warn("export: name the file to write, as /export <path>");
+            // client only carries the path. Accept an optional leading `--html`
+            // flag so `/export --html <path>` matches the CLI instead of
+            // creating a literal `--html/` directory in the workspace.
+            Local::Export => {
+                let raw = arguments.trim();
+                let path = raw
+                    .strip_prefix("--html")
+                    .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+                    .map(str::trim)
+                    .unwrap_or(raw);
+                if path.is_empty() || path.starts_with('-') {
+                    self.warn(crate::i18n::screen(
+                        self.language,
+                        crate::i18n::ScreenKey::NoticeExportUsage,
+                    ));
                     None
+                } else {
+                    let path = crate::recording::expand_path(path);
+                    Some(Action::Export(path.to_string_lossy().into_owned()))
                 }
-                path => Some(Action::Export(path.to_string())),
-            },
+            }
             Local::Replay => {
                 self.run_replay(arguments);
                 None
@@ -224,9 +240,13 @@ impl App {
     /// client has no business opening. A missing artifact is refused the same
     /// way: the action carries a resolved path or nothing.
     fn run_artifact(&mut self, arguments: &str) -> Option<Action> {
+        let lang = self.language;
+        let warn_refusal = |refusal: crate::artifact::Refusal| {
+            crate::i18n::detail(lang, crate::i18n::DetailKey::ArtifactPrefix)
+                .replace("{reason}", &refusal.message_in(lang))
+        };
         let Some(session) = self.session_id.clone() else {
-            let refusal = crate::artifact::Refusal::NoSession;
-            self.warn(format!("artifact: {refusal}"));
+            self.warn(warn_refusal(crate::artifact::Refusal::NoSession));
             return None;
         };
         // The store access checks `workspace_is_local` itself: an explicit
@@ -237,10 +257,12 @@ impl App {
             match crate::artifact::entries(&self.artifacts_dir, &session, self.workspace_is_local) {
                 Ok(entries) if entries.is_empty() => {
                     self.transcript
-                        .push_notice("artifact: this session has no retained artifacts");
+                        .push_notice(crate::i18n::detail(lang, crate::i18n::DetailKey::ArtifactEmpty));
                 }
-                Ok(entries) => self.transcript.push_notice(artifact_listing(&entries)),
-                Err(refusal) => self.warn(format!("artifact: {refusal}")),
+                Ok(entries) => self
+                    .transcript
+                    .push_notice(artifact_listing(lang, &entries, &self.symbols)),
+                Err(refusal) => self.warn(warn_refusal(refusal)),
             }
             return None;
         }
@@ -248,12 +270,12 @@ impl App {
             Ok(id) => match crate::artifact::resolve(&self.artifacts_dir, &session, id, self.workspace_is_local) {
                 Ok(path) => Some(Action::OpenArtifact(path)),
                 Err(refusal) => {
-                    self.warn(format!("artifact: {refusal}"));
+                    self.warn(warn_refusal(refusal));
                     None
                 }
             },
             Err(refusal) => {
-                self.warn(format!("artifact: {refusal}"));
+                self.warn(warn_refusal(refusal));
                 None
             }
         }
@@ -277,18 +299,18 @@ impl App {
             }
             urls
         };
+        let empty = crate::i18n::screen(self.language, crate::i18n::ScreenKey::PickerEmptyLinks);
         if urls.is_empty() {
-            self.transcript.push_notice(NO_LINKS);
+            self.transcript.push_notice(empty);
             return;
         }
+        let open_hint = crate::i18n::action(self.language, crate::i18n::ActionKey::LinksPreviewOpen);
         let rows = urls
             .into_iter()
-            .map(|url| {
-                Row::new(url.clone(), url).with_preview(vec!["enter opens this in the default browser".to_string()])
-            })
+            .map(|url| Row::new(url.clone(), url.clone()).with_preview(vec![url, open_hint.to_string()]))
             .collect();
         let title = crate::i18n::ui(self.language, crate::i18n::UiKey::PickerTitleLinks);
-        self.picker = Some(Picker::new(Kind::Links, title, rows, NO_LINKS).with_language(self.language));
+        self.picker = Some(Picker::new(Kind::Links, title, rows, empty).with_language(self.language));
     }
 
     /// Point the command registry at the working directory and read the files.
@@ -323,9 +345,13 @@ impl App {
 const ARTIFACT_ROWS: usize = 20;
 
 /// The text `/artifact` prints: one row per artifact, newest last.
-fn artifact_listing(entries: &[crate::artifact::Stored]) -> String {
+fn artifact_listing(
+    lang: crate::i18n::Language,
+    entries: &[crate::artifact::Stored],
+    symbols: &crate::theme::Symbols,
+) -> String {
     let mut lines = Vec::with_capacity(entries.len().min(ARTIFACT_ROWS) + 2);
-    lines.push("artifacts: open one with /artifact <id>, or paste its artifact://<id> pointer".to_string());
+    lines.push(crate::i18n::detail(lang, crate::i18n::DetailKey::ArtifactListHeader).to_string());
     for entry in entries.iter().take(ARTIFACT_ROWS) {
         lines.push(format!(
             "  {:>4}  {:>9}  {}",
@@ -335,7 +361,9 @@ fn artifact_listing(entries: &[crate::artifact::Stored]) -> String {
         ));
     }
     if entries.len() > ARTIFACT_ROWS {
-        lines.push(format!("  … {} more", entries.len() - ARTIFACT_ROWS));
+        let more = crate::i18n::detail(lang, crate::i18n::DetailKey::ArtifactListMore)
+            .replace("{n}", &(entries.len() - ARTIFACT_ROWS).to_string());
+        lines.push(crate::look::adapt_chrome(&more, symbols).into_owned());
     }
     lines.join("\n")
 }
@@ -359,89 +387,107 @@ impl App {
     /// client.
     pub(crate) fn run_voice(&mut self, arguments: &str) {
         let arguments = arguments.trim();
+        let lang = self.language;
         match arguments {
             "" => self.toggle_voice(),
             "consent" => {
                 self.voice.give_consent();
-                self.transcript.push_notice(
-                    "voice: consent recorded for this session; switching sessions, losing the connection or leaving forgets it, and nothing leaves this device",
-                );
+                self.transcript
+                    .push_notice(crate::i18n::detail(lang, crate::i18n::DetailKey::VoiceConsentRecorded));
             }
             "forget" => {
                 self.voice.forget();
                 self.transcript
-                    .push_notice("voice: consent forgotten; any capture, recognition or playback was stopped");
+                    .push_notice(crate::i18n::detail(lang, crate::i18n::DetailKey::VoiceConsentForgotten));
             }
             "stop" => self.stop_voice(),
             "cancel" => {
                 self.voice.abandon();
-                self.transcript.push_notice("voice: cancelled; the draft is unchanged");
+                self.transcript
+                    .push_notice(crate::i18n::detail(lang, crate::i18n::DetailKey::VoiceCancelled));
             }
             "read" => self.read_voice(),
             "status" => {
-                let status = self.voice.status();
+                let status = self.voice.status_in(lang);
                 self.transcript.push_notice(status);
             }
-            other => match other.strip_prefix("say ") {
-                Some(text) => self.say_voice(text),
-                None => self.transcript.push_notice(USAGE),
-            },
+            "say" => self.say_voice(""),
+            other if other.starts_with("say") && other[3..].starts_with(char::is_whitespace) => {
+                self.say_voice(&other[3..]);
+            }
+            _ => self
+                .transcript
+                .push_notice(crate::i18n::detail(lang, crate::i18n::DetailKey::VoiceUsage)),
         }
     }
 
     /// The key and `/voice` share one toggle: start, finish, cancel, or stop
     /// playback, whichever the phase calls for.
     pub(crate) fn toggle_voice(&mut self) {
+        let lang = self.language;
         match self.voice.phase() {
             Phase::Idle => match self.voice.start_recording() {
                 Start::Started => {
                     let key = match self.bindings.first_key(crate::keys::ids::APP_VOICE) {
-                        Some(key) => format!("{key} or /voice stop finishes"),
-                        None => "/voice stop finishes".to_string(),
+                        Some(key) => crate::i18n::session(lang, crate::i18n::SessionKey::VoiceStopKeyOrCommand)
+                            .replace("{key}", &key.to_string()),
+                        None => crate::i18n::session(lang, crate::i18n::SessionKey::VoiceStopCommandOnly).to_string(),
                     };
-                    self.transcript
-                        .push_notice(format!("voice: recording; {key}, esc cancels (2 minute limit)"));
+                    self.transcript.push_notice(
+                        crate::i18n::session(lang, crate::i18n::SessionKey::VoiceRecordingHint).replace("{key}", &key),
+                    );
                 }
-                Start::NeedsConsent => self.transcript.push_notice(CONSENT),
+                Start::NeedsConsent => self
+                    .transcript
+                    .push_notice(crate::i18n::detail(lang, crate::i18n::DetailKey::VoiceConsentPrompt)),
                 Start::Unavailable(problem) => self.transcript.push_notice(format!("voice: {problem}")),
                 Start::Busy(phase) => {
-                    self.transcript
-                        .push_notice(format!("voice: {} is already running", phase.label()));
+                    self.transcript.push_notice(
+                        crate::i18n::session(lang, crate::i18n::SessionKey::VoiceAlreadyRunning)
+                            .replace("{phase}", phase.label_in(lang)),
+                    );
                 }
             },
             Phase::Recording => {
                 self.voice.stop_recording();
                 self.transcript
-                    .push_notice("voice: recognizing on this device; the draft is not sent");
+                    .push_notice(crate::i18n::detail(lang, crate::i18n::DetailKey::VoiceRecognizing));
             }
             Phase::Transcribing => {
                 self.voice.abandon();
-                self.transcript.push_notice("voice: cancelled; the draft is unchanged");
+                self.transcript
+                    .push_notice(crate::i18n::detail(lang, crate::i18n::DetailKey::VoiceCancelled));
             }
             Phase::Speaking => {
                 self.voice.abandon();
-                self.transcript.push_notice("voice: playback stopped");
+                self.transcript
+                    .push_notice(crate::i18n::detail(lang, crate::i18n::DetailKey::VoicePlaybackStopped));
             }
         }
     }
 
     /// `/voice stop`: finish a capture, or stop playback.
     fn stop_voice(&mut self) {
+        let lang = self.language;
         match self.voice.phase() {
             Phase::Recording => {
                 self.voice.stop_recording();
                 self.transcript
-                    .push_notice("voice: recognizing on this device; the draft is not sent");
+                    .push_notice(crate::i18n::detail(lang, crate::i18n::DetailKey::VoiceRecognizing));
             }
             Phase::Transcribing => {
                 self.voice.abandon();
-                self.transcript.push_notice("voice: cancelled; the draft is unchanged");
+                self.transcript
+                    .push_notice(crate::i18n::detail(lang, crate::i18n::DetailKey::VoiceCancelled));
             }
             Phase::Speaking => {
                 self.voice.abandon();
-                self.transcript.push_notice("voice: playback stopped");
+                self.transcript
+                    .push_notice(crate::i18n::detail(lang, crate::i18n::DetailKey::VoicePlaybackStopped));
             }
-            Phase::Idle => self.transcript.push_notice("voice: nothing is running"),
+            Phase::Idle => self
+                .transcript
+                .push_notice(crate::i18n::detail(lang, crate::i18n::DetailKey::VoiceNothingRunning)),
         }
     }
 
@@ -452,32 +498,37 @@ impl App {
         }
         let speaking = self.voice.phase() == Phase::Speaking;
         self.voice.abandon();
-        if speaking {
-            self.transcript.push_notice("voice: playback stopped");
+        let key = if speaking {
+            crate::i18n::DetailKey::VoicePlaybackStopped
         } else {
-            self.transcript.push_notice("voice: cancelled; the draft is unchanged");
-        }
+            crate::i18n::DetailKey::VoiceCancelled
+        };
+        self.transcript.push_notice(crate::i18n::detail(self.language, key));
     }
 
     /// `/voice say <text>`.
     fn say_voice(&mut self, text: &str) {
+        let lang = self.language;
         let text = text.trim();
         if text.is_empty() {
-            self.transcript.push_notice("voice: /voice say needs the text to speak");
+            self.transcript
+                .push_notice(crate::i18n::detail(lang, crate::i18n::DetailKey::VoiceSayNeedsText));
             return;
         }
         match self.voice.start_playback(text) {
             Start::Started => self
                 .transcript
-                .push_notice("voice: speaking locally; /voice stop or esc stops it"),
+                .push_notice(crate::i18n::detail(lang, crate::i18n::DetailKey::VoiceSpeakingLocally)),
             Start::Unavailable(problem) => self.transcript.push_notice(format!("voice: {problem}")),
             Start::Busy(phase) => {
-                self.transcript.push_notice(format!(
-                    "voice: {} is already running; /voice stop finishes it first",
-                    phase.label()
-                ));
+                self.transcript.push_notice(
+                    crate::i18n::session(lang, crate::i18n::SessionKey::VoiceAlreadyRunningStopFirst)
+                        .replace("{phase}", phase.label_in(lang)),
+                );
             }
-            Start::NeedsConsent => self.transcript.push_notice(CONSENT),
+            Start::NeedsConsent => self
+                .transcript
+                .push_notice(crate::i18n::detail(lang, crate::i18n::DetailKey::VoiceConsentPrompt)),
         }
     }
 
@@ -486,7 +537,10 @@ impl App {
         let answer = self.transcript.recent_assistant_text(1).next().map(str::to_string);
         match answer {
             Some(answer) if !answer.trim().is_empty() => self.say_voice(&answer),
-            _ => self.transcript.push_notice("voice: there is no answer to read yet"),
+            _ => self.transcript.push_notice(crate::i18n::detail(
+                self.language,
+                crate::i18n::DetailKey::VoiceNoAnswerToRead,
+            )),
         }
     }
 
@@ -521,7 +575,10 @@ impl App {
     fn insert_voice_text(&mut self, text: &str) {
         let cleaned = text.trim();
         if cleaned.is_empty() {
-            self.transcript.push_notice("voice: no speech was recognized");
+            self.transcript.push_notice(crate::i18n::detail(
+                self.language,
+                crate::i18n::DetailKey::VoiceNoSpeechRecognized,
+            ));
             return;
         }
         if self.voice_separator(cleaned) {
@@ -529,10 +586,13 @@ impl App {
         }
         self.input.insert_text(cleaned);
         let words = cleaned.split_whitespace().count();
-        let plural = if words == 1 { "" } else { "s" };
-        self.transcript.push_notice(format!(
-            "voice: {words} word{plural} inserted into the draft (not sent); enter sends it"
-        ));
+        let key = if words == 1 {
+            crate::i18n::SessionKey::VoiceWordsInsertedOne
+        } else {
+            crate::i18n::SessionKey::VoiceWordsInsertedMany
+        };
+        self.transcript
+            .push_notice(crate::i18n::session(self.language, key).replace("{words}", &words.to_string()));
     }
 
     /// Whether an insertion needs a space so it does not join the word before
@@ -558,32 +618,54 @@ impl App {
         match self.voice.phase() {
             Phase::Idle => None,
             Phase::Recording => {
-                let finish = match self.bindings.first_key(crate::keys::ids::APP_VOICE) {
-                    Some(key) => format!("{key} or /voice stop finishes"),
-                    None => "/voice stop finishes".to_string(),
+                use horon_agent_tool_types::Language as L;
+                let key = self.bindings.first_key(crate::keys::ids::APP_VOICE);
+                let line = match (self.language, key) {
+                    (L::En, Some(key)) => {
+                        format!("voice: recording; {key} or /voice stop finishes, esc cancels (2 minute limit)")
+                    }
+                    (L::En, None) => "voice: recording; /voice stop finishes, esc cancels (2 minute limit)".to_string(),
+                    (L::Ko, Some(key)) => {
+                        format!("음성: 녹음 중; {key} 또는 /voice stop으로 마침, esc 취소 (최대 2분)")
+                    }
+                    (L::Ko, None) => "음성: 녹음 중; /voice stop으로 마침, esc 취소 (최대 2분)".to_string(),
+                    (L::Jp, Some(key)) => {
+                        format!("音声: 録音中; {key} または /voice stop で終了、esc でキャンセル (最大2分)")
+                    }
+                    (L::Jp, None) => "音声: 録音中; /voice stop で終了、esc でキャンセル (最大2分)".to_string(),
+                    (L::Zh, Some(key)) => format!("语音: 录音中; 按 {key} 或 /voice stop 结束，esc 取消 (最长2分钟)"),
+                    (L::Zh, None) => "语音: 录音中; /voice stop 结束，esc 取消 (最长2分钟)".to_string(),
+                    (L::Es, Some(key)) => {
+                        format!("voz: grabando; {key} o /voice stop termina, esc cancela (límite 2 min)")
+                    }
+                    (L::Es, None) => "voz: grabando; /voice stop termina, esc cancela (límite 2 min)".to_string(),
                 };
-                Some(format!("voice: recording; {finish}, esc cancels (2 minute limit)"))
+                Some(line)
             }
-            Phase::Transcribing => Some("voice: recognizing on this device; /voice cancel discards it".to_string()),
-            Phase::Speaking => Some("voice: speaking; /voice stop or esc stops it".to_string()),
+            Phase::Transcribing => {
+                Some(crate::i18n::session(self.language, crate::i18n::SessionKey::VoiceHintRecognizing).to_string())
+            }
+            Phase::Speaking => {
+                Some(crate::i18n::session(self.language, crate::i18n::SessionKey::VoiceHintSpeaking).to_string())
+            }
         }
     }
 
     /// `/live`: opt-in real-time voice session adapter with explicit capture and text fallback.
     pub(crate) fn run_live_voice(&mut self, arguments: &str) {
         let arguments = arguments.trim();
+        let lang = self.language;
         match arguments {
             "" => self.toggle_live_voice(),
             "consent" => {
                 self.voice.live.give_consent();
-                self.transcript.push_notice(
-                    "live voice: consent recorded for this session; switching sessions, disconnecting or leaving forgets it",
-                );
+                self.transcript
+                    .push_notice(crate::i18n::detail(lang, crate::i18n::DetailKey::LiveConsentRecorded));
             }
             "forget" => {
                 self.voice.live.forget();
                 self.transcript
-                    .push_notice("live voice: consent forgotten and audio session stopped; text session active");
+                    .push_notice(crate::i18n::detail(lang, crate::i18n::DetailKey::LiveConsentForgotten));
             }
             "start" => self.start_live_voice(),
             "talk" | "capture" => self.begin_live_capture(),
@@ -591,24 +673,27 @@ impl App {
             "stop" => {
                 self.voice.live.stop();
                 self.transcript
-                    .push_notice("live voice: stopped; unsubmitted captures retired and text session active");
+                    .push_notice(crate::i18n::detail(lang, crate::i18n::DetailKey::LiveStopped));
             }
             "leave" | "off" | "exit" => {
                 self.voice.live.leave();
                 self.transcript
-                    .push_notice("live voice: left audio mode; consent forgotten and text session remains active");
+                    .push_notice(crate::i18n::detail(lang, crate::i18n::DetailKey::LiveLeft));
             }
             "reconnect" => match self.voice.live.reconnect() {
-                Ok(gen_id) => self.transcript.push_notice(format!(
-                    "live voice: reconnecting adapter (gen {gen_id}); older captures retired"
-                )),
+                Ok(gen_id) => self.transcript.push_notice(
+                    crate::i18n::session(lang, crate::i18n::SessionKey::LiveReconnectingAdapter)
+                        .replace("{gen}", &gen_id.to_string()),
+                ),
                 Err(reason) => self.transcript.push_notice(format!("live voice: {reason}")),
             },
             "status" => {
-                let status = self.voice.live.status();
+                let status = self.voice.live.status_in(lang);
                 self.transcript.push_notice(status);
             }
-            _ => self.transcript.push_notice(LIVE_USAGE),
+            _ => self
+                .transcript
+                .push_notice(crate::i18n::detail(lang, crate::i18n::DetailKey::LiveUsage)),
         }
     }
 
@@ -618,44 +703,49 @@ impl App {
             LivePhase::Idle => self.start_live_voice(),
             LivePhase::Ready => self.begin_live_capture(),
             LivePhase::Capturing => self.end_live_capture(true),
-            LivePhase::Connecting | LivePhase::Reconnecting => self.transcript.push_notice(format!(
-                "live voice: {}; /live stop cancels and keeps text input active",
-                self.voice.live.phase().label()
-            )),
+            LivePhase::Connecting | LivePhase::Reconnecting => self.transcript.push_notice(
+                crate::i18n::session(self.language, crate::i18n::SessionKey::LiveConnectingCancelHint)
+                    .replace("{phase}", self.voice.live.phase().label_in(self.language)),
+            ),
         }
     }
 
     fn start_live_voice(&mut self) {
+        let lang = self.language;
         match self.voice.live.start() {
             LiveStart::Started => self
                 .transcript
-                .push_notice("live voice: connecting adapter; /live leave returns to text mode anytime"),
-            LiveStart::NeedsConsent => self.transcript.push_notice(LIVE_CONSENT),
-            LiveStart::AlreadyActive(phase) => self.transcript.push_notice(format!(
-                "live voice: already {} (/live talk, /live end, /live stop, /live leave)",
-                phase.label()
-            )),
+                .push_notice(crate::i18n::detail(lang, crate::i18n::DetailKey::LiveConnecting)),
+            LiveStart::NeedsConsent => self
+                .transcript
+                .push_notice(crate::i18n::detail(lang, crate::i18n::DetailKey::LiveConsentPrompt)),
+            LiveStart::AlreadyActive(phase) => self.transcript.push_notice(
+                crate::i18n::session(lang, crate::i18n::SessionKey::LiveAlreadyActive)
+                    .replace("{phase}", phase.label_in(lang)),
+            ),
             LiveStart::Fallback(reason) => self.transcript.push_notice(format!("live voice: {reason}")),
         }
     }
 
     fn begin_live_capture(&mut self) {
         match self.voice.live.begin_capture() {
-            Ok(_) => self
-                .transcript
-                .push_notice("live voice: capturing audio; /live end sends it, esc cancels without sending"),
+            Ok(_) => self.transcript.push_notice(crate::i18n::detail(
+                self.language,
+                crate::i18n::DetailKey::LiveCapturing,
+            )),
             Err(reason) => self.transcript.push_notice(format!("live voice: {reason}")),
         }
     }
 
     fn end_live_capture(&mut self, commit: bool) {
+        let lang = self.language;
         match self.voice.live.end_capture(commit) {
             Ok(()) if commit => self
                 .transcript
-                .push_notice("live voice: finishing capture; returning to ready"),
+                .push_notice(crate::i18n::detail(lang, crate::i18n::DetailKey::LiveCaptureFinishing)),
             Ok(()) => self
                 .transcript
-                .push_notice("live voice: capture discarded; text session active"),
+                .push_notice(crate::i18n::detail(lang, crate::i18n::DetailKey::LiveCaptureDiscarded)),
             Err(reason) => self.transcript.push_notice(format!("live voice: {reason}")),
         }
     }
@@ -666,8 +756,10 @@ impl App {
             return;
         }
         drop(self.voice.live.end_capture(false));
-        self.transcript
-            .push_notice("live voice: capture cancelled; draft and text session unchanged");
+        self.transcript.push_notice(crate::i18n::detail(
+            self.language,
+            crate::i18n::DetailKey::LiveCaptureCancelled,
+        ));
     }
 
     /// Drain live voice adapter events, retiring consent/captures if disconnected.
@@ -691,8 +783,10 @@ impl App {
                 }
                 LiveOutcome::Notice(message) => self.transcript.push_notice(message),
                 LiveOutcome::Fallback(reason) => {
-                    self.transcript
-                        .push_notice(format!("live voice: {reason}; text session stays active"));
+                    self.transcript.push_notice(
+                        crate::i18n::session(self.language, crate::i18n::SessionKey::LiveFallbackTextActive)
+                            .replace("{reason}", &reason),
+                    );
                 }
             }
         }
@@ -703,11 +797,17 @@ impl App {
     pub(crate) fn live_voice_hint(&self) -> Option<String> {
         match self.voice.live.phase() {
             LivePhase::Idle => None,
-            LivePhase::Connecting => Some("live voice: connecting; /live stop keeps text mode".to_string()),
-            LivePhase::Reconnecting => Some("live voice: reconnecting; /live stop keeps text mode".to_string()),
-            LivePhase::Ready => Some("live voice: ready; /live talk starts capture, /live leave exits".to_string()),
+            LivePhase::Connecting => {
+                Some(crate::i18n::session(self.language, crate::i18n::SessionKey::LiveHintConnecting).to_string())
+            }
+            LivePhase::Reconnecting => {
+                Some(crate::i18n::session(self.language, crate::i18n::SessionKey::LiveHintReconnecting).to_string())
+            }
+            LivePhase::Ready => {
+                Some(crate::i18n::session(self.language, crate::i18n::SessionKey::LiveHintReady).to_string())
+            }
             LivePhase::Capturing => {
-                Some("live voice: capturing; /live end sends, esc cancels, /live leave exits".to_string())
+                Some(crate::i18n::session(self.language, crate::i18n::SessionKey::LiveHintCapturing).to_string())
             }
         }
     }

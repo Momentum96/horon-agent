@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use horon_agent_sdk::{ErrorKind, EventStream, HoronAgentClient};
 
 use super::sessions::{self, Dial};
+use super::upkeep::Upkeep;
 use super::{AttachedSession, Incoming};
 use crate::wake::Waking;
 
@@ -31,12 +32,25 @@ const MAX_DELAY: Duration = Duration::from_secs(2);
 ///
 /// `None` once the worker should stop. Otherwise the wait before the attempt,
 /// and whether that attempt may start a runtime.
-pub(super) fn next_attempt(elapsed: Duration, previous_delay: Option<Duration>) -> Option<(Duration, bool)> {
+///
+/// The first attempt (`previous_delay.is_none()`) always dials without
+/// launching so an immediate external restart wins cleanly. Subsequent attempts
+/// may launch once [`DIAL_ONLY`] has elapsed or when the local runtime is
+/// observably dead (no listener, no held instance lock, and no active reload).
+pub(super) fn next_attempt(
+    elapsed: Duration,
+    previous_delay: Option<Duration>,
+    runtime_dead: bool,
+) -> Option<(Duration, bool)> {
     if elapsed >= GIVE_UP {
         return None;
     }
     let delay = previous_delay.map_or(FIRST_DELAY, |delay| (delay * 2).min(MAX_DELAY));
-    Some((delay, elapsed >= DIAL_ONLY))
+    Some((delay, may_launch(elapsed, previous_delay, runtime_dead)))
+}
+
+fn may_launch(elapsed: Duration, previous_delay: Option<Duration>, runtime_dead: bool) -> bool {
+    elapsed >= DIAL_ONLY || (previous_delay.is_some() && runtime_dead)
 }
 
 /// A connection attached to the session again.
@@ -65,8 +79,11 @@ pub(super) fn reconnect(
 ) -> Result<Restored, String> {
     let started = Instant::now();
     let mut delay = None;
-    while let Some((wait, launch)) = next_attempt(started.elapsed(), delay) {
+    while let Some((wait, _)) = next_attempt(started.elapsed(), delay, false) {
         std::thread::sleep(wait);
+        let elapsed = started.elapsed();
+        let runtime_dead = delay.is_some() && elapsed < DIAL_ONLY && dial.runtime_is_dead();
+        let launch = may_launch(elapsed, delay, runtime_dead);
         delay = Some(wait);
         let options = if launch { dial.options() } else { dial.dial_only() };
         let Ok(client) = HoronAgentClient::connect(options) else {
@@ -123,7 +140,13 @@ pub(super) type Followed<'a> = (
 ///
 /// Answers whether the worker goes on. When it cannot, the client is told why
 /// and stays disconnected.
-pub(super) fn recover(dial: &Dial, socket: &str, events: &Waking<Incoming>, followed: Followed<'_>) -> bool {
+pub(super) fn recover(
+    dial: &Dial,
+    socket: &str,
+    events: &Waking<Incoming>,
+    followed: Followed<'_>,
+    upkeep: &mut Upkeep,
+) -> bool {
     let (client, stream, session_id, working_dir) = followed;
     // The dial can take a while against a server still starting; the client
     // says it is trying rather than leaving the closed banner up meanwhile.
@@ -140,7 +163,7 @@ pub(super) fn recover(dial: &Dial, socket: &str, events: &Waking<Incoming>, foll
     if back.working_dir.is_some() {
         working_dir.clone_from(&back.working_dir);
     }
-    restore(events, back, client, stream, session_id)
+    restore(events, back, client, stream, session_id, upkeep)
 }
 
 /// Move the worker onto the restored connection and tell the client.
@@ -154,6 +177,7 @@ pub(super) fn restore(
     client: &mut HoronAgentClient,
     stream: &mut EventStream,
     session_id: &mut String,
+    upkeep: &mut Upkeep,
 ) -> bool {
     *client = back.client;
     sessions::follow(&back.session, back.stream, session_id, stream);
@@ -162,9 +186,47 @@ pub(super) fn restore(
         working_dir: back.working_dir,
         replaced: back.replaced,
     };
+    // The work the restart cut off is this client's to continue: it was watching.
+    upkeep.goes_on = !back.replaced;
     events.send(reconnected).is_ok()
-        && super::report_skills(events, super::skills::read(client, session_id, false))
-        && super::report_package_commands(events, super::package_commands::read(client, session_id))
+        && upkeep.read_lists(events, client, session_id)
         && super::report_todos(events, client, session_id)
         && super::report_usage(events, client, session_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dead_local_runtime_launches_after_first_dial_while_reload_waits_full_window() {
+        // Attempt 0 always dials without launching even when the runtime looks dead.
+        assert_eq!(next_attempt(Duration::ZERO, None, true), Some((FIRST_DELAY, false)));
+
+        // Attempt 1 launches promptly (< 1s) when the local runtime is observably dead.
+        assert_eq!(
+            next_attempt(FIRST_DELAY, Some(FIRST_DELAY), true),
+            Some((Duration::from_millis(500), true))
+        );
+
+        // When a reload or handover is still active (`runtime_dead = false`),
+        // attempts remain dial-only until DIAL_ONLY (30s) has elapsed.
+        assert_eq!(
+            next_attempt(Duration::from_secs(29), Some(MAX_DELAY), false),
+            Some((MAX_DELAY, false))
+        );
+        assert_eq!(next_attempt(DIAL_ONLY, Some(MAX_DELAY), false), Some((MAX_DELAY, true)));
+
+        // After GIVE_UP (90s), reconnect stops.
+        assert_eq!(next_attempt(GIVE_UP, Some(MAX_DELAY), true), None);
+
+        // Explicit custom/forwarded `--socket` endpoints are not local to this
+        // machine's locks/markers and must preserve the 30s dial-only window.
+        let forwarded = Dial::of(&horon_agent_sdk::ConnectOptions {
+            socket_path: Some(std::path::PathBuf::from("/nonexistent/forwarded-api.sock")),
+            ensure_runtime: true,
+            ..horon_agent_sdk::ConnectOptions::default()
+        });
+        assert!(!forwarded.runtime_is_dead());
+    }
 }

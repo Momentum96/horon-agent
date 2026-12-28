@@ -768,6 +768,16 @@ pub(super) async fn register_session_event_sender(
     event_tx: mpsc::UnboundedSender<ServerEvent>,
 ) {
     let mut members = swarm_members.write().await;
+    register_event_sender_in(&mut members, session_id, connection_id, event_tx);
+}
+
+/// [`register_session_event_sender`] for a caller that holds the member lock.
+pub(super) fn register_event_sender_in(
+    members: &mut HashMap<String, SwarmMember>,
+    session_id: &str,
+    connection_id: &str,
+    event_tx: mpsc::UnboundedSender<ServerEvent>,
+) {
     if let Some(member) = members.get_mut(session_id) {
         member.event_tx = event_tx.clone();
         member.event_txs.insert(connection_id.to_string(), event_tx);
@@ -817,6 +827,7 @@ pub(super) async fn fanout_session_event(
         let Some(member) = members.get_mut(session_id) else {
             return 0;
         };
+        super::live_response::record(session_id, &event);
 
         member.event_txs.retain(|_, tx| !tx.is_closed());
 
@@ -854,37 +865,6 @@ pub(super) async fn fanout_live_client_event(
         member.event_txs.values().cloned().collect::<Vec<_>>()
     };
 
-    let mut delivered = 0;
-    for tx in targets {
-        if tx.send(event.clone()).is_ok() {
-            delivered += 1;
-        }
-    }
-    delivered
-}
-
-/// Deliver `event` to every live attachment of `session_id` except the
-/// connection that caused it.
-pub(super) async fn fanout_peer_client_event(
-    swarm_members: &Arc<RwLock<HashMap<String, SwarmMember>>>,
-    session_id: &str,
-    exclude_connection_id: &str,
-    event: ServerEvent,
-) -> usize {
-    super::session_observation::observe_published(session_id, &event);
-    let targets = {
-        let mut members = swarm_members.write().await;
-        let Some(member) = members.get_mut(session_id) else {
-            return 0;
-        };
-        member.event_txs.retain(|_, tx| !tx.is_closed());
-        member
-            .event_txs
-            .iter()
-            .filter(|(connection_id, _)| connection_id.as_str() != exclude_connection_id)
-            .map(|(_, tx)| tx.clone())
-            .collect::<Vec<_>>()
-    };
     let mut delivered = 0;
     for tx in targets {
         if tx.send(event.clone()).is_ok() {
@@ -1300,6 +1280,48 @@ pub(super) async fn remove_session_interrupt_queue(queues: &SessionInterruptQueu
     guard.remove(session_id);
 }
 
+/// The queue a live session reads at its next step boundary.
+async fn live_interrupt_queue(
+    session_id: &str,
+    queues: &SessionInterruptQueues,
+    sessions: &super::SessionAgents,
+) -> Option<SoftInterruptQueue> {
+    if let Some(queue) = queues.read().await.get(session_id).cloned() {
+        return Some(queue);
+    }
+    let queue = sessions
+        .read()
+        .await
+        .get(session_id)
+        .and_then(|agent| agent.try_lock().ok().map(|agent| agent.soft_interrupt_queue()))?;
+    register_session_interrupt_queue(queues, session_id, queue.clone()).await;
+    Some(queue)
+}
+
+/// Queue an input the journal already accepted. `false` leaves it to the journal,
+/// which hands it over when the session is restored.
+pub(super) async fn queue_accepted_input_for_session(
+    session_id: &str,
+    message: SoftInterruptMessage,
+    queues: &SessionInterruptQueues,
+    sessions: &super::SessionAgents,
+) -> bool {
+    let Some(queue) = live_interrupt_queue(session_id, queues, sessions).await else {
+        return false;
+    };
+    let restored = queue
+        .lock()
+        .is_ok_and(|pending| pending.iter().any(|queued| queued.input_id == message.input_id));
+    if !restored && !enqueue_message(&queue, message) {
+        return false;
+    }
+    crate::bus::Bus::global().publish(crate::bus::BusEvent::SessionInputQueued {
+        session_id: session_id.to_string(),
+        kind: crate::bus::QueuedInputKind::Interrupt,
+    });
+    true
+}
+
 pub(super) async fn queue_soft_interrupt_for_session(
     session_id: &str,
     content: String,
@@ -1320,22 +1342,7 @@ pub(super) async fn queue_soft_interrupt_for_session_with_id(
     queues: &SessionInterruptQueues,
     sessions: &super::SessionAgents,
 ) -> bool {
-    if let Some(queue) = queues.read().await.get(session_id).cloned() {
-        return accept_and_enqueue(session_id, &queue, content, Vec::new(), urgent, source, client_id).await;
-    }
-
-    let queue = {
-        let guard = sessions.read().await;
-        guard.get(session_id).and_then(|agent| {
-            agent
-                .try_lock()
-                .ok()
-                .map(|agent_guard| agent_guard.soft_interrupt_queue())
-        })
-    };
-
-    if let Some(queue) = queue {
-        register_session_interrupt_queue(queues, session_id, queue.clone()).await;
+    if let Some(queue) = live_interrupt_queue(session_id, queues, sessions).await {
         return accept_and_enqueue(session_id, &queue, content, Vec::new(), urgent, source, client_id).await;
     }
 
@@ -1461,6 +1468,8 @@ mod tests {
             request_id: request_id.to_string(),
             action: "bash".to_string(),
             expires_at: None,
+            tool_call_id: None,
+            summary: None,
         }
     }
 

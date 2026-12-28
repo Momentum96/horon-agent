@@ -15,11 +15,6 @@ use super::*;
 
 /// Stable opening of the nudge this module appends. Tests and operators grep for
 /// it, and the loops never produce it any other way.
-///
-/// It deliberately does not open with `<system-reminder>`:
-/// [`Agent::messages_end_with_tool_result`] treats that opening as evidence that
-/// tool results are in play, so a nudge carrying it would make the
-/// empty-post-tool continuation fire on the following response.
 pub(crate) const TURN_RECOVERY_NUDGE_PREFIX: &str = "[System reminder: your previous response ended unexpectedly";
 
 /// Stable opening of the terminal notice written once the continuation budget
@@ -260,6 +255,22 @@ impl Agent {
         Ok(Some(AutoContinuation::Continued))
     }
 
+    /// End a printed run's turn with a notice after the text it got.
+    pub(super) fn end_with_notice(
+        &mut self,
+        notice: &str,
+        text: &str,
+        stop_reason: Option<&str>,
+        print_output: bool,
+    ) -> Result<()> {
+        if print_output {
+            println!("\n{notice}");
+        }
+        self.turn_state
+            .set_final_text(format!("{text}\n\n{notice}").trim_start());
+        Ok(self.turn_state.finish(outcome_for_stop_reason(stop_reason))?)
+    }
+
     /// Store the terminal notice the exhausted budget leaves behind.
     ///
     /// The notice is an assistant-role text message displayed as a system
@@ -495,6 +506,38 @@ impl Agent {
                 );
                 None
             }
+        }
+    }
+
+    /// Tell the clients that older messages made room after a context refusal,
+    /// and the window the refusal taught the provider when it is another one.
+    pub(super) fn announce_context_recovery(
+        &self,
+        window_before: usize,
+        events: &tokio::sync::mpsc::UnboundedSender<ServerEvent>,
+    ) {
+        drop(events.send(ServerEvent::Compaction {
+            trigger: "auto_recovery".to_string(),
+            pre_tokens: None,
+            post_tokens: None,
+            tokens_saved: None,
+            duration_ms: None,
+            messages_dropped: None,
+            messages_compacted: None,
+            summary_chars: None,
+            active_messages: None,
+        }));
+        let window = self.provider.context_window();
+        if window != window_before {
+            drop(events.send(ServerEvent::ModelChanged {
+                id: 0,
+                model: self.provider_model(),
+                provider_name: Some(self.provider.display_name()),
+                context_window: Some(window as u64),
+                error: None,
+                resolved_credential: self.provider.active_resolved_credential(),
+                reasoning_effort: self.provider.reasoning_effort(),
+            }));
         }
     }
 

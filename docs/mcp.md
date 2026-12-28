@@ -45,6 +45,10 @@ A project-local file is skipped until its digest is trusted, so cloning a reposi
 | Connect, reconnect, list | `mcp` actions such as `connect`, `reload`, `list` |
 | Resources and prompts | `mcp` `resources`, `read_resource`, `prompts`, `get_prompt` |
 
+`connect` and `reload` start processes or reach the network, so approval modes treat them like `bash`.
+
+A picture in a tool result is attached, so you see it. A result without text shows the server's structured data as JSON; audio, links and unknown content are named in one line each.
+
 A connect, reload or list result names at most 20 tools per server and counts the rest; find the others with `mcp_search`.
 
 ## Remote OAuth
@@ -56,5 +60,6 @@ A connect, reload or list result names at most 20 tools per server and counts th
 | Symptom | Cause |
 | --- | --- |
 | A project server never appears | The folder is not trusted |
+| `Request timeout after 30s` | The tool runs longer than one request may; set `timeout_secs` on the server's entry. The server is told that the call was cancelled |
 | `HOSTED_POLICY` refusal | A hosted shared worker refuses every MCP server ([hosting.md](hosting.md)) |
 | A server asks for `roots/list` and gets an error | `[mcp] expose_roots` is off (default); turning it on tells servers the working directory |

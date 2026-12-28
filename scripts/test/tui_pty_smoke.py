@@ -259,6 +259,15 @@ class TerminalScreen:
             self._col = 0
             self._line_feed()
         row_cells = self._grid[self._row]
+        # Overwriting the trailing continuation cell of a previous wide glyph
+        # clears its lead cell, and overwriting a wide glyph's lead cell clears
+        # its old trailing continuation cell so later redraws keep exact width.
+        if row_cells[self._col] == "" and self._col > 0:
+            row_cells[self._col - 1] = " "
+        if self._col + 1 < self.cols and row_cells[self._col + 1] == "":
+            row_cells[self._col + 1] = " "
+        if width == 2 and self._col + 2 < self.cols and row_cells[self._col + 2] == "":
+            row_cells[self._col + 2] = " "
         row_cells[self._col] = ch
         if width == 2 and self._col + 1 < self.cols:
             row_cells[self._col + 1] = ""
@@ -280,6 +289,10 @@ class TerminalScreen:
             start, end = 0, self.cols
         else:
             return
+        if start > 0 and start < self.cols and row_cells[start] == "":
+            row_cells[start - 1] = " "
+        if end < self.cols and row_cells[end] == "":
+            row_cells[end] = " "
         for c in range(start, end):
             row_cells[c] = " "
         self._touched.add(self._row)
@@ -1319,6 +1332,11 @@ def retry_turn_smoke(terminal: Terminal, home: str, base_url: str) -> None:
     terminal.read_until("TUI retry fixture provider failure", STEP_TIMEOUT, "provider refused the first attempt",
                         since=start)
     time.sleep(0.15)
+    start = len(terminal.transcript)
+    terminal.send("/retry\r")
+    terminal.read_until("TUI retry fixture provider failure", STEP_TIMEOUT, "a retry that fails again says why",
+                        since=start)
+    time.sleep(0.15)
     set_fixture(True)
     start = len(terminal.transcript)
     terminal.send("/retry\r")
@@ -1494,6 +1512,7 @@ def voice_fixture(case_root: str, home: str, env: dict[str, str]) -> None:
         "whisper-cli": 'while [ "$1" != -of ]; do shift; done\nprintf "hello from voice\\n" > "$2.txt"',
         "say": 'cat "$2" > "$(dirname "$0")/played"',
         "espeak-ng": 'cat "$2" > "$(dirname "$0")/played"',
+        "draft-editor": 'printf " from the editor" >> "$1"',
     }
     for name, script in scripts.items():
         path = os.path.join(tool_dir, name)
@@ -1505,6 +1524,15 @@ def voice_fixture(case_root: str, home: str, env: dict[str, str]) -> None:
     with open(os.path.join(models, "ggml-tiny.en.bin"), "wb") as handle:
         handle.truncate(1024 * 1024 + 1)
     env["PATH"] = tool_dir + os.pathsep + env.get("PATH", os.defpath)
+    env["VISUAL"] = "draft-editor"
+
+
+def external_editor_smoke(terminal: Terminal) -> None:
+    """`ctrl+g` hands the draft to the editor and the screen comes back with the edit."""
+    start = len(terminal.transcript)
+    terminal.send("a draft\x07")
+    terminal.read_until_live("a draft from the editor", STEP_TIMEOUT, "the edited draft is back", since=start)
+    terminal.send("\x15")
 
 
 def voice_input_smoke(terminal: Terminal, case_root: str, base_url: str) -> None:
@@ -1777,7 +1805,7 @@ def _happy_path(launch: Launch, case_root: str, base_url: str) -> str:
         terminal.read_until(SESSION_READY, STEP_TIMEOUT, "session ready before listing tools")
         terminal.send("/tools\r")
         terminal.read_until("Session tools", STEP_TIMEOUT, "tool picker")
-        terminal.read_until("tier unknown", STEP_TIMEOUT, "unreported loading tier")
+        terminal.read_until("agentgrep", STEP_TIMEOUT, "the session's tools listed")
         terminal.send("bash\r")
         if contains(terminal.transcript, APPROVAL_PROMPT) or os.path.exists(os.path.join(case_root, TOOL_FILE)):
             raise Failure(f"browsing tools started a call\n--- transcript ---\n{terminal.transcript}")
@@ -1787,6 +1815,7 @@ def _happy_path(launch: Launch, case_root: str, base_url: str) -> str:
             terminal.send("/diff\r")
             terminal.read_until("workspace is not this machine's", STEP_TIMEOUT, "explicit socket refused local Git")
         if POSIX:
+            external_editor_smoke(terminal)
             voice_input_smoke(terminal, case_root, base_url)
             live_voice_smoke(terminal)
 

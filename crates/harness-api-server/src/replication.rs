@@ -11,13 +11,15 @@ use horon_agent_harness_api::{
     API_VERSION_MAJOR, ApiEvent, ApiRequest, CanonicalEventRecord, CanonicalRecordRef, ErrorCode, HistoryMessage,
     MAX_HISTORY_PAGE, MAX_REPLICATION_WIRE_BYTES, PayloadRef, ServerFrame, SessionBlobChunk, StoreErrorDetail,
 };
-use horon_agent_platform::SyncMode;
 use horon_agent_session_store as store;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::message_content::{answer_without_reasoning_blocks, flatten_stored_blocks};
+use crate::message_content::{answer_without_reasoning_blocks, flatten_stored_blocks, is_conversation};
 use std::path::{Path, PathBuf};
+
+/// Projected messages `tail` reads at a time while it looks for ones with text.
+const TAIL_WINDOW: usize = 64;
 
 fn encoded_json_len<T: Serialize>(value: &T) -> Option<usize> {
     struct ByteCounter(usize);
@@ -244,6 +246,10 @@ fn dispatch(request: ApiRequest) -> Result<ApiEvent, store::StoreError> {
     }
 }
 
+/// What an export of a session without a stored message answers. A session just
+/// opened is not on disk yet, which its reader knows as an empty conversation.
+const NOTHING_TO_EXPORT: &str = "nothing to export: no message is stored for this session yet";
+
 /// Load one session under this home and render it as an export document.
 ///
 /// Validating the id first keeps an unknown session the same typed error the
@@ -253,7 +259,11 @@ fn render_export(
     session_id: &str,
     render: fn(&horon_agent_app_core::session::Session) -> anyhow::Result<String>,
 ) -> Result<String, store::StoreError> {
-    let (_, id) = existing_session(paths, session_id)?;
+    let (_, id) = parse_session(paths, session_id)?;
+    if missing_sessions_root(paths) || store::reader::layout(paths, &id)?.is_none() {
+        return Err(store::StoreError::unknown_session(NOTHING_TO_EXPORT));
+    }
+    existing_session(paths, session_id)?;
     let session = horon_agent_app_core::session::Session::load(id.as_str())
         .map_err(|e| store::StoreError::internal(store::StoreErrorCode::Internal, e.to_string()))?;
     render(&session).map_err(|e| store::StoreError::internal(store::StoreErrorCode::Internal, e.to_string()))
@@ -365,39 +375,13 @@ fn select_head(
     head_event_id: &str,
 ) -> Result<ApiEvent, store::StoreError> {
     let head = store::EventId::parse(head_event_id)?;
-    let graph = store::EventGraph::open(paths, id)?;
-    graph.replay(Some(&head))?;
-    let _writer = store::BlockingWriter::lock_for_exchange(
-        paths.clone(),
-        id.clone(),
-        (Box::new(|_| Ok(())), store::ReadProbe::default()),
-    )?;
-    let directory = paths.session_dir(id)?;
-    publish(&directory.join("local-head.json"), &head)?;
-    publish(&directory.join("local-head-explicit.json"), &true)?;
-    horon_agent_platform::sync_dir(&directory, SyncMode::Full)?;
+    store::selection::select(paths, id, &head)?;
     let graph = store::EventGraph::open(paths, id)?;
     Ok(ApiEvent::SessionHeads {
         session_id: id.as_str().to_owned(),
         heads: graph.heads().iter().map(|head| head.as_str().to_owned()).collect(),
         selected_head: Some(head.as_str().to_owned()),
     })
-}
-
-fn publish(path: &Path, value: &impl Serialize) -> Result<(), store::StoreError> {
-    let directory = path
-        .parent()
-        .ok_or_else(|| store::StoreError::internal(store::StoreErrorCode::Io, "local head has no parent"))?;
-    let temporary = directory.join(".local-head.tmp");
-    {
-        use std::io::Write;
-        let mut file = std::fs::File::create(&temporary)?;
-        file.write_all(&serde_json::to_vec(value).map_err(json_error)?)?;
-        file.sync_all()?;
-    }
-    std::fs::rename(&temporary, path)?;
-    horon_agent_platform::sync_dir(directory, SyncMode::Full)?;
-    Ok(())
 }
 
 fn history_page(
@@ -436,21 +420,7 @@ fn history_page(
     };
     let mut messages = Vec::with_capacity(end - start);
     for message in pages.page(start, end)? {
-        let stored = message.message;
-        let role = match stored.role {
-            horon_agent_base::message::Role::User => "user",
-            horon_agent_base::message::Role::Assistant => "assistant",
-        };
-        let content = flatten_stored_blocks(&stored.content);
-        let answer = answer_without_reasoning_blocks(&stored.content);
-        messages.push(HistoryMessage {
-            response_stats: None,
-            role: role.to_owned(),
-            content,
-            answer,
-            message_id: Some(stored.id),
-            tool: None,
-        });
+        messages.push(api_message(message));
     }
     let event = ApiEvent::SessionHistoryPage {
         session_id: id.as_str().to_owned(),
@@ -461,6 +431,41 @@ fn history_page(
     let wire = encoded_json_len(&event).unwrap_or(0) as u64;
     horon_agent_perf_counters::record_history_page(0, (end - start) as u64, wire);
     Ok(event)
+}
+
+/// The last `limit` messages with text on the selected head, oldest first.
+pub(crate) fn tail(session_id: &str, limit: usize) -> Result<Vec<HistoryMessage>, store::StoreError> {
+    let (paths, id) = existing_session(&home_paths()?, session_id)?;
+    let pages = store::HistoryPages::open(&paths, &id, None, &store::ReadProbe::default())?;
+    let mut newest_first = Vec::new();
+    let mut end = pages.len();
+    while end > 0 && newest_first.len() < limit {
+        let start = end.saturating_sub(TAIL_WINDOW);
+        let window = pages.page(start, end)?.into_iter().rev().map(api_message);
+        // A tool result carries no text, and a preview of tool traffic would
+        // not tell a reader which conversation this is.
+        newest_first.extend(window.filter(|message| is_conversation(&message.content)));
+        end = start;
+    }
+    newest_first.truncate(limit);
+    newest_first.reverse();
+    Ok(newest_first)
+}
+
+fn api_message(message: store::ProjectedMessage) -> HistoryMessage {
+    let stored = message.message;
+    let role = match stored.role {
+        horon_agent_base::message::Role::User => "user",
+        horon_agent_base::message::Role::Assistant => "assistant",
+    };
+    HistoryMessage {
+        response_stats: None,
+        role: role.to_owned(),
+        content: flatten_stored_blocks(&stored.content),
+        answer: answer_without_reasoning_blocks(&stored.content),
+        message_id: Some(stored.id),
+        tool: None,
+    }
 }
 
 fn export_events(

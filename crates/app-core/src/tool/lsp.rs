@@ -19,6 +19,8 @@ use std::time::Duration;
 const DEFAULT_TIMEOUT_SECS: f64 = 20.0;
 const MIN_TIMEOUT_SECS: f64 = 5.0;
 const MAX_TIMEOUT_SECS: f64 = 300.0;
+/// Longest a question that spans files waits for a server that just started.
+const PROJECT_WAIT: Duration = Duration::from_secs(20);
 /// Longest source line echoed with a definition or reference.
 const MAX_LINE_CHARS: usize = 200;
 
@@ -64,7 +66,12 @@ impl Action {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct LspInput {
+    #[serde(rename = "intent", default)]
+    _intent: Option<String>,
+    #[serde(rename = "accept_large_output", default)]
+    _accept_large_output: Option<bool>,
     action: Action,
     #[serde(default)]
     file: Option<String>,
@@ -240,14 +247,30 @@ impl Tool for LspTool {
         let timeout = effective_timeout(params.timeout_secs);
         let root = horon_agent_lsp::workspace_root(&path, spec, &base);
         let client = horon_agent_lsp::Client::get(spec, root).await?;
+        let across_files = match params.action {
+            Action::Definition | Action::References | Action::Hover | Action::Rename | Action::CodeActions => true,
+            Action::Symbols => params.query.is_some(),
+            Action::Diagnostics | Action::Status => false,
+        };
+        let partial = if across_files && !client.project_read(&path, timeout.min(PROJECT_WAIT)).await? {
+            "\n(The language server has not finished reading the project, so other files may be missing here.)"
+        } else {
+            ""
+        };
 
         match params.action {
             Action::Diagnostics => {
-                let diagnostics = client.diagnostics(&path, timeout).await?;
-                if diagnostics.is_empty() {
-                    return Ok(ToolOutput::new("No diagnostics."));
+                let report = client.diagnostics(&path, timeout).await?;
+                let note = if report.current {
+                    ""
+                } else {
+                    "\n(The server has sent nothing since the last change to this file; this is its report before that.)"
+                };
+                if report.items.is_empty() {
+                    return Ok(ToolOutput::new(format!("No diagnostics.{note}")));
                 }
-                let mut lines: Vec<String> = diagnostics
+                let mut lines: Vec<String> = report
+                    .items
                     .into_iter()
                     .map(|diagnostic| {
                         format!(
@@ -262,23 +285,23 @@ impl Tool for LspTool {
                     .collect();
                 lines.sort();
                 lines.dedup();
-                Ok(ToolOutput::new(lines.join("\n")))
+                Ok(ToolOutput::new(format!("{}{note}", lines.join("\n"))))
             }
             Action::Definition => {
                 let (line, column) = resolve_position(&path, params.line, params.character, params.symbol.as_deref())?;
                 let locations = client.definition(&path, line, column, timeout).await?;
                 if locations.is_empty() {
-                    return Ok(ToolOutput::new("No definition found."));
+                    return Ok(ToolOutput::new(format!("No definition found.{partial}")));
                 }
-                Ok(ToolOutput::new(render_locations(&locations, &base)))
+                Ok(ToolOutput::new(render_locations(&locations, &base) + partial))
             }
             Action::References => {
                 let (line, column) = resolve_position(&path, params.line, params.character, params.symbol.as_deref())?;
                 let locations = client.references(&path, line, column, timeout).await?;
                 if locations.is_empty() {
-                    return Ok(ToolOutput::new("No references found."));
+                    return Ok(ToolOutput::new(format!("No references found.{partial}")));
                 }
-                Ok(ToolOutput::new(render_locations(&locations, &base)))
+                Ok(ToolOutput::new(render_locations(&locations, &base) + partial))
             }
             Action::Hover => {
                 let (line, column) = resolve_position(&path, params.line, params.character, params.symbol.as_deref())?;
@@ -288,14 +311,14 @@ impl Tool for LspTool {
                         "{}:{line}:{column}\n{text}",
                         display_path(&path, &base)
                     ))),
-                    None => Ok(ToolOutput::new("No hover information.")),
+                    None => Ok(ToolOutput::new(format!("No hover information.{partial}"))),
                 }
             }
             Action::Symbols => match params.query.as_deref().filter(|query| !query.trim().is_empty()) {
                 Some(query) => {
                     let symbols = client.workspace_symbols(query, timeout).await?;
                     if symbols.is_empty() {
-                        return Ok(ToolOutput::new(format!("No symbols matching '{query}'.")));
+                        return Ok(ToolOutput::new(format!("No symbols matching '{query}'.{partial}")));
                     }
                     let mut lines: Vec<String> = symbols
                         .iter()
@@ -311,7 +334,7 @@ impl Tool for LspTool {
                         })
                         .collect();
                     lines.sort();
-                    Ok(ToolOutput::new(lines.join("\n")))
+                    Ok(ToolOutput::new(lines.join("\n") + partial))
                 }
                 None => {
                     let symbols = client.document_symbols(&path, timeout).await?;
@@ -340,7 +363,7 @@ impl Tool for LspTool {
                 let edits = edit.edit_count();
                 let files = edit.files.len();
                 let intro = format!(
-                    "Rename to '{new_name}': {edits} edit{} in {files} file{}.",
+                    "Rename to '{new_name}': {edits} edit{} in {files} file{}.{partial}",
                     if edits == 1 { "" } else { "s" },
                     if files == 1 { "" } else { "s" }
                 );
@@ -353,7 +376,7 @@ impl Tool for LspTool {
                         "{intro}\nNo changes: the edit reproduces the current content."
                     )));
                 }
-                let body = lsp_edit::commit(&ctx, &plans).await?;
+                let body = lsp_edit::commit(&ctx, Some(&path), &plans).await?;
                 Ok(lsp_edit::attach(
                     ToolOutput::new(format!("{intro}\n{body}")).with_title(file.to_string()),
                     &plans,
@@ -428,7 +451,7 @@ impl Tool for LspTool {
                         action.title
                     )));
                 }
-                let body = lsp_edit::commit(&ctx, &plans).await?;
+                let body = lsp_edit::commit(&ctx, Some(&path), &plans).await?;
                 Ok(lsp_edit::attach(
                     ToolOutput::new(format!("Applied '{}':\n{body}", action.title)).with_title(file.to_string()),
                     &plans,
@@ -496,7 +519,7 @@ fn resolve_position(
             if symbol.is_empty() {
                 bail!("Provide `character` or `symbol` to locate a position on line {line}.");
             }
-            let text = std::fs::read_to_string(path)?;
+            let text = crate::restricted_paths::read_regular_file(path)?;
             let Some(source_line) = text.lines().nth((line - 1) as usize) else {
                 bail!("Line {line} is beyond the end of {}.", path.display());
             };
@@ -515,9 +538,11 @@ fn render_locations(locations: &[horon_agent_lsp::Location], base: &Path) -> Str
         .iter()
         .map(|location| {
             let (display, text) = cache.entry(location.path.as_path()).or_insert_with(|| {
+                let readable = crate::approval_grants::restricted_path_match(&location.path, Some(base)).is_none()
+                    && std::fs::metadata(&location.path).is_ok_and(|meta| meta.is_file());
                 (
                     display_path(&location.path, base),
-                    std::fs::read_to_string(&location.path).ok(),
+                    readable.then(|| std::fs::read_to_string(&location.path).ok()).flatten(),
                 )
             });
             match text

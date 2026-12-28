@@ -5,13 +5,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::{Action, App, Message};
 use crate::commands::Invocation;
+use crate::i18n::{self, NoticeKey, ScreenKey, UiKey};
 use crate::overlays::picker::{Kind, Outcome, Picker, Row};
-
-/// The title the queue list is drawn with.
-const QUEUE_TITLE: &str = "Queued messages";
-
-/// What the queue list says when it holds nothing.
-const QUEUE_EMPTY: &str = "no messages are waiting for the turn to end";
 
 impl App {
     /// A message the bridge could not deliver.
@@ -39,7 +34,8 @@ impl App {
         if lost {
             self.lose_connection();
         }
-        self.warn(message);
+        let localized = crate::i18n::command_failure(self.language, message).into_owned();
+        self.warn(localized);
     }
 
     /// The line to retract or keep for a refused send, consuming the slot.
@@ -126,11 +122,13 @@ impl App {
     /// a decision are not waiting for this turn, and editing them would break
     /// an answer the harness is still going to give.
     pub(crate) fn open_queue(&mut self) -> Option<Action> {
+        let empty = i18n::screen(self.language, ScreenKey::NoticeQueueEmpty);
         if self.queue.is_empty() {
-            self.transcript.push_notice(QUEUE_EMPTY);
+            self.transcript.push_notice(empty);
             return None;
         }
-        self.picker = Some(Picker::new(Kind::Queue, QUEUE_TITLE, self.queue_rows(), QUEUE_EMPTY));
+        let title = i18n::ui(self.language, UiKey::PickerTitleQueue);
+        self.picker = Some(Picker::new(Kind::Queue, title, self.queue_rows(), empty).with_language(self.language));
         None
     }
 
@@ -239,7 +237,7 @@ impl App {
             // The list covers the transcript, so the only way the reason can
             // be read is with the list closed; the queue itself is unchanged.
             self.picker = None;
-            self.warn("the editor already holds a draft; send or clear it before editing the queue");
+            self.warn(i18n::notice(self.language, NoticeKey::QueueEditDraftCollision));
             return;
         }
         let Some(index) = self.selected_queue_index() else {
@@ -354,7 +352,10 @@ impl App {
             )
         {
             self.keep_text(line);
-            self.warn("an attached image is sent with a message, not with a command; take it out of the command line");
+            self.warn(crate::i18n::detail(
+                self.language,
+                crate::i18n::DetailKey::ImageInCommand,
+            ));
             return None;
         }
         match resolved {
@@ -362,7 +363,14 @@ impl App {
             // A command file sends the body it expands to, while the line the
             // user typed stays in the transcript as the message they sent.
             Invocation::Expanded { display, text } => self.send_or_queue(text, Some(display)),
-            Invocation::Local { command, arguments } => self.run_local(command, &arguments),
+            Invocation::Local { command, arguments } => {
+                let before = self.transcript.items().len();
+                let action = self.run_local(command, &arguments);
+                if self.transcript.items().len() > before {
+                    self.scroll.hold_newest();
+                }
+                action
+            }
             Invocation::Server { command, arguments } => {
                 if self.disconnected {
                     self.refuse(text);
@@ -392,6 +400,7 @@ impl App {
             }
             Invocation::Error(message) => {
                 self.warn(message);
+                self.scroll.to_bottom();
                 None
             }
         }
@@ -400,14 +409,20 @@ impl App {
     /// `/retry` and `alt+r`: ask the daemon to continue its last failed run.
     pub(crate) fn retry_turn(&mut self) -> Option<Action> {
         if self.disconnected {
-            self.warn("retry: the connection to the harness is gone, so no turn can be continued");
+            self.warn(crate::i18n::detail(
+                self.language,
+                crate::i18n::DetailKey::RetryDisconnected,
+            ));
             return None;
         }
         // A retry that started a turn is already the answer to a second press:
         // the daemon refuses a continuation for a run that moved on, and asking
         // it again would only add a refusal the user already saw.
         if self.pending_turn {
-            self.warn("retry: a turn is running, so there is no failed turn to continue");
+            self.warn(crate::i18n::detail(
+                self.language,
+                crate::i18n::DetailKey::RetryTurnRunning,
+            ));
             return None;
         }
         // Retrying is an action the user took, so like a sent message it clears
@@ -430,7 +445,8 @@ impl App {
         self.pending_turn = false;
         self.transcript.discard_turn();
         self.session_status = Some("idle".to_string());
-        self.warn(message);
+        let localized = crate::i18n::command_failure(self.language, message).into_owned();
+        self.warn(localized);
     }
 
     /// Send a message now, or steer it into the running turn.
@@ -478,14 +494,15 @@ impl App {
     /// it ends, unless the user already asked for them to be delivered now.
     pub(crate) fn cancel_turn(&mut self) -> Option<Action> {
         self.turn_end.get_or_insert(crate::sdk_bridge::WithdrawPurpose::Editor);
-        self.transcript.push_notice("cancelling the turn");
+        self.transcript
+            .push_notice(i18n::screen(self.language, ScreenKey::NoticeCancellingTurn));
         Some(Action::Cancel)
     }
 
     /// Say that a message went nowhere, and put it back in front of the user.
     fn refuse(&mut self, text: &str) {
         self.keep_text(text);
-        self.warn("the harness connection is gone; the message was not sent");
+        self.warn(i18n::screen(self.language, ScreenKey::NoticeConnectionLostNotSent));
     }
 
     /// Mark a turn as running and hand the text to the bridge.

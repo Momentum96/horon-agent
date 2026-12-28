@@ -110,8 +110,13 @@ impl ToolDefinition {
         defs.iter().map(Self::prompt_chars).sum()
     }
 
+    /// Tokens the definitions put in the prompt. A deferred one adds nothing: its
+    /// schema enters the context only once the model loads it.
     pub fn aggregate_prompt_token_estimate(defs: &[ToolDefinition]) -> usize {
-        defs.iter().map(Self::prompt_token_estimate).sum()
+        defs.iter()
+            .filter(|def| !def.defer_loading)
+            .map(Self::prompt_token_estimate)
+            .sum()
     }
 }
 
@@ -739,6 +744,18 @@ pub fn sanitize_tool_id(id: &str) -> String {
     }
 }
 
+/// `name` as a provider accepts it in a replayed call: `^[a-zA-Z0-9_-]{1,128}$`.
+///
+/// A model can call a tool that does not exist by a name no provider would let
+/// anyone declare. The call is answered with an error, but it stays in the
+/// history, and one such name makes a strict provider reject every later request
+/// of the session.
+pub fn sanitize_tool_name(name: &str) -> String {
+    let mut name = sanitize_tool_id(name);
+    name.truncate(128);
+    name
+}
+
 impl ToolCall {
     /// Build the persisted [`ContentBlock::ToolUse`] for this call.
     ///
@@ -787,6 +804,15 @@ impl ToolCall {
     pub fn validation_error(&self) -> Option<String> {
         if self.name.trim().is_empty() {
             return Some("Invalid tool call: tool name must not be empty.".to_string());
+        }
+
+        // Unreadable JSON is kept as null, so null also stands for a call the
+        // provider cut off in the middle of its arguments.
+        if self.input.is_null() {
+            return Some(format!(
+                "Invalid tool call for '{}': arguments must be a JSON object, got null or text that is not complete JSON. If the call was cut off, send it again, in smaller parts when it is long.",
+                self.name
+            ));
         }
 
         if !self.input.is_object() {

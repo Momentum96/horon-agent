@@ -119,6 +119,11 @@ console.log("tokens:", turn.usage);
 await client.close();
 ```
 
+`autoApprove` allows every tool call of the turn that waits for approval, once
+each. The daemon holds a call for an answer only on a connection opened with
+`supportsPermissionRequests: true`; on any other connection it refuses the call
+at once, and there is nothing to answer.
+
 Each entry of `turn.toolCalls` has `callId`, `name`, `output`, an optional
 `error`, and an optional `verdict` (protocol 1.19): `ok`, `partial`,
 `truncated`, `withheld`, `rejected`, `failed` or `interrupted`. The daemon sends
@@ -367,7 +372,7 @@ discovery pass only.
 | `createSession(workingDirOrOptions?)`                                                                 | Create and attach, optionally overriding the full system prompt                    |
 | `attachSession(id)` / `detachSession(id)`                                                             | Subscribe / unsubscribe                                                            |
 | `sendMessage(id, content, images?)`                                                                   | Send a user message (awaits `message_accepted`)                                    |
-| `run(id, content, options?)`                                                                          | Send and collect one full turn                                                     |
+| `run(id, content, options?)`                                                                          | Send and collect one full turn; rejects if it is refused or cut off                |
 | `runStructured(id, content, options)`                                                                 | Send, validate JSON Schema output, and retry corrections                           |
 | `events(sessionId?)`                                                                                  | Async iterator over stream events                                                  |
 | `globalEvents(options?)`                                                                              | Bounded fan-in stream over all persisted and newly created sessions                |
@@ -660,12 +665,12 @@ rebuild its complete session index without keeping a separate id registry.
 
 ## Configuration
 
-| Env var                   | Effect                                                        |
-| ------------------------- | ------------------------------------------------------------- |
-| `HORON_AGENT_API_SOCKET`  | Override the API socket path                                  |
-| `HORON_AGENT_WAKE_MODE`   | Autonomous wake ownership: `internal` (default) or `external` |
-| `HORON_AGENT_RUNTIME_DIR` | Override the runtime directory                                |
-| `XDG_RUNTIME_DIR`         | Default runtime directory on Linux                            |
+| Env var                   | Effect                                                                                          |
+| ------------------------- | ----------------------------------------------------------------------------------------------- |
+| `HORON_AGENT_API_SOCKET`  | Override the API socket path                                                                    |
+| `HORON_AGENT_WAKE_MODE`   | Autonomous wake ownership: `internal` (default) or `external`                                   |
+| `HORON_AGENT_RUNTIME_DIR` | Override the runtime directory                                                                  |
+| `XDG_RUNTIME_DIR`         | Default runtime directory on Linux; unset, it is `horon-agent-<uid>` in the temporary directory |
 
 Or pass `socketPath` to `connect()`.
 

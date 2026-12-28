@@ -70,19 +70,59 @@ fn notification_channel() -> (mpsc::UnboundedSender<String>, NotificationReceive
     (tx, Arc::new(std::sync::Mutex::new(Some(rx))))
 }
 
+/// Notification that tells a server to stop working on a request nobody waits
+/// for any more.
+pub(super) const CANCELLED_NOTIFICATION: &str = "notifications/cancelled";
+
+/// Pages one list may have. The bound only stops a server that never stops
+/// handing out new cursors.
+const MAX_LIST_PAGES: usize = 1_000;
+
+/// Longest `data` of a JSON-RPC error repeated in the message.
+const MAX_ERROR_DATA_CHARS: usize = 500;
+/// How much of a server's last stderr line is repeated in an error.
+const MAX_LAST_WORDS: usize = 500;
+/// How long to wait for the stderr of a server that already exited.
+const STDERR_DRAIN: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// Clear one list cache so the next read refetches it.
-fn invalidate_list<T>(cache: &std::sync::RwLock<Option<Vec<T>>>) {
+pub(super) fn invalidate_list<T>(cache: &std::sync::RwLock<Option<Vec<T>>>) {
     *cache.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
 }
 
-/// Removes waiters on timeout, send failure and cancellation of the caller.
+/// Removes waiters on timeout, send failure and cancellation of the caller, and
+/// tells the server when it was still working on the request.
 struct PendingRequest {
     id: u64,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<JsonRpcResponse>>>>,
+    /// Where to send the cancellation while the server may still be working:
+    /// from the moment the request was queued until its reply arrived.
+    cancel: Option<mpsc::Sender<String>>,
+}
+
+impl PendingRequest {
+    /// Without this a stopped or timed-out call keeps running in the server.
+    /// A full queue drops the notice, which the protocol allows: it is advice.
+    fn notify_cancelled(&self) {
+        let Some(writer) = &self.cancel else { return };
+        let notice = JsonRpcNotification::new(
+            CANCELLED_NOTIFICATION,
+            Some(serde_json::json!({ "requestId": self.id, "reason": "The client stopped waiting" })),
+        );
+        match serde_json::to_string(&notice) {
+            Ok(notice) => {
+                if writer.try_send(notice + "\n").is_err() {
+                    crate::logging::debug("MCP: could not queue a cancellation notice");
+                }
+            }
+            Err(error) => crate::logging::debug(&format!("MCP: could not write a cancellation notice: {error}")),
+        }
+    }
 }
 
 impl Drop for PendingRequest {
     fn drop(&mut self) {
+        self.notify_cancelled();
         if let Ok(mut pending) = self.pending.try_lock() {
             pending.remove(&self.id);
         } else if let Ok(runtime) = tokio::runtime::Handle::try_current() {
@@ -196,26 +236,62 @@ impl McpHandle {
             }
             pending.insert(id, tx);
         }
-        let _cleanup = PendingRequest {
+        let mut waiter = PendingRequest {
             id,
             pending: Arc::clone(&self.pending),
+            cancel: None,
         };
         // Include channel backpressure in the deadline, not just the reply.
         let response = tokio::time::timeout(self.request_timeout, async {
             self.writer_tx.send(msg).await.context("Failed to send request")?;
-            rx.await.with_context(|| format!("MCP server '{}' exited (connection closed)", self.name))
+            // `initialize` is the one request a client must not cancel.
+            if method != "initialize" {
+                waiter.cancel = Some(self.writer_tx.clone());
+            }
+            // Worded apart from the refusal above: the server has the request
+            // and may have run it, so this failure must not read as one that is
+            // safe to send again.
+            rx.await
+                .map_err(|_| anyhow::anyhow!("MCP server '{}' exited before it answered", self.name))
         })
         .await
         .with_context(|| format!(
             "Request timeout after {}s (raise `timeout_secs` for MCP server '{}' if its tools legitimately run longer)",
             self.request_timeout.as_secs(), self.name
-        ))??;
+        ))?;
+        waiter.cancel = None;
+        let response = response?;
 
         if let Some(err) = &response.error {
-            anyhow::bail!("MCP error {}: {}", err.code, err.message);
+            anyhow::bail!("{}", describe_rpc_error(err));
         }
 
         Ok(response)
+    }
+
+    /// Fetch every page of one list.
+    async fn list_all<P: ListPage>(&self, method: &str) -> Result<Vec<P::Item>> {
+        let mut items = Vec::new();
+        let mut cursors = std::collections::HashSet::new();
+        let mut params = None;
+        loop {
+            let response = self.request(method, params).await?;
+            let result = response.result.with_context(|| format!("No result from {method}"))?;
+            let (page, next) = serde_json::from_value::<P>(result)?.into_parts();
+            items.extend(page);
+            let Some(cursor) = next.filter(|cursor| !cursor.is_empty()) else {
+                return Ok(items);
+            };
+            if cursors.len() + 1 >= MAX_LIST_PAGES || !cursors.insert(cursor.clone()) {
+                crate::logging::warn(&format!(
+                    "MCP [{}]: {method} keeps returning cursors; using the {} entries read so far",
+                    self.name,
+                    items.len()
+                ));
+                return Ok(items);
+            }
+            params = Some(serde_json::json!({ "cursor": cursor }));
+        }
     }
 
     /// Call a tool
@@ -276,13 +352,13 @@ impl McpHandle {
 
     /// Refresh the list of available tools
     pub async fn refresh_tools(&self) -> Result<()> {
-        let response = self.request("tools/list", None).await?;
-
-        if let Some(result) = response.result {
-            let tools_result: ToolsListResult = serde_json::from_value(result)?;
-            *self.tools.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = tools_result.tools;
-        }
-
+        let mut tools = self.list_all::<ToolsListResult>("tools/list").await?;
+        // A second entry under one name can't be called apart from the first,
+        // and would only cost both of them that name.
+        let mut names = std::collections::HashSet::new();
+        tools.retain(|tool| names.insert(tool.name.clone()));
+        super::tool::sanitize_tools(&mut tools);
+        *self.tools.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = tools;
         Ok(())
     }
 
@@ -322,10 +398,8 @@ impl McpHandle {
     /// Fetch the resource list and replace the cache.
     pub async fn refresh_resources(&self) -> Result<Vec<McpResourceDef>> {
         self.require_capability(self.supports_resources(), "resources")?;
-        let response = self.request("resources/list", None).await?;
-        let result = response.result.context("No result from resources/list")?;
-        let parsed: ResourcesListResult = serde_json::from_value(result)?;
-        let resources = parsed.resources;
+        let mut resources = self.list_all::<ResourcesListResult>("resources/list").await?;
+        super::tool::sanitize_resources(&mut resources);
         *self.resources.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(resources.clone());
         Ok(resources)
     }
@@ -356,10 +430,8 @@ impl McpHandle {
     /// Fetch the prompt list and replace the cache.
     pub async fn refresh_prompts(&self) -> Result<Vec<McpPromptDef>> {
         self.require_capability(self.supports_prompts(), "prompts")?;
-        let response = self.request("prompts/list", None).await?;
-        let result = response.result.context("No result from prompts/list")?;
-        let parsed: PromptsListResult = serde_json::from_value(result)?;
-        let prompts = parsed.prompts;
+        let mut prompts = self.list_all::<PromptsListResult>("prompts/list").await?;
+        super::tool::sanitize_prompts(&mut prompts);
         *self.prompts.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(prompts.clone());
         Ok(prompts)
     }
@@ -394,6 +466,29 @@ impl McpHandle {
         }
         anyhow::bail!("{}", unsupported_capability_message(capability, &self.name))
     }
+}
+
+/// A server's error as one line. `data` is where most servers say which argument
+/// was wrong, so it is part of the message.
+fn describe_rpc_error(error: &JsonRpcError) -> String {
+    let clean_message = crate::message::strip_ansi_escape_sequences(&error.message);
+    let mut line = format!("MCP error {}: {}", error.code, clean_message);
+    let raw_data = match &error.data {
+        None | Some(Value::Null) => return line,
+        Some(Value::String(text)) => text.clone(),
+        Some(data) => data.to_string(),
+    };
+    let data = crate::message::strip_ansi_escape_sequences(&raw_data);
+    if data.is_empty() || clean_message.contains(&data) {
+        return line;
+    }
+    line.push_str(" (");
+    line.extend(data.chars().take(MAX_ERROR_DATA_CHARS));
+    if data.chars().nth(MAX_ERROR_DATA_CHARS).is_some() {
+        line.push('…');
+    }
+    line.push(')');
+    line
 }
 
 /// The message a caller gets for a capability the server never advertised, used
@@ -577,17 +672,22 @@ impl McpClient {
     ) -> Result<Self> {
         // Spawn stderr reader
         let server_name = name.clone();
-        tokio::spawn(async move {
+        let last_words = Arc::new(std::sync::Mutex::new(String::new()));
+        let heard = Arc::clone(&last_words);
+        let mut stderr_reader = tokio::spawn(async move {
             let mut reader = BufReader::new(stderr);
-            let mut line = String::new();
+            let mut buf = Vec::new();
             loop {
-                line.clear();
-                match reader.read_line(&mut line).await {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf).await {
                     Ok(0) => break,
                     Ok(_) => {
-                        let trimmed = line.trim();
-                        if !trimmed.is_empty() {
-                            crate::logging::warn(&format!("MCP [{}] stderr: {}", server_name, trimmed));
+                        let lossy = String::from_utf8_lossy(&buf);
+                        let clean = crate::message::strip_ansi_escape_sequences(lossy.trim());
+                        if !clean.is_empty() {
+                            crate::logging::warn(&format!("MCP [{}] stderr: {}", server_name, clean));
+                            let line = horon_agent_core::util::truncate_str(&clean, MAX_LAST_WORDS);
+                            *heard.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = line.to_string();
                         }
                     }
                     Err(_) => break,
@@ -628,73 +728,86 @@ impl McpClient {
         let reader_replies = writer_tx.clone();
         let reader_roots = roots.clone();
         tokio::spawn(async move {
-            let mut line = String::new();
+            let mut buf = Vec::new();
             let mut closed_reply_logged = false;
             loop {
-                line.clear();
-                match reader.read_line(&mut line).await {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf).await {
                     Ok(0) => {
                         crate::logging::debug(&format!("MCP [{}]: stdout EOF", reader_name));
                         break;
                     }
-                    Ok(_) => match serde_json::from_str::<Value>(&line) {
-                        Ok(Value::Object(object)) => {
-                            if let Some(method) = object.get("method").and_then(Value::as_str) {
-                                // A frame with `method` and an `id` is a
-                                // server-initiated request: it keeps waiting
-                                // until an answer arrives, which is
-                                // indistinguishable from a hang. Answer every
-                                // one of them; only `ping` and (when declared)
-                                // `roots/list` are served.
-                                match object.get("id") {
-                                    Some(id) if !id.is_null() => {
-                                        let reply = server_request_reply(method, id, reader_roots.as_deref());
-                                        send_server_reply(
-                                            &reader_replies,
-                                            &reader_name,
-                                            method,
-                                            reply,
-                                            &mut closed_reply_logged,
-                                        );
-                                    }
-                                    _ => {
-                                        // The list caches are invalidated in the
-                                        // reader, before the notification reaches
-                                        // the watcher: a frame that follows this one
-                                        // must already see the stale cache cleared.
-                                        if method == RESOURCES_LIST_CHANGED_NOTIFICATION {
-                                            invalidate_list(&reader_resources);
-                                        } else if method == PROMPTS_LIST_CHANGED_NOTIFICATION {
-                                            invalidate_list(&reader_prompts);
+                    Ok(_) => {
+                        let Ok(line) = std::str::from_utf8(&buf) else {
+                            crate::logging::debug(&format!(
+                                "MCP [{}] non-UTF-8 stdout output ({} bytes); skipping",
+                                reader_name,
+                                buf.len()
+                            ));
+                            continue;
+                        };
+                        match serde_json::from_str::<Value>(line) {
+                            Ok(Value::Object(object)) => {
+                                if let Some(method) = object.get("method").and_then(Value::as_str) {
+                                    // A frame with `method` and an `id` is a
+                                    // server-initiated request: it keeps waiting
+                                    // until an answer arrives, which is
+                                    // indistinguishable from a hang. Answer every
+                                    // one of them; only `ping` and (when declared)
+                                    // `roots/list` are served.
+                                    match object.get("id") {
+                                        Some(id) if !id.is_null() => {
+                                            let reply = server_request_reply(method, id, reader_roots.as_deref());
+                                            send_server_reply(
+                                                &reader_replies,
+                                                &reader_name,
+                                                method,
+                                                reply,
+                                                &mut closed_reply_logged,
+                                            );
                                         }
-                                        let _ = reader_notifications.send(method.to_string());
-                                    }
-                                }
-                                continue;
-                            }
-                            let response = serde_json::from_value::<JsonRpcResponse>(Value::Object(object));
-                            match response {
-                                Ok(response) => {
-                                    if let Some(id) = response.id {
-                                        let mut pending = pending_clone.lock().await;
-                                        if let Some(tx) = pending.remove(&id) {
-                                            let _ = tx.send(response);
+                                        _ => {
+                                            // The list caches are invalidated in the
+                                            // reader, before the notification reaches
+                                            // the watcher: a frame that follows this one
+                                            // must already see the stale cache cleared.
+                                            if method == RESOURCES_LIST_CHANGED_NOTIFICATION {
+                                                invalidate_list(&reader_resources);
+                                            } else if method == PROMPTS_LIST_CHANGED_NOTIFICATION {
+                                                invalidate_list(&reader_prompts);
+                                            }
+                                            let _ = reader_notifications.send(method.to_string());
                                         }
                                     }
+                                    continue;
                                 }
-                                Err(err) => crate::logging::debug(&format!(
-                                    "MCP [{}]: unparseable response: {}",
-                                    reader_name, err
-                                )),
+                                let response = serde_json::from_value::<JsonRpcResponse>(Value::Object(object));
+                                match response {
+                                    Ok(response) => {
+                                        if let Some(id) = response.id {
+                                            let mut pending = pending_clone.lock().await;
+                                            if let Some(tx) = pending.remove(&id) {
+                                                let _ = tx.send(response);
+                                            }
+                                        }
+                                    }
+                                    Err(err) => crate::logging::debug(&format!(
+                                        "MCP [{}]: unparseable response: {}",
+                                        reader_name, err
+                                    )),
+                                }
+                            }
+                            _ => {
+                                let trimmed = line.trim();
+                                if !trimmed.is_empty() {
+                                    crate::logging::debug(&format!(
+                                        "MCP [{}] non-JSON output: {}",
+                                        reader_name, trimmed
+                                    ));
+                                }
                             }
                         }
-                        _ => {
-                            let trimmed = line.trim();
-                            if !trimmed.is_empty() {
-                                crate::logging::debug(&format!("MCP [{}] non-JSON output: {}", reader_name, trimmed));
-                            }
-                        }
-                    },
+                    }
                     Err(e) => {
                         crate::logging::warn(&format!("MCP [{}] read error: {}", reader_name, e));
                         break;
@@ -710,21 +823,17 @@ impl McpClient {
             let _ = reader_notifications.send(TRANSPORT_CLOSED_NOTIFICATION.to_string());
         });
 
-        let handle = McpHandle {
-            name: name.clone(),
-            request_id: Arc::new(AtomicU64::new(1)),
+        let handle = Self::new_handle(
+            &name,
+            config,
             pending,
             closed,
             writer_tx,
-            server_info: Arc::new(std::sync::RwLock::new(None)),
-            capabilities: Arc::new(std::sync::RwLock::new(ServerCapabilities::default())),
-            tools: Arc::new(std::sync::RwLock::new(Vec::new())),
             resources,
             prompts,
-            request_timeout: request_timeout_for(config),
             notifications,
             notifications_rx,
-        };
+        );
 
         let mut client = Self {
             handle,
@@ -732,10 +841,24 @@ impl McpClient {
             resources: None,
         };
 
-        client
-            .initialize(roots.as_deref())
-            .await
-            .with_context(|| format!("MCP server '{}' failed to initialize", name))?;
+        if let Err(error) = client.initialize(roots.as_deref()).await {
+            // A server that can't start says why on stderr, and its exit closes
+            // that pipe, so the reader is about to be done.
+            if client.handle.is_closed() {
+                let drained = tokio::time::timeout(STDERR_DRAIN, &mut stderr_reader).await;
+                crate::logging::debug(&format!("MCP [{name}]: stderr read to its end: {}", drained.is_ok()));
+            }
+            let said = last_words
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            let failed = format!("MCP server '{name}' failed to initialize");
+            return Err(error.context(if said.is_empty() {
+                failed
+            } else {
+                format!("{failed}; it last wrote: {said}")
+            }));
+        }
 
         client
             .handle
@@ -752,12 +875,15 @@ impl McpClient {
         Ok(client)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_handle(
         name: &str,
         config: &McpServerConfig,
         pending: Arc<Mutex<HashMap<u64, oneshot::Sender<JsonRpcResponse>>>>,
         closed: Arc<AtomicBool>,
         writer_tx: mpsc::Sender<String>,
+        resources: Arc<std::sync::RwLock<Option<Vec<McpResourceDef>>>>,
+        prompts: Arc<std::sync::RwLock<Option<Vec<McpPromptDef>>>>,
         notifications: mpsc::UnboundedSender<String>,
         notifications_rx: NotificationReceiver,
     ) -> McpHandle {
@@ -770,8 +896,8 @@ impl McpClient {
             server_info: Arc::new(std::sync::RwLock::new(None)),
             capabilities: Arc::new(std::sync::RwLock::new(ServerCapabilities::default())),
             tools: Arc::new(std::sync::RwLock::new(Vec::new())),
-            resources: Arc::new(std::sync::RwLock::new(None)),
-            prompts: Arc::new(std::sync::RwLock::new(None)),
+            resources,
+            prompts,
             request_timeout: request_timeout_for(config),
             notifications,
             notifications_rx,
@@ -835,6 +961,8 @@ impl McpClient {
         let closed = Arc::new(AtomicBool::new(false));
         let (writer_tx, writer_rx) = mpsc::channel::<String>(32);
         let (notifications, notifications_rx) = notification_channel();
+        let resources: Arc<std::sync::RwLock<Option<Vec<McpResourceDef>>>> = Arc::new(std::sync::RwLock::new(None));
+        let prompts: Arc<std::sync::RwLock<Option<Vec<McpPromptDef>>>> = Arc::new(std::sync::RwLock::new(None));
         let connection = super::remote::start(
             name,
             config,
@@ -844,6 +972,8 @@ impl McpClient {
                 pending: Arc::clone(&pending),
                 closed: Arc::clone(&closed),
                 notifications: notifications.clone(),
+                resources: Arc::clone(&resources),
+                prompts: Arc::clone(&prompts),
                 roots: roots.clone(),
             },
         )
@@ -856,6 +986,8 @@ impl McpClient {
             pending,
             closed,
             writer_tx,
+            resources,
+            prompts,
             notifications,
             notifications_rx,
         );
@@ -983,18 +1115,18 @@ impl McpClient {
     pub async fn shutdown(&mut self) {
         match &mut self.backend {
             Backend::Stdio(child) => {
-                let _ = self
-                    .handle
-                    .writer_tx
-                    .send("{\"jsonrpc\":\"2.0\",\"method\":\"shutdown\"}\n".to_string())
-                    .await;
-
+                // Non-blocking: a wedged child's full stdin queue must not stall reload.
+                let msg = "{\"jsonrpc\":\"2.0\",\"method\":\"shutdown\"}\n".to_string();
+                drop(self.handle.writer_tx.try_send(msg));
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-
                 child.stop();
             }
             Backend::Remote(connection) => connection.shutdown().await,
         }
+        let mut pending = self.handle.pending.lock().await;
+        self.handle.closed.store(true, Ordering::SeqCst);
+        pending.clear();
+        drop(pending);
         self.resources = None;
     }
 
@@ -1062,23 +1194,5 @@ impl Drop for McpClient {
 }
 
 #[cfg(all(test, unix))]
-mod tests {
-    use super::is_sensitive_inherited_env_key;
-
-    #[test]
-    fn inherited_mcp_env_scrubs_provider_credentials() {
-        for key in [
-            "ANTHROPIC_API_KEY",
-            "openai_api_key",
-            "CURSOR_ACCESS_TOKEN",
-            "AWS_SECRET_ACCESS_KEY",
-            "AWS_SESSION_TOKEN",
-            "GOOGLE_APPLICATION_CREDENTIALS",
-        ] {
-            assert!(is_sensitive_inherited_env_key(key), "must scrub {key}");
-        }
-        for key in ["PATH", "HOME", "RUST_LOG", "HORON_AGENT_OPENROUTER_API_KEY_NAME"] {
-            assert!(!is_sensitive_inherited_env_key(key), "must preserve {key}");
-        }
-    }
-}
+#[path = "client_tests.rs"]
+mod tests;

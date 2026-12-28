@@ -3,7 +3,7 @@ use crate::server::reload_recovery::ReloadContext;
 use crate::server::reload_recovery::ReloadRecoveryRole;
 use crate::server::{SwarmEvent, SwarmEventType, SwarmMember};
 use horon_agent_agent_runtime::InterruptSignal;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -175,7 +175,11 @@ pub(super) async fn await_reload_signal(
             // Running until the next process's orphan sweep. Aborting here kills
             // the children and persists a deterministic Failed(interrupted by
             // reload) status the agent sees immediately after reload.
-            let aborted = crate::background::global().abort_live_tasks_for_reload().await;
+            let aborted = crate::background::global()
+                .stop_live_tasks(
+                    "Interrupted by server reload: the owning server process was replaced before the task finished",
+                )
+                .await;
             if aborted > 0 {
                 crate::logging::info(&format!(
                     "Server: finalized {} in-process background task(s) before reload exec",
@@ -284,6 +288,7 @@ async fn persist_reload_recovery_intents(
             .collect()
     };
 
+    let running: HashSet<String> = candidates.iter().map(|(session_id, _)| session_id.clone()).collect();
     if let Some(triggering_session) = triggering_session
         && !candidates
             .iter()
@@ -301,7 +306,7 @@ async fn persist_reload_recovery_intents(
         let Some(directive) = ReloadContext::recovery_directive_for_session(
             &session_id,
             reload_ctx.as_ref(),
-            is_headless || !is_triggering,
+            running.contains(&session_id),
             None,
         ) else {
             super::reload_trace::record_value(

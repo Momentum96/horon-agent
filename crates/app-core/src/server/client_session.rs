@@ -59,11 +59,11 @@ pub(super) fn restored_session_was_interrupted(
     previous_status: &crate::session::SessionStatus,
     agent: &Agent,
 ) -> bool {
-    let last_is_user = agent
-        .last_message_role()
-        .as_ref()
-        .map(|role| *role == crate::message::Role::User)
-        .unwrap_or(false);
+    let last_message = agent.messages().last().and_then(|message| message.timestamp);
+    if super::reload_recovery::was_stopped(session_id, last_message) {
+        return false;
+    }
+    let last_is_user = agent.last_message_role() == Some(crate::message::Role::User);
     let last_is_reload_interrupted = session_was_interrupted_by_reload(agent);
     let closed_pending_user_during_reload = matches!(previous_status, crate::session::SessionStatus::Closed)
         && last_is_user
@@ -134,8 +134,6 @@ pub(super) async fn handle_clear_session(
     client_session_id: &mut String,
     client_connection_id: &str,
     agent: &Arc<Mutex<Agent>>,
-    provider: &Arc<dyn Provider>,
-    registry: &Registry,
     sessions: &SessionAgents,
     shutdown_signals: &Arc<RwLock<HashMap<String, InterruptSignal>>>,
     soft_interrupt_queues: &SessionInterruptQueues,
@@ -175,15 +173,13 @@ pub(super) async fn handle_clear_session(
         }
     };
     let new_id = old_session_id.clone();
-    // These remain in the existing handler signature for caller compatibility.
-    let _ = (provider, registry);
     crate::runtime_memory_log::emit_event(
         crate::runtime_memory_log::RuntimeMemoryLogEvent::new("session_cleared", "session_reset_branch")
             .with_session_id(new_id.clone())
             .force_attribution(),
     );
     remove_session_interrupt_queue(soft_interrupt_queues, client_session_id).await;
-    {
+    let cleared = {
         let agent_guard = agent.lock().await;
         register_session_interrupt_queue(soft_interrupt_queues, &new_id, agent_guard.soft_interrupt_queue()).await;
 
@@ -193,8 +189,10 @@ pub(super) async fn handle_clear_session(
         drop(signals);
         remove_background_tool_signal(client_session_id);
         register_background_tool_signal(&new_id, agent_guard.background_tool_signal());
-    }
+        agent_guard.live_history_snapshot_event()
+    };
 
+    let peers = super::peers::Peers::of(swarm_members, client_session_id, client_connection_id).await;
     // `/clear` creates a fresh branch. Do not retain the old branch's
     // swarm membership or plan participation:
     // doing so lets a subsequent plan snapshot repopulate the cleared UI.
@@ -232,6 +230,8 @@ pub(super) async fn handle_clear_session(
         swarm_event_tx,
     )
     .await;
+    peers.reattach(swarm_members, &new_id).await;
+    peers.tell(&cleared);
     update_member_status(
         &new_id,
         "ready",
@@ -473,7 +473,8 @@ pub(super) async fn apply_or_defer_desktop_response_capability(
 pub(super) async fn handle_subscribe(
     id: u64,
     subscribe_working_dir: Option<String>,
-    register_mcp_tools: bool,
+    // Whether no resume went before, which registers the tools and answers `id`.
+    first_attach: bool,
     client_session_id: &str,
     client_connection_id: &str,
     friendly_name: &Option<String>,
@@ -499,7 +500,7 @@ pub(super) async fn handle_subscribe(
             ("session_id", client_session_id.to_string()),
             ("client_connection_id", client_connection_id.to_string()),
             ("working_dir_set", subscribe_working_dir.is_some().to_string()),
-            ("register_mcp_tools", register_mcp_tools.to_string()),
+            ("register_mcp_tools", first_attach.to_string()),
             ("swarm_enabled", swarm_enabled.to_string()),
         ],
     );
@@ -661,7 +662,7 @@ pub(super) async fn handle_subscribe(
         }
     }
 
-    let mcp_register_ms = if register_mcp_tools {
+    let mcp_register_ms = if first_attach {
         let mcp_register_start = Instant::now();
         // Resolve project-local MCP config against the session working dir,
         // not the server process cwd (issue #420). Prefer the subscribe
@@ -761,7 +762,9 @@ pub(super) async fn handle_subscribe(
     let _ = client_event_tx.send(ServerEvent::SessionId {
         session_id: client_session_id.to_string(),
     });
-    let _ = client_event_tx.send(ServerEvent::Done { id });
+    if first_attach {
+        let _ = client_event_tx.send(ServerEvent::Done { id });
+    }
     prewarm_idle_agent(agent);
 }
 
@@ -1412,13 +1415,8 @@ pub(super) async fn handle_resume_session(
             }
         }
 
-        register_session_event_sender(
-            swarm_members,
-            &session_id,
-            client_connection_id,
-            client_event_tx.clone(),
-        )
-        .await;
+        // The history goes straight to the socket, so live events wait for it.
+        let live_events = super::live_response::hold(swarm_members, &session_id, client_connection_id).await;
 
         *client_session_id = session_id.clone();
 
@@ -1439,6 +1437,7 @@ pub(super) async fn handle_resume_session(
             ids,
         )
         .await?;
+        live_events.release(client_event_tx).await;
         let history_ms = history_start.elapsed().as_millis();
         let to_history_ms = resume_start.elapsed().as_millis();
         // A restore may still owe its own commit while this connection attaches to

@@ -182,6 +182,11 @@ impl CompletionRequest {
 /// subset before it is returned.
 pub async fn complete(request: CompletionRequest) -> Result<String> {
     let sidecar = sidecar_for_current_session()?;
+    complete_with_sidecar(&sidecar, request).await
+}
+
+/// Run one auxiliary completion against a pre-built [`Sidecar`].
+pub async fn complete_with_sidecar(sidecar: &Sidecar, request: CompletionRequest) -> Result<String> {
     let text = sidecar
         .complete(request.system_or_default(), request.prompt())
         .await
@@ -191,13 +196,25 @@ pub async fn complete(request: CompletionRequest) -> Result<String> {
         return Ok(text);
     };
 
-    let value: Value = match serde_json::from_str(text.trim()) {
-        Ok(value) => value,
-        Err(error) => {
-            return Err(schema_error(format!(
-                "the response is not JSON, so it cannot satisfy the schema ({error})"
-            )));
-        }
+    json_answer(schema, text)
+}
+
+/// The JSON of an answer that has to satisfy `schema`, without the code fence or
+/// the sentence that many models put around it.
+fn json_answer(schema: &Value, text: String) -> Result<String> {
+    let (value, text) = match serde_json::from_str::<Value>(text.trim()) {
+        Ok(value) => (value, text),
+        Err(error) => match crate::memory_backends::llm::extract_json_value(&text) {
+            Ok(value) => {
+                let text = value.to_string();
+                (value, text)
+            }
+            Err(_) => {
+                return Err(schema_error(format!(
+                    "the response is not JSON, so it cannot satisfy the schema ({error})"
+                )));
+            }
+        },
     };
     validate(schema, &value)?;
     Ok(text)
@@ -309,4 +326,26 @@ fn input_error(message: impl std::fmt::Display) -> anyhow::Error {
 
 fn schema_error(message: impl std::fmt::Display) -> anyhow::Error {
     anyhow::anyhow!("{AUX_COMPLETION_SCHEMA}: {message}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::json_answer;
+    use serde_json::json;
+
+    /// Many models fence JSON or open with a sentence, whatever they are told.
+    #[test]
+    fn an_answer_with_a_schema_is_read_through_a_fence_and_checked() {
+        let schema = json!({"type": "object", "required": ["n"], "properties": {"n": {"type": "integer"}}});
+        for answer in ["{\"n\": 1}", "```json\n{\"n\": 1}\n```", "Here it is:\n{\"n\": 1}"] {
+            let json = json_answer(&schema, answer.to_string()).expect(answer);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&json).ok(),
+                Some(json!({"n": 1}))
+            );
+        }
+        for refused in ["no JSON here", "```json\n{\"n\": \"1\"}\n```", "{\"m\": 1}"] {
+            assert!(json_answer(&schema, refused.to_string()).is_err(), "{refused}");
+        }
+    }
 }

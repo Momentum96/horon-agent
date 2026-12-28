@@ -79,7 +79,11 @@ where
     if let Err(error) = crossterm::execute!(output, crossterm::terminal::EnterAlternateScreen) {
         note(format!("cannot enter the alternate screen again: {error}"));
     }
-    if let Err(error) = terminal.clear() {
+    // A resize to the size it has clears the screen as `Terminal::clear` does,
+    // without asking the terminal where its cursor is: the wake-up that stopped
+    // `terminal_input`'s reader would end that question unanswered.
+    let area = terminal.get_frame().area();
+    if let Err(error) = terminal.resize(area) {
         note(format!("cannot clear the screen: {error}"));
     }
     match failure {
@@ -125,7 +129,7 @@ pub(crate) fn guard_signals(_pop_title: bool) -> std::io::Result<()> {
 
 /// Draw the connection-failure banner once, when there is a terminal to draw it
 /// on, then restore it.
-pub(crate) fn show_failure(message: &str) {
+pub(crate) fn show_failure(message: &str, language: horon_agent_tool_types::Language) {
     use std::io::IsTerminal as _;
 
     eprintln!("horon-tui: {message}");
@@ -133,6 +137,8 @@ pub(crate) fn show_failure(message: &str) {
         return;
     }
     let mut app = App::failure(message);
+    app.language = language;
+    app.commands.set_language(language);
     match ratatui::try_init() {
         Ok(mut terminal) => {
             let failure = draw(&mut terminal, &mut app).err();

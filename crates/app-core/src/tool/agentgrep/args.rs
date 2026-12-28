@@ -2,22 +2,6 @@ use super::*;
 
 pub(super) const MAX_GREP_CONTEXT_LINES: usize = 20;
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-pub(super) struct GrepContext {
-    pub before: usize,
-    pub after: usize,
-}
-
-impl GrepContext {
-    pub fn bounded(&self) -> (usize, usize) {
-        (
-            self.before.min(MAX_GREP_CONTEXT_LINES),
-            self.after.min(MAX_GREP_CONTEXT_LINES),
-        )
-    }
-}
-
 struct ResolvedSearchScope {
     root: Option<String>,
     /// The file to search when the request names one instead of a folder.
@@ -270,6 +254,9 @@ pub(super) fn build_grep_args(params: &AgentGrepInput, ctx: &ToolContext) -> Res
         .query
         .clone()
         .ok_or_else(|| anyhow::anyhow!("agentgrep grep requires 'query'"))?;
+    if query.is_empty() {
+        anyhow::bail!("agentgrep grep requires a non-empty 'query'");
+    }
     let scope = resolved_search_scope(
         ctx,
         params.path.as_deref(),
@@ -312,7 +299,7 @@ pub(super) fn build_find_args(params: &AgentGrepInput, ctx: &ToolContext) -> Res
         file_type: params.file_type.clone(),
         paths_only: params.paths_only.unwrap_or(false),
         debug_score: params.debug_score.unwrap_or(false),
-        max_files: params.max_files.unwrap_or(10),
+        max_files: params.max_files.unwrap_or(10).max(1),
         hidden: params.hidden.unwrap_or(false),
         no_ignore: params.no_ignore.unwrap_or(false),
         path: scope.root,
@@ -342,7 +329,14 @@ pub(super) fn build_outline_args(
         }
     }
 
-    let file = outline_file_arg(params)?;
+    let mut file = outline_file_arg(params)?;
+    // Results name files from the workspace, so `file` may already hold `path`.
+    if let Some(path) = params.path.as_deref()
+        && !resolve_path_arg(ctx, path).join(&file).exists()
+        && resolve_path_arg(ctx, &file).is_file()
+    {
+        file = resolve_path_arg(ctx, &file).display().to_string();
+    }
     Ok(OutlineArgs {
         file,
         max_items: None,
@@ -372,8 +366,8 @@ pub(super) fn build_smart_args_and_query(
 
     let args = SmartArgs {
         terms,
-        max_files: params.max_files.unwrap_or(5),
-        max_regions: params.max_regions.unwrap_or(6),
+        max_files: params.max_files.unwrap_or(5).max(1),
+        max_regions: params.max_regions.unwrap_or(6).max(1),
         full_region: parse_full_region_mode(params.full_region.as_deref())?,
         debug_plan: params.debug_plan.unwrap_or(false),
         debug_score: params.debug_score.unwrap_or(false),
@@ -442,7 +436,7 @@ fn resolved_root_string(ctx: &ToolContext, path: Option<&str>) -> Option<String>
 }
 
 pub(super) fn resolve_search_root(ctx: &ToolContext, path: Option<&str>) -> Result<PathBuf> {
-    path.map(PathBuf::from)
+    path.map(|path| resolve_path_arg(ctx, path))
         .or_else(|| ctx.working_dir.clone())
         .ok_or_else(|| anyhow::anyhow!("agentgrep requires a session working directory"))
 }

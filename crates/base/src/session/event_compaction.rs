@@ -70,6 +70,17 @@ pub(super) fn stored_compaction(
 
 impl Session {
     pub(super) fn restore_event_compaction(&mut self, payload: &store::CompactedPayload, counts: (usize, usize)) {
+        // A summary that covers more than the recorded event is the newer one. The
+        // store keeps the latest user message in the active context, so a boundary
+        // inside a running turn exists only beside the events.
+        if let Some(saved) = self
+            .compaction
+            .as_mut()
+            .filter(|saved| saved.has_summary() && (counts.0 + 1..=counts.1).contains(&saved.compacted_count))
+        {
+            saved.original_turn_count = counts.1;
+            return;
+        }
         let mut projected = stored_compaction(payload, counts.0, counts.1);
         // The compacted event carries the summary, not the local recovery
         // refusal, so the marker recorded beside it must survive the projection.
@@ -208,6 +219,15 @@ impl Session {
         };
         let covered_position = chain.iter().position(|id| id == &covered).context("coverage missing")?;
         let prior = projection.compaction().map(|(id, _)| id.clone());
+        let source_prefix_digest = match graph.prefix_digest(&parent.event_id, &covered, prior.as_ref()) {
+            Ok(digest) => digest,
+            // A second summary of the same messages covers nothing new.
+            Err(error) if error.code == store::StoreErrorCode::InvalidBoundary => {
+                self.warn_unrecorded_boundary(&error);
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
         // Usage and restoration are per-run state, not settings; leaving them
         // out keeps the digest stable when the same summary is republished.
         let digest_state = StoredCompactionState {
@@ -230,7 +250,7 @@ impl Session {
             summary_text: state.summary_text.clone(),
             source_head_id: Some(parent.event_id.clone()),
             covered_through_event_id: covered.clone(),
-            source_prefix_digest: graph.prefix_digest(&parent.event_id, &covered, prior.as_ref())?,
+            source_prefix_digest,
             first_kept_event_id: chain.get(covered_position + 1).cloned(),
             prior_compaction_id: prior,
             provider: provider.clone(),
@@ -306,16 +326,20 @@ impl Session {
             // the originals still commit, and the summary stays in the
             // auxiliary record as an inert copy.
             Err(error) if error.code == store::StoreErrorCode::InvalidBoundary => {
-                crate::logging::warn(&format!(
-                    "Compaction boundary for session {} not recorded; messages saved without it: {error}",
-                    self.id
-                ));
+                self.warn_unrecorded_boundary(&error);
                 return Ok(());
             }
             Err(error) => return Err(error.into()),
         }
         events.push(event);
         Ok(())
+    }
+
+    fn warn_unrecorded_boundary(&self, error: &store::StoreError) {
+        crate::logging::warn(&format!(
+            "Compaction boundary for session {} not recorded; messages saved without it: {error}",
+            self.id
+        ));
     }
 }
 

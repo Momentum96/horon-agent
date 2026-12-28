@@ -246,7 +246,12 @@ fn mask_of_with_scratch(text: &str, index: &ConceptIndex<'_>, scratch: &mut Stri
     mask
 }
 
-fn scan(root: &Path, index: &ConceptIndex<'_>, max_files: usize) -> (Vec<FileLines>, usize) {
+fn scan(
+    root: &Path,
+    index: &ConceptIndex<'_>,
+    max_files: usize,
+    allow_path: &dyn Fn(&Path) -> bool,
+) -> (Vec<FileLines>, usize) {
     let mut files = Vec::new();
     let mut scanned = 0usize;
     let mut total_lines = 0usize;
@@ -265,6 +270,9 @@ fn scan(root: &Path, index: &ConceptIndex<'_>, max_files: usize) -> (Vec<FileLin
             continue;
         }
         let path = entry.path();
+        if !allow_path(path) {
+            continue;
+        }
         let Ok(file) = std::fs::File::open(path) else {
             continue;
         };
@@ -377,7 +385,7 @@ fn matched_labels(mask: u32, concepts: &[Concept]) -> Vec<&str> {
 }
 
 fn evidence(root: &Path, hit: &Hit, index: &ConceptIndex<'_>) -> Vec<String> {
-    let Ok(text) = std::fs::read_to_string(root.join(&hit.path)) else {
+    let Ok(text) = crate::restricted_paths::read_regular_file(&root.join(&hit.path)) else {
         return Vec::new();
     };
     let mut scratch = String::with_capacity(64);
@@ -404,12 +412,14 @@ fn evidence(root: &Path, hit: &Hit, index: &ConceptIndex<'_>) -> Vec<String> {
         .collect()
 }
 
-/// Rank locations under `root` for `query`, as the text the tool returns.
-pub(super) fn run_locate(
+/// Rank locations under `root` for `query`, skipping paths rejected by `allow_path`.
+pub(super) fn run_locate_filtered(
     root: &Path,
     query: &str,
     max_results: Option<usize>,
     max_files: Option<usize>,
+    allow_path: &dyn Fn(&Path) -> bool,
+    show_path: &dyn Fn(&mut String),
 ) -> Result<String> {
     let mut concepts = concepts(query);
     if concepts.is_empty() {
@@ -418,7 +428,7 @@ pub(super) fn run_locate(
     let dropped = concepts.len().saturating_sub(MAX_CONCEPTS);
     concepts.truncate(MAX_CONCEPTS);
     let index = ConceptIndex::new(&concepts);
-    let (files, scanned) = scan(root, &index, max_files.unwrap_or(DEFAULT_MAX_FILES));
+    let (files, scanned) = scan(root, &index, max_files.unwrap_or(DEFAULT_MAX_FILES).max(1), allow_path);
     let hits = rank(
         &files,
         scanned,
@@ -451,10 +461,12 @@ pub(super) fn run_locate(
     }
     out.push_str(&format!("\nscanned: {scanned} files\n"));
     for (rank, hit) in hits.iter().enumerate() {
+        let mut path = hit.path.to_string();
+        show_path(&mut path);
         out.push_str(&format!(
             "{}. {}:{}-{}  score {:.2}  matched: {}\n",
             rank + 1,
-            hit.path,
+            path,
             hit.start,
             hit.end,
             hit.score,
@@ -504,7 +516,7 @@ mod tests {
         )
         .unwrap();
         std::os::unix::fs::symlink(outside.path(), dir.path().join("linked")).unwrap();
-        let out = run_locate(dir.path(), "purge expired sessions", None, None).unwrap();
+        let out = run_locate_filtered(dir.path(), "purge expired sessions", None, None, &|_| true, &|_| {}).unwrap();
         assert!(!out.contains("canary"), "the linked file must not be read: {out}");
         assert!(out.contains("scanned: 3 files"), "{out}");
         assert!(!out.contains("leak.rs"), "{out}");

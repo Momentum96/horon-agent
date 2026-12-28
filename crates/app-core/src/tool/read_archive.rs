@@ -22,6 +22,9 @@ use std::path::{Component, Path, PathBuf};
 /// but the member still has to be read once, so this bounds one call.
 const MAX_MEMBER_BYTES: u64 = 8 * 1024 * 1024;
 
+/// Maximum members included in an archive listing so huge archives stay bounded.
+const MAX_LISTED_MEMBERS: usize = 500;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ArchiveKind {
     Tar,
@@ -56,6 +59,10 @@ impl ArchiveKind {
 }
 
 fn read_magic(path: &Path) -> Option<Vec<u8>> {
+    // Opening a named pipe would wait for a writer.
+    if !path.is_file() {
+        return None;
+    }
     let mut file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(_) => return None,
@@ -91,6 +98,12 @@ struct Member {
     name: String,
     size: u64,
     is_dir: bool,
+}
+
+/// Bounded archive member listing with total member count.
+struct MemberListing {
+    total: usize,
+    shown: Vec<Member>,
 }
 
 /// Resolves `raw` to an archive and an optional member, or `None` when the
@@ -148,34 +161,39 @@ pub(super) fn read_archive(params: &ReadInput, ctx: &ToolContext, cwd: &Path) ->
     crate::tool::path_policy::enforce_path("read", &path, ctx)?;
 
     let Some((member, selector)) = member else {
-        let members = list_members(&path, kind)?;
-        return Ok(ToolOutput::new(render_listing(&params.file_path, &members)).with_title(params.file_path.clone()));
+        let listing = list_members(&path, kind)?;
+        return Ok(ToolOutput::new(render_listing(&params.file_path, &listing)).with_title(params.file_path.clone()));
     };
 
     refuse_escaping_member(&member)?;
     let bytes = read_member(&path, kind, &member)?;
     let text = String::from_utf8_lossy(&bytes);
     let page = page_text(params, &selector, &text)?;
-    Ok(ToolOutput::new(page).with_title(format!("{}:{member}", params.file_path)))
+    Ok(ToolOutput::new(page).with_title(params.file_path.clone()))
 }
 
-fn render_listing(requested: &str, members: &[Member]) -> String {
-    let mut out = format!("Archive: {requested}\n{} members:\n", members.len());
-    for member in members {
+fn render_listing(requested: &str, listing: &MemberListing) -> String {
+    let mut out = format!("Archive: {requested}\n{} members:\n", listing.total);
+    for member in &listing.shown {
         if member.is_dir {
-            out.push_str(&format!("- {}/\n", member.name));
+            // Archives store a folder's name with its slash.
+            out.push_str(&format!("- {}/\n", member.name.trim_end_matches('/')));
         } else {
             out.push_str(&format!("- {} ({} bytes)\n", member.name, member.size));
         }
     }
-    if members.is_empty() {
+    if listing.total > listing.shown.len() {
+        out.push_str(&format!("- … {} more members\n", listing.total - listing.shown.len()));
+    }
+    if listing.total == 0 {
         out.push_str("(empty archive)\n");
     }
     out
 }
 
-fn list_members(path: &Path, kind: ArchiveKind) -> Result<Vec<Member>> {
-    let mut members = Vec::new();
+fn list_members(path: &Path, kind: ArchiveKind) -> Result<MemberListing> {
+    let mut total = 0usize;
+    let mut shown = Vec::new();
     match kind {
         ArchiveKind::Tar | ArchiveKind::TarGz => {
             let file = std::fs::File::open(path)
@@ -187,12 +205,15 @@ fn list_members(path: &Path, kind: ArchiveKind) -> Result<Vec<Member>> {
             };
             for entry in archive.entries()? {
                 let entry = entry?;
-                let name = entry.path()?.to_string_lossy().to_string();
-                members.push(Member {
-                    name,
-                    size: entry.size(),
-                    is_dir: entry.header().entry_type().is_dir(),
-                });
+                total += 1;
+                if shown.len() < MAX_LISTED_MEMBERS {
+                    let name = entry.path()?.to_string_lossy().to_string();
+                    shown.push(Member {
+                        name,
+                        size: entry.size(),
+                        is_dir: entry.header().entry_type().is_dir(),
+                    });
+                }
             }
         }
         ArchiveKind::Zip => {
@@ -200,13 +221,14 @@ fn list_members(path: &Path, kind: ArchiveKind) -> Result<Vec<Member>> {
                 .map_err(|error| anyhow!("cannot open archive {}: {error}", path.display()))?;
             let mut archive = zip::ZipArchive::new(BufReader::new(file))
                 .map_err(|error| anyhow!("cannot read zip {}: {error}", path.display()))?;
-            for index in 0..archive.len() {
+            total = archive.len();
+            for index in 0..total.min(MAX_LISTED_MEMBERS) {
                 let entry = archive.by_index_raw(index)?;
                 let name = entry
                     .name()
                     .map_err(|error| anyhow!("cannot read a zip member name in {}: {error}", path.display()))?
                     .to_string();
-                members.push(Member {
+                shown.push(Member {
                     name,
                     size: entry.size(),
                     is_dir: entry.is_dir(),
@@ -214,10 +236,11 @@ fn list_members(path: &Path, kind: ArchiveKind) -> Result<Vec<Member>> {
             }
         }
     }
-    Ok(members)
+    Ok(MemberListing { total, shown })
 }
 
 fn read_member(path: &Path, kind: ArchiveKind, member: &str) -> Result<Vec<u8>> {
+    let target = member.trim_start_matches("./");
     match kind {
         ArchiveKind::Tar | ArchiveKind::TarGz => {
             let file = std::fs::File::open(path)
@@ -231,7 +254,7 @@ fn read_member(path: &Path, kind: ArchiveKind, member: &str) -> Result<Vec<u8>> 
                 let mut entry = entry?;
                 let name = entry.path()?.to_string_lossy().to_string();
                 let normalized = name.trim_start_matches("./");
-                if normalized != member {
+                if normalized != target {
                     continue;
                 }
                 if !entry.header().entry_type().is_file() {
@@ -246,8 +269,20 @@ fn read_member(path: &Path, kind: ArchiveKind, member: &str) -> Result<Vec<u8>> 
                 .map_err(|error| anyhow!("cannot open archive {}: {error}", path.display()))?;
             let mut archive = zip::ZipArchive::new(BufReader::new(file))
                 .map_err(|error| anyhow!("cannot read zip {}: {error}", path.display()))?;
+            let lookup_name = if archive.index_for_name(member).is_some() {
+                std::borrow::Cow::Borrowed(member)
+            } else if target != member && archive.index_for_name(target).is_some() {
+                std::borrow::Cow::Borrowed(target)
+            } else {
+                let dotted = format!("./{target}");
+                if archive.index_for_name(&dotted).is_some() {
+                    std::borrow::Cow::Owned(dotted)
+                } else {
+                    bail!("no member named {member} in {}", path.display());
+                }
+            };
             let entry = archive
-                .by_name(member)
+                .by_name(&lookup_name)
                 .map_err(|_| anyhow!("no member named {member} in {}", path.display()))?;
             if entry.is_dir() {
                 bail!("{member} is a directory in {}", path.display());
@@ -265,9 +300,9 @@ fn read_capped(reader: impl Read, path: &Path, member: &str) -> Result<Vec<u8>> 
         .map_err(|error| anyhow!("cannot read {member} from {}: {error}", path.display()))?;
     if bytes.len() as u64 > MAX_MEMBER_BYTES {
         bail!(
-            "{member} in {} is larger than the {} byte member budget; read it with a line selector or an extraction tool",
+            "{member} in {} is larger than {} MiB, the most `read` opens from an archive, with or without a line selector. Extract it with `bash` and read the part you need from the file.",
             path.display(),
-            MAX_MEMBER_BYTES
+            MAX_MEMBER_BYTES / (1024 * 1024)
         );
     }
     Ok(bytes)

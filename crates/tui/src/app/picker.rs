@@ -23,8 +23,8 @@ impl App {
     /// Open the model list; the bridge fills it when the catalog answers.
     pub(crate) fn open_models(&mut self) -> Option<Action> {
         let title = crate::i18n::ui(self.language, crate::i18n::UiKey::PickerTitleModels);
-        self.picker =
-            Some(Picker::loading(Kind::Models, title, "the harness reported no models").with_language(self.language));
+        let empty = crate::i18n::session(self.language, crate::i18n::SessionKey::PickerEmptyModels);
+        self.picker = Some(Picker::loading(Kind::Models, title, empty).with_language(self.language));
         Some(Action::Models)
     }
 
@@ -42,13 +42,14 @@ impl App {
             .as_ref()
             .is_some_and(|picker| picker.kind() == Kind::Models)
             .then(|| {
+                let lang = self.language;
                 let provider = self.provider.as_deref();
                 let shortlist = &self.model_shortlist;
                 let mut rows: Vec<Row> = models
                     .iter()
                     .map(|model| {
                         let marked = current.as_deref() == Some(model.as_str());
-                        let preview = model_preview(model.as_str(), provider, marked, shortlist);
+                        let preview = super::effort::model_preview(lang, model.as_str(), provider, marked, shortlist);
                         Row::new(model.as_str(), model.as_str())
                             .marked(marked)
                             .with_preview(preview)
@@ -57,7 +58,7 @@ impl App {
                 if let Some(current) = &current
                     && !rows.iter().any(|row| row.current)
                 {
-                    let preview = model_preview(current, provider, true, shortlist);
+                    let preview = super::effort::model_preview(lang, current, provider, true, shortlist);
                     rows.insert(
                         0,
                         Row::new(current.clone(), current.clone())
@@ -80,7 +81,10 @@ impl App {
         // An argument list that waited for the catalog is rebuilt from it.
         self.slash.invalidate();
         if !self.model_catalog_loaded && self.model_cycle_pending.take().is_some() {
-            self.warn("the harness returned no models to cycle");
+            self.warn(crate::i18n::detail(
+                self.language,
+                crate::i18n::DetailKey::ModelCycleNoneReturned,
+            ));
         }
         if let Some(rows) = rows {
             self.fill(Kind::Models, rows);
@@ -105,11 +109,17 @@ impl App {
     /// replaces the one in force.
     pub(crate) fn cycle_model(&mut self, forward: bool) -> Option<Action> {
         if self.disconnected {
-            self.warn("the harness connection is gone; the model cannot change");
+            self.warn(crate::i18n::action(
+                self.language,
+                crate::i18n::ActionKey::ModelDisconnected,
+            ));
             return None;
         }
         if self.model_shortlist.is_empty() {
-            self.warn("models.shortlist is empty; add model ids under [models] in tui.toml to cycle them");
+            self.warn(crate::i18n::action(
+                self.language,
+                crate::i18n::ActionKey::ModelShortlistEmpty,
+            ));
             return None;
         }
         // An entry is only asked for once the harness has listed its models.
@@ -172,11 +182,9 @@ impl App {
         };
         let Some(next_index) = next_index else {
             let skipped: Vec<&str> = self.model_shortlist.iter().map(String::as_str).collect();
-            self.warn(format!(
-                "none of the models in models.shortlist is in the harness catalog: {}; open the \
-                 model list to see the models it offers",
-                join_names(&skipped)
-            ));
+            let text = crate::i18n::session(self.language, crate::i18n::SessionKey::ShortlistNoneInCatalog)
+                .replace("{names}", &join_names(&skipped));
+            self.warn(text);
             return None;
         };
         // A press that skips the same entries as the last one stays quiet: the
@@ -190,10 +198,9 @@ impl App {
                 }
             }
             if !skipped.is_empty() {
-                self.transcript.push_notice(format!(
-                    "models.shortlist: the harness does not list {}; skipped",
-                    join_names(&skipped)
-                ));
+                let text = crate::i18n::session(self.language, crate::i18n::SessionKey::ShortlistSkipped)
+                    .replace("{names}", &join_names(&skipped));
+                self.transcript.push_notice(text);
             }
             self.model_shortlist_skipped = skipped;
         }
@@ -231,13 +238,16 @@ impl App {
         for raw in listed {
             let name = raw.trim();
             if name.is_empty() {
-                self.warn("models.shortlist has an empty entry; ignored");
+                self.warn(crate::i18n::session(
+                    self.language,
+                    crate::i18n::SessionKey::ShortlistEmptyEntry,
+                ));
                 continue;
             }
             if names.iter().any(|kept| kept == name) {
-                self.warn(format!(
-                    "models.shortlist names `{name}` twice; the later entry is ignored"
-                ));
+                let text = crate::i18n::session(self.language, crate::i18n::SessionKey::ShortlistDuplicateEntry)
+                    .replace("{name}", name);
+                self.warn(text);
                 continue;
             }
             names.push(name.to_string());
@@ -272,24 +282,24 @@ impl App {
 
     pub(crate) fn open_archived_sessions(&mut self) -> Option<Action> {
         let title = crate::i18n::ui(self.language, crate::i18n::UiKey::PickerTitleArchived);
-        self.picker = Some(
-            Picker::loading(Kind::ArchivedSessions, title, "no archived sessions in this directory")
-                .with_language(self.language),
-        );
+        let empty = crate::i18n::screen(self.language, crate::i18n::ScreenKey::PickerEmptyArchived);
+        self.picker = Some(Picker::loading(Kind::ArchivedSessions, title, empty).with_language(self.language));
         Some(Action::ArchivedSessions)
     }
 
     fn fill_session_rows(&mut self, kind: Kind, sessions: Vec<SessionRow>) {
+        let lang = self.language;
         let rows = sessions
             .into_iter()
             .map(|session| {
-                let preview = session.preview;
                 let mut search = Vec::new();
-                if let Some((_head, conversation)) = preview.split_first() {
+                if let Some((_head, conversation)) = session.preview.split_first() {
                     search.extend_from_slice(conversation);
                 }
+                let (detail, preview) =
+                    crate::i18n::session_format::localize_session_picker_parts(lang, &session.detail, &session.preview);
                 Row::new(session.label, session.id)
-                    .with_detail(session.detail)
+                    .with_detail(detail)
                     .marked(session.current)
                     .with_preview(preview)
                     .with_search(search)
@@ -304,9 +314,8 @@ impl App {
         } else {
             crate::i18n::ui(self.language, crate::i18n::UiKey::PickerTitleTools)
         };
-        self.picker = Some(
-            Picker::loading(Kind::Tools, title, "no tools are enabled for this session").with_language(self.language),
-        );
+        let empty = crate::i18n::screen(self.language, crate::i18n::ScreenKey::PickerEmptyTools);
+        self.picker = Some(Picker::loading(Kind::Tools, title, empty).with_language(self.language));
         Some(Action::Tools)
     }
 
@@ -315,13 +324,14 @@ impl App {
         let rows = tools
             .into_iter()
             .map(|tool| {
-                let preview = (!tool.description.is_empty())
-                    .then_some(tool.description)
-                    .into_iter()
+                let name = crate::overlays::picker_draw::sanitize_picker_line(&tool.name);
+                let preview: Vec<String> = tool
+                    .description
+                    .lines()
+                    .map(crate::overlays::picker_draw::sanitize_picker_line)
+                    .filter(|line| !line.is_empty())
                     .collect();
-                Row::new(tool.name, "")
-                    .with_detail("tier unknown")
-                    .with_preview(preview)
+                Row::new(name, "").with_preview(preview)
             })
             .collect();
         self.fill(Kind::Tools, rows);
@@ -340,7 +350,7 @@ impl App {
                     .rows
                     .iter()
                     .filter(|session| self.pins.store.is_pinned(&session.id) == pinned)
-                    .map(|session| session_row(session, pinned)),
+                    .map(|session| session_row(session, pinned, self.language)),
             );
         }
         rows
@@ -374,9 +384,11 @@ impl App {
     /// child by what it was told to do, what it said it did, or whether it is
     /// still working.
     pub fn show_swarm(&mut self, rows: Vec<SwarmRow>) {
+        let lang = self.language;
         let rows = rows
             .into_iter()
             .map(|row| {
+                let (label, detail, preview) = crate::i18n::session_format::localize_swarm_row(lang, &row);
                 let mut search: Vec<String> = Vec::with_capacity(2);
                 if let Some(task) = row.task {
                     search.push(task);
@@ -384,9 +396,9 @@ impl App {
                 if let Some(report) = row.report {
                     search.push(report);
                 }
-                Row::new(row.label, row.id)
-                    .with_detail(row.detail)
-                    .with_preview(row.preview)
+                Row::new(label, row.id)
+                    .with_detail(detail)
+                    .with_preview(preview)
                     .with_search(search)
             })
             .collect();
@@ -422,7 +434,10 @@ impl App {
             };
             if row.current {
                 self.picker = Some(picker);
-                self.warn("leave the current session before archiving it");
+                self.warn(crate::i18n::action(
+                    self.language,
+                    crate::i18n::ActionKey::ArchiveLeaveCurrent,
+                ));
                 return None;
             }
             return Some(Action::Archive(row.value.clone()));
@@ -455,7 +470,10 @@ impl App {
                 Kind::Timezones => self.apply_timezone_choice(&value),
                 Kind::Sessions => {
                     let label = picker.selected_label().unwrap_or(value.as_str()).to_string();
-                    self.transcript.push_notice(format!("attaching to {label}"));
+                    self.transcript.push_notice(
+                        crate::i18n::action(self.language, crate::i18n::ActionKey::AttachingTo)
+                            .replace("{target}", &label),
+                    );
                     Some(Action::Attach(value))
                 }
                 // A row of the swarm list names a child the harness reported,
@@ -468,7 +486,10 @@ impl App {
                         return None;
                     }
                     let label = picker.selected_label().unwrap_or(value.as_str()).to_string();
-                    self.transcript.push_notice(format!("attaching to {label}"));
+                    self.transcript.push_notice(
+                        crate::i18n::action(self.language, crate::i18n::ActionKey::AttachingTo)
+                            .replace("{target}", &label),
+                    );
                     Some(Action::Attach(value))
                 }
                 // Restoring an archived session asks the harness for it; the
@@ -525,7 +546,9 @@ impl App {
     /// outlive the answer that supplied it.
     pub(crate) fn open_link(&mut self, url: &str) {
         match crate::links::launch(url) {
-            Ok(()) => self.transcript.push_notice(format!("opening {url}")),
+            Ok(()) => self.transcript.push_notice(
+                crate::i18n::action(self.language, crate::i18n::ActionKey::LinksOpening).replace("{url}", url),
+            ),
             Err(error) => self.warn(format!("links: {error}")),
         }
     }
@@ -568,7 +591,8 @@ impl App {
         // The branch origin belongs to the session being left; a fork answer
         // records its own right after this, in the handler that received it.
         self.fork_origin = None;
-        self.pending_turn = false;
+        let running = super::status::is_running_session_status(&session.status);
+        self.pending_turn = running;
         // A session the user switched to is a client they are watching, so an
         // outcome of the session before it is not worth a tab mark.
         self.note_user_attention();
@@ -576,6 +600,7 @@ impl App {
         self.queue.clear();
         self.prompt = None;
         self.waiting_prompts.clear();
+        self.locally_answered_asks = 0;
         // A capture belongs to the session being left, and the consent was
         // given for that session: both go with it, so its audio cannot become
         // a draft in the session being attached.
@@ -649,32 +674,61 @@ impl App {
         self.work_notes.reset();
         self.subagents.reset();
         self.transcript.clear();
-        fn strip_leading_system_reminders(text: String) -> Option<String> {
-            let has_reminder = {
-                let trimmed = text.trim_start();
-                if trimmed.is_empty() {
-                    return None;
-                }
-                trimmed.starts_with("<system-reminder>")
-            };
-            if !has_reminder {
-                return Some(text);
-            }
-            let mut rest = text.trim_start();
-            while let Some(after_open) = rest.strip_prefix("<system-reminder>") {
-                let end = after_open.find("</system-reminder>")?;
-                rest = after_open[end + "</system-reminder>".len()..].trim_start();
-            }
-            (!rest.is_empty()).then(|| rest.to_string())
-        }
 
-        let history_empty = session.history.is_empty();
+        let history_empty = self.populate_transcript_from_history(session.history);
+        // The notes are read before the notice below, so anything the file
+        // said about itself is drawn before the line naming the session. A
+        // note belongs to a session id, so the ones drawn from here on are
+        // this session's, never the one just left.
+        self.load_notes();
+        if history_empty && !started {
+            self.transcript.push_notice(crate::i18n::screen(
+                self.language,
+                crate::i18n::ScreenKey::NoticeSessionEmpty,
+            ));
+        }
+        let session_notice_key = if started {
+            crate::i18n::ScreenKey::NoticeSessionStarted
+        } else {
+            crate::i18n::ScreenKey::NoticeSessionResumed
+        };
+        self.transcript
+            .push_notice(crate::i18n::screen(self.language, session_notice_key).replace("{id}", &session_id));
+        // Said after the redraw, which clears the conversation: the messages
+        // steered into the session left behind are still that session's.
+        if left_waiting > 0 {
+            self.transcript.push_notice(
+                crate::i18n::screen(self.language, crate::i18n::ScreenKey::NoticeSessionLeftWaiting)
+                    .replace("{n}", &left_waiting.to_string()),
+            );
+        }
+        if running {
+            self.transcript.begin_turn();
+        }
+    }
+
+    /// Replace the visible transcript in place from an unsolicited `History`
+    /// snapshot (e.g. after a mid-turn checkpoint rewind or peer rewind) while
+    /// preserving the draft editor, queued follow-ups, and session state.
+    pub(super) fn apply_live_history_refresh(&mut self, history: Vec<horon_agent_sdk::HistoryMessage>) {
+        self.transcript.clear();
+        self.populate_transcript_from_history(history);
+        self.load_notes();
+        for message in &self.queue {
+            self.transcript.push_queued(message.display.clone());
+        }
+        self.scroll = Scroll::new();
+    }
+
+    fn populate_transcript_from_history(&mut self, history: Vec<horon_agent_sdk::HistoryMessage>) -> bool {
+        let history_empty = history.is_empty();
         let mut seen_tool_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for (index, message) in session.history.into_iter().enumerate() {
+        for (index, message) in history.into_iter().enumerate() {
             match message.role.as_str() {
                 "user" => {
-                    if let Some(cleaned) = strip_leading_system_reminders(message.content) {
-                        self.transcript.push_user_stored(cleaned, message.message_id);
+                    if let Some(cleaned) = crate::sdk_bridge::strip_user_system_reminders(&message.content) {
+                        self.transcript
+                            .push_user_stored(cleaned.to_string(), message.message_id);
                     }
                 }
                 // A stored assistant row carries the reasoning the daemon
@@ -716,29 +770,15 @@ impl App {
                         }
                     }
                 }
+                // The report of a reviewer may have come while nobody watched.
+                // The end of a job stands in the call that waited for it.
+                "background_task" if !message.content.starts_with("**Background task") => {
+                    self.transcript.push_notice(message.content);
+                }
                 _ => {}
             }
         }
-        // The notes are read before the notice below, so anything the file
-        // said about itself is drawn before the line naming the session. A
-        // note belongs to a session id, so the ones drawn from here on are
-        // this session's, never the one just left.
-        self.load_notes();
-        if history_empty && !started {
-            self.transcript.push_notice("the stored session has no messages");
-        }
-        self.transcript.push_notice(if started {
-            format!("started a new session {session_id}")
-        } else {
-            format!("resumed {session_id}")
-        });
-        // Said after the redraw, which clears the conversation: the messages
-        // steered into the session left behind are still that session's.
-        if left_waiting > 0 {
-            self.transcript.push_notice(format!(
-                "{left_waiting} message(s) sent into the session you left stay with that session"
-            ));
-        }
+        history_empty
     }
 
     /// Point the client at the directory the attached session works in.
@@ -778,17 +818,22 @@ impl App {
     /// unchecked write could overwrite work that landed in between.
     pub(crate) fn open_todos(&mut self) -> Option<Action> {
         if self.session_id.is_none() {
-            self.warn("todo: not attached to a session");
+            self.warn(crate::i18n::action(
+                self.language,
+                crate::i18n::ActionKey::TodoNotAttached,
+            ));
             return None;
         }
-        if self.todos.revision().is_none() {
-            self.transcript
-                .push_notice("todo: this harness does not report a list revision; the list is read-only");
+        if !self.todos.items().is_empty() && self.todos.revision().is_none() {
+            self.transcript.push_notice(crate::i18n::screen(
+                self.language,
+                crate::i18n::ScreenKey::NoticeTodoNoRevision,
+            ));
         }
-        let rows = todo_rows(self.todos.items());
+        let rows = todo_rows(self.todos.items(), self.language);
         let title = crate::i18n::ui(self.language, crate::i18n::UiKey::PickerTitleTodos);
-        self.picker =
-            Some(Picker::new(Kind::Todos, title, rows, "this session has no todos").with_language(self.language));
+        let empty = crate::i18n::screen(self.language, crate::i18n::ScreenKey::PickerEmptyTodos);
+        self.picker = Some(Picker::new(Kind::Todos, title, rows, empty).with_language(self.language));
         None
     }
 
@@ -851,25 +896,27 @@ impl App {
             changed
         };
         self.refresh_todo_picker();
+        let lang = self.language;
         if applied {
-            self.transcript.push_notice(format!("todo: {label} is now {status}"));
+            let status_label = crate::i18n::session_format::localize_todo_status(status, lang);
+            self.transcript.push_notice(
+                crate::i18n::action(lang, crate::i18n::ActionKey::TodoStatusUpdated)
+                    .replace("{label}", &label)
+                    .replace("{status}", status_label),
+            );
         } else {
-            let sentence = match refusal {
-                Some(TodoEditRefusal::StaleRevision) => format!(
-                    "todo: the list changed on the server; refreshed without changing {label} — press the key again to apply it to the new list"
-                ),
-                Some(TodoEditRefusal::UnknownItem) => {
-                    format!("todo: {label} is no longer in the list; refreshed")
-                }
-                Some(TodoEditRefusal::InvalidStatus) => {
-                    format!("todo: {status} is not a status the harness accepts; nothing was changed")
-                }
-                Some(TodoEditRefusal::InvalidBlocker) => format!(
-                    "todo: {label} is blocked on nothing; the harness needs a blocker note before it can be marked blocked"
-                ),
-                None => format!("todo: the change to {label} was not applied; refreshed"),
+            let key = match refusal {
+                Some(TodoEditRefusal::StaleRevision) => crate::i18n::ActionKey::TodoRefusalStale,
+                Some(TodoEditRefusal::UnknownItem) => crate::i18n::ActionKey::TodoRefusalUnknown,
+                Some(TodoEditRefusal::InvalidStatus) => crate::i18n::ActionKey::TodoRefusalInvalidStatus,
+                Some(TodoEditRefusal::InvalidBlocker) => crate::i18n::ActionKey::TodoRefusalInvalidBlocker,
+                None => crate::i18n::ActionKey::TodoRefusalDefault,
             };
-            self.warn(sentence);
+            self.warn(
+                crate::i18n::action(lang, key)
+                    .replace("{label}", &label)
+                    .replace("{status}", status),
+            );
         }
         changed
     }
@@ -918,7 +965,10 @@ impl App {
         match id {
             Some(id) if !id.is_empty() => Some(id),
             _ => {
-                self.warn("todo: this item has no id, so the harness cannot address it");
+                self.warn(crate::i18n::action(
+                    self.language,
+                    crate::i18n::ActionKey::TodoMissingId,
+                ));
                 None
             }
         }
@@ -946,12 +996,13 @@ impl App {
     /// same expected revision, and the server would refuse the second after the
     /// first had already landed.
     fn todo_commit(&mut self, id: String, status: String) -> Option<Action> {
+        use crate::i18n::{SessionKey, session};
         let Some(session_id) = self.session_id.clone() else {
-            self.warn("todo: not attached to a session");
+            self.warn(session(self.language, SessionKey::TodoNotAttached));
             return None;
         };
         if self.todos.pending().is_some() {
-            self.warn("todo: waiting for the previous change to be answered");
+            self.warn(session(self.language, SessionKey::TodoPendingChange));
             return None;
         }
         let Some(revision) = self
@@ -960,20 +1011,20 @@ impl App {
             .map(str::to_string)
             .filter(|text| !text.is_empty())
         else {
-            self.warn("todo: this harness did not report a list revision; the list is read-only");
+            self.warn(session(self.language, SessionKey::TodoReadOnlyNoRevision));
             return None;
         };
         if !self.todos.items().iter().any(|item| item.id == id) {
-            self.warn("todo: that item is no longer in the list; reopen the list to see the current one");
+            self.warn(session(self.language, SessionKey::TodoItemMissing));
             return None;
         }
         let Some(status) = canonical_todo_status(&status) else {
-            self.warn("todo: that status is not one the harness accepts");
+            self.warn(session(self.language, SessionKey::TodoInvalidStatus));
             return None;
         };
         let status = status.to_string();
         if !self.todos.begin_edit(id.clone(), status.clone()) {
-            self.warn("todo: waiting for the previous change to be answered");
+            self.warn(session(self.language, SessionKey::TodoPendingChange));
             return None;
         }
         Some(Action::TodoStatus(TodoStatusRequest {
@@ -997,7 +1048,7 @@ impl App {
             .map(|row| row.value.clone())
             .and_then(|id| self.todos.items().iter().position(|item| item.id == id))
             .unwrap_or(0);
-        let rows = todo_rows(self.todos.items());
+        let rows = todo_rows(self.todos.items(), self.language);
         if let Some(picker) = self.picker.as_mut() {
             picker.replace_rows(rows, keep);
         }
@@ -1032,10 +1083,11 @@ impl App {
         // A list still waiting for its rows will never get them: it stays open
         // and says why in place of the rows, where the reader is looking,
         // instead of closing onto a warning the overlay hid. `esc` closes it.
+        let localized = crate::i18n::command_failure(self.language, message).into_owned();
         if let Some(picker) = self.picker.as_mut().filter(|picker| picker.is_loading()) {
-            picker.fail(message);
+            picker.fail(&localized);
         }
-        self.warn(message);
+        self.warn(localized);
     }
 }
 
@@ -1044,51 +1096,19 @@ impl App {
 /// The preview's first line is the directory and time every row of one
 /// directory shares, so only the conversation lines are searchable; a filter
 /// on the path would otherwise keep the whole list.
-fn session_row(session: &SessionRow, pinned: bool) -> Row {
+fn session_row(session: &SessionRow, pinned: bool, lang: horon_agent_tool_types::Language) -> Row {
     let mut search = Vec::new();
     if let Some((_head, conversation)) = session.preview.split_first() {
         search.extend_from_slice(conversation);
     }
+    let (detail, preview) =
+        crate::i18n::session_format::localize_session_picker_parts(lang, &session.detail, &session.preview);
     Row::new(session.label.clone(), session.id.clone())
-        .with_detail(session.detail.clone())
+        .with_detail(detail)
         .marked(session.current)
         .pinned(pinned)
-        .with_preview(session.preview.clone())
+        .with_preview(preview)
         .with_search(search)
-}
-
-/// The lines the model list shows while one of its rows is selected.
-///
-/// The provider is the session's own: the catalog lists model ids without
-/// repeating which provider serves them, and a session runs one provider at a
-/// time. None of these lines is searchable — the filter matches model names,
-/// and a preview says what a row means rather than being another way to find
-/// it.
-fn model_preview(model: &str, provider: Option<&str>, current: bool, shortlist: &[String]) -> Vec<String> {
-    let mut lines = vec![format!("model: {model}")];
-    if let Some(provider) = provider {
-        lines.push(format!("provider: {provider}"));
-    }
-    lines.push(if current {
-        "the current model of this session".to_string()
-    } else {
-        "not the current model".to_string()
-    });
-    // Where the model sits in the list the cycle keys walk, so a reader can
-    // tell whether the next press reaches it. An unconfigured shortlist says
-    // nothing rather than repeating one line on every row.
-    if !shortlist.is_empty() {
-        lines.push(match shortlist.iter().position(|entry| entry.as_str() == model) {
-            Some(index) => format!("models.shortlist entry {}", index + 1),
-            // The one in force is the clearest case of this: the walk cannot
-            // start from a model it does not hold, so the first press starts
-            // at the near end instead.
-            None if current => "not in models.shortlist; the next cycle starts at its near end".to_string(),
-            None => "not in models.shortlist".to_string(),
-        });
-    }
-    lines.push(format!("enter switches this session to {model}"));
-    lines
 }
 
 /// The models of a list as one readable phrase: `a`, `a and b`, `a, b and c`.
@@ -1118,55 +1138,12 @@ fn join_names<S: AsRef<str>>(names: &[S]) -> String {
 /// state, not the active subset the passive panel counts. The row's value is the
 /// item id because that is what a status edit addresses; an item without one is
 /// shown but cannot be edited, which the key handler says rather than guessing.
-fn todo_rows(items: &[TodoItem]) -> Vec<Row> {
+fn todo_rows(items: &[TodoItem], lang: horon_agent_tool_types::Language) -> Vec<Row> {
     items
         .iter()
         .map(|item| {
             let status = canonical_todo_status(&item.status).unwrap_or("pending");
-            let content = item.content.trim();
-            let label = if content.is_empty() {
-                if item.id.is_empty() {
-                    "(untitled)".to_string()
-                } else {
-                    item.id.clone()
-                }
-            } else {
-                content.to_string()
-            };
-            let mut preview = vec![format!("status: {status}")];
-            if let Some(group) = item.group.as_deref().map(str::trim).filter(|group| !group.is_empty()) {
-                preview.push(format!("group: {group}"));
-            }
-            if !item.priority.trim().is_empty() {
-                preview.push(format!("priority: {}", item.priority.trim()));
-            }
-            if let Some(blocker) = item.blocker.as_deref().map(str::trim).filter(|note| !note.is_empty()) {
-                preview.push(format!("blocker: {blocker}"));
-            }
-            if let Some(owner) = item
-                .assigned_to
-                .as_deref()
-                .map(str::trim)
-                .filter(|owner| !owner.is_empty())
-            {
-                preview.push(format!("assigned: {owner}"));
-            }
-            if !item.blocked_by.is_empty() {
-                preview.push(format!("waiting on: {}", item.blocked_by.join(", ")));
-            }
-            if !item.id.is_empty() {
-                preview.push(format!("id: {}", item.id));
-            }
-            preview.push(if status == "completed" || status == "cancelled" {
-                "enter reopens this item".to_string()
-            } else {
-                "enter marks this item done".to_string()
-            });
-            let detail = if item.priority.trim().is_empty() {
-                status.to_string()
-            } else {
-                format!("{status} · {}", item.priority.trim())
-            };
+            let (label, detail, preview) = crate::i18n::session_format::format_todo_row_parts(item, status, lang);
             Row::new(label, item.id.clone())
                 .with_detail(detail)
                 .marked(status == "in_progress")

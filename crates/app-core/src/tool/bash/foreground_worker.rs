@@ -10,39 +10,127 @@ pub(super) fn prepare(
     ctx: &ToolContext,
     child_pid: u32,
     bridged: bool,
-    has_terminal: bool,
 ) -> (ProcessGroupGuard, Option<&InterruptSignal>) {
     let shutdown = ctx
         .graceful_shutdown_signal
         .as_ref()
         .filter(|_| !bridged && !crate::server::reload::process_reloads_in_place());
-    let guard = ProcessGroupGuard::new((!bridged && (!has_terminal || shutdown.is_some())).then_some(child_pid));
-    (guard, shutdown)
+    (ProcessGroupGuard::new((!bridged).then_some(child_pid)), shutdown)
+}
+
+/// How long a cancelled command has between SIGTERM and SIGKILL.
+const GRACE: Duration = Duration::from_secs(1);
+
+/// End the process group of `pid` on a thread of its own, then call `ended`.
+fn end_group(pid: u32, ended: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name(format!("horon-agent-end-{pid}"))
+        .spawn(move || {
+            horon_agent_platform::terminate_process_group(pid, GRACE);
+            horon_agent_platform::process::kill_process_group(pid);
+            ended();
+        })
+        .map(drop)
+}
+
+/// The command of an unattended turn, which can outlive a reload of the server.
+///
+/// It ends with its call, unless the call handed it over to the background or a
+/// reload is what ended the call.
+pub(super) struct DetachedChild(Option<std::process::Child>);
+
+impl DetachedChild {
+    pub(super) fn new(child: std::process::Child) -> Self {
+        Self(Some(child))
+    }
+
+    pub(super) fn id(&self) -> u32 {
+        self.0.as_ref().map_or(0, std::process::Child::id)
+    }
+
+    /// The status of the command once it ended.
+    pub(super) fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        let Some(child) = &mut self.0 else {
+            return Ok(None);
+        };
+        let status = child.try_wait()?;
+        if status.is_some() {
+            self.0 = None;
+        }
+        Ok(status)
+    }
+
+    /// Leave the command running for the background manager, which knows its pid.
+    pub(super) fn hand_over(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for DetachedChild {
+    fn drop(&mut self) {
+        let Some(mut child) = self.0.take().filter(|_| !crate::server::reload_requested()) else {
+            return;
+        };
+        let pid = child.id();
+        let reap = move || {
+            if let Err(error) = child.wait() {
+                crate::logging::warn(&format!("could not collect shell {pid}: {error}"));
+            }
+        };
+        if let Err(error) = end_group(pid, reap) {
+            crate::logging::warn(&format!("could not end shell {pid} gently: {error}"));
+            horon_agent_platform::process::kill_process_group(pid);
+        }
+    }
 }
 
 /// Covers cancellation of the parent tool task, including parallel dispatch.
-pub(super) struct CancelOnDrop(Option<(AbortHandle, u32)>);
+///
+/// The worker is a task of its own, so a call that is dropped, as a cancelled
+/// turn drops it, would leave the command running where nobody sees it.
+pub(super) struct CancelOnDrop {
+    worker: Option<AbortHandle>,
+    pid: u32,
+    /// Kill the group without asking it to end first.
+    at_once: bool,
+}
 
 impl CancelOnDrop {
-    pub(super) fn new<T>(owned: bool, worker: &JoinHandle<T>, pid: u32) -> Self {
-        Self(owned.then(|| (worker.abort_handle(), pid)))
-    }
-
-    fn cancel(&mut self) {
-        if let Some((handle, pid)) = self.0.take()
-            && !handle.is_finished()
-        {
-            // Aborting first can reap the leader before the asynchronous group
-            // guard runs. The CLI can also exit before that thread gets a turn.
-            if pid != 0 && horon_agent_platform::process::process_groups_supported() {
-                horon_agent_platform::process::kill_process_group(pid);
-            }
-            handle.abort();
+    pub(super) fn new<T>(at_once: bool, worker: &JoinHandle<T>, pid: u32) -> Self {
+        Self {
+            worker: Some(worker.abort_handle()),
+            pid,
+            at_once,
         }
     }
 
+    fn cancel(&mut self) {
+        let pid = self.pid;
+        let Some(worker) = self.worker.take().filter(|worker| !worker.is_finished()) else {
+            return;
+        };
+        if pid == 0 || !horon_agent_platform::process::process_groups_supported() {
+            worker.abort();
+            return;
+        }
+        // A server lives on, so there the command gets a moment to clean up. The
+        // worker keeps the shell until then, because aborting it kills the shell,
+        // and the rest of its group is then no longer asked.
+        if !self.at_once {
+            let worker = worker.clone();
+            match end_group(pid, move || worker.abort()) {
+                Ok(()) => return,
+                Err(error) => crate::logging::warn(&format!("could not end shell {pid} gently: {error}")),
+            }
+        }
+        // Aborting first can reap the leader before the asynchronous group
+        // guard runs. The CLI can also exit before that thread gets a turn.
+        horon_agent_platform::process::kill_process_group(pid);
+        worker.abort();
+    }
+
     pub(super) fn disarm(&mut self) {
-        self.0 = None;
+        self.worker = None;
     }
 }
 

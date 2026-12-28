@@ -38,6 +38,12 @@ struct BashCommandPolicy {
 
 impl CommandPolicy for BashCommandPolicy {
     fn check(&self, command: &str, cwd: Option<&Path>, _session_id: &str) -> Result<(), String> {
+        // A `rearm` names only an id, so the dispatcher never saw its command.
+        if let Some(verdict) = crate::approval::bash_pattern_verdict(command)
+            && verdict.approval == crate::config::BashPatternApproval::Deny
+        {
+            return Err(format!("Blocked by bash pattern '{}' (deny).", verdict.pattern));
+        }
         let start = cwd.map(Path::to_path_buf).or_else(|| self.working_dir.clone());
         match super::bash::monitored_command_refusal(command, start) {
             Some(refusal) => Err(refusal),
@@ -46,7 +52,12 @@ impl CommandPolicy for BashCommandPolicy {
     }
 
     fn working_dir(&self, requested: Option<&Path>, _session_id: &str) -> Option<PathBuf> {
-        requested.map(Path::to_path_buf).or_else(|| self.working_dir.clone())
+        match (requested, self.working_dir.as_deref()) {
+            (Some(path), Some(base)) if path.is_relative() => Some(base.join(path)),
+            (Some(path), _) => Some(path.to_path_buf()),
+            (None, Some(base)) => Some(base.to_path_buf()),
+            (None, None) => None,
+        }
     }
 
     fn confine(&self, command: std::process::Command, session_id: &str) -> Result<std::process::Command, MonitorError> {
@@ -111,6 +122,20 @@ pub fn forget_session(session_id: &str) {
     runtimes().remove(session_id);
 }
 
+/// What this session's monitors still owe their agent a wake for.
+pub(crate) fn awaited(session_id: &str) -> Vec<String> {
+    let Some(runtime) = runtimes().get(session_id).cloned() else {
+        return Vec::new();
+    };
+    let guard = runtime.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard
+        .list()
+        .iter()
+        .filter(|record| guard.owes_wake(&record.id))
+        .map(|record| format!("monitor of {} {}", record.spec.kind.as_str(), record.spec.target()))
+        .collect()
+}
+
 /// Sample one session's monitors once and deliver what the pacer allows.
 ///
 /// The sampler thread calls this on the one-second cadence; a test calls it
@@ -144,7 +169,10 @@ impl Default for MonitorTool {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct MonitorInput {
+    #[serde(default, rename = "accept_large_output")]
+    _accept_large_output: Option<bool>,
     /// create, list, inspect, cancel, or rearm
     action: String,
     /// file or command
@@ -184,6 +212,22 @@ impl Tool for MonitorTool {
 
     fn effects(&self) -> super::ToolEffects {
         super::ToolEffects::write()
+    }
+
+    /// A command monitor starts a process, so approvals treat it like `bash`.
+    /// `rearm` names only an id, which may be a command's, so it counts too.
+    fn effects_for_input(&self, input: &Value) -> super::ToolEffects {
+        let field = |name: &str| input.get(name).and_then(Value::as_str);
+        let starts_process = match field("action") {
+            Some("create") => field("kind") != Some("file"),
+            Some("list" | "inspect" | "cancel") => false,
+            _ => true,
+        };
+        if starts_process {
+            self.effects().union(super::ToolEffects::process())
+        } else {
+            self.effects()
+        }
     }
 
     fn parameters_schema(&self) -> Value {
@@ -332,6 +376,8 @@ async fn create(runtime: Arc<Mutex<MonitorRuntime>>, ctx: &ToolContext, params: 
                 return Ok(refusal(MonitorError::invalid("a file monitor needs a path")));
             };
             let resolved = ctx.resolve_path(Path::new(&path));
+            super::path_policy::enforce_path("read", &resolved, ctx)?;
+            super::path_policy::refuse_special_file(&resolved)?;
             MonitorSpec::file(resolved.to_string_lossy().to_string())
         }
         MonitorKind::Command => {
@@ -339,7 +385,10 @@ async fn create(runtime: Arc<Mutex<MonitorRuntime>>, ctx: &ToolContext, params: 
                 return Ok(refusal(MonitorError::invalid("a command monitor needs a command")));
             };
             let mut spec = MonitorSpec::command(command);
-            spec.cwd = params.cwd.clone();
+            spec.cwd = params
+                .cwd
+                .as_deref()
+                .map(|cwd| ctx.resolve_path(Path::new(cwd)).to_string_lossy().into_owned());
             spec
         }
     };
@@ -396,10 +445,12 @@ async fn create(runtime: Arc<Mutex<MonitorRuntime>>, ctx: &ToolContext, params: 
 }
 
 fn refusal(error: MonitorError) -> ToolOutput {
-    ToolOutput::new(format!("monitor: {}\n", error.message())).with_metadata(json!({
-        "error": error.kind().as_str(),
-        "message": error.message(),
-    }))
+    ToolOutput::new(format!("monitor: {}\n", error.message()))
+        .with_metadata(json!({
+            "error": error.kind().as_str(),
+            "message": error.message(),
+        }))
+        .with_verdict(horon_agent_tool_types::ToolVerdict::Failed)
 }
 
 fn record_value(record: &MonitorRecord) -> Value {

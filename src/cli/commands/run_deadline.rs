@@ -1,5 +1,5 @@
 use std::fmt;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal as _, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -17,6 +17,14 @@ pub(in crate::cli) fn parse_run_duration(raw: &str) -> Result<Duration, &'static
         return Err(invalid);
     }
     Ok(duration)
+}
+
+/// A positive, finite US dollar amount for `run --warn-cost` and `--max-cost`.
+pub(in crate::cli) fn parse_run_cost(raw: &str) -> Result<f64, &'static str> {
+    match raw.parse::<f64>() {
+        Ok(usd) if usd.is_finite() && usd > 0.0 => Ok(usd),
+        _ => Err("expected a positive amount in US dollars"),
+    }
 }
 
 #[derive(Debug)]
@@ -51,6 +59,7 @@ impl RunDeadlineExceeded {
             }
             writeln!(io::stdout().lock(), "{report}")
         } else {
+            end_open_line()?;
             writeln!(io::stderr().lock(), "{self}")
         }
     }
@@ -68,8 +77,17 @@ impl fmt::Display for RunInterrupted {
 impl std::error::Error for RunInterrupted {}
 
 impl RunInterrupted {
+    /// Resolves with the signal that asks this process to end.
+    pub(in crate::cli) async fn wait() -> Self {
+        Self(horon_agent_platform::signal::wait_for_termination().await)
+    }
+
     pub(in crate::cli) fn exit_code(&self) -> i32 {
-        if self.0 == "SIGTERM" { 143 } else { 130 }
+        match self.0 {
+            "SIGTERM" => 143,
+            "SIGHUP" => 129,
+            _ => 130,
+        }
     }
 
     pub(super) fn report(&self, session_id: &str, json: bool, ndjson: bool) -> io::Result<()> {
@@ -83,9 +101,18 @@ impl RunInterrupted {
             });
             writeln!(io::stdout().lock(), "{report}")
         } else {
+            end_open_line()?;
             writeln!(io::stderr().lock(), "{self}")
         }
     }
+}
+
+/// The answer that was cut off may not have ended its line.
+fn end_open_line() -> io::Result<()> {
+    if io::stdout().is_terminal() && io::stderr().is_terminal() {
+        writeln!(io::stdout().lock())?;
+    }
+    Ok(())
 }
 
 pub(super) async fn run_with_limits<T>(
@@ -98,9 +125,7 @@ pub(super) async fn run_with_limits<T>(
     let mut run = std::pin::pin!(run);
     let abort: anyhow::Error = tokio::select! {
         biased;
-        signal = horon_agent_platform::signal::wait_for_termination(), if watch_process_signals => {
-            RunInterrupted(signal).into()
-        }
+        interrupted = RunInterrupted::wait(), if watch_process_signals => interrupted.into(),
         result = async {
             match duration {
                 Some(duration) => tokio::time::timeout(duration, &mut run)

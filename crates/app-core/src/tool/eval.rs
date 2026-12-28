@@ -187,7 +187,8 @@ impl Tool for EvalTool {
         if !enabled() {
             return Err(ToolRejected("Python eval is disabled. Set [tools] eval = true to opt in.".into()).into());
         }
-        let input: Cell = serde_json::from_value(input).context("invalid Python eval arguments")?;
+        let input: Cell =
+            serde_json::from_value(input).map_err(|error| anyhow::anyhow!("invalid Python eval arguments: {error}"))?;
         if input.fresh && input.reset == Some(true) {
             return Err(ToolRejected("Python eval fresh and reset cannot be combined.".into()).into());
         }
@@ -222,8 +223,14 @@ impl Tool for EvalTool {
         };
         let verdict = tokio::select! {
             biased;
-            _ = session.retired.cancelled() => ToolVerdict::Interrupted,
-            _ = cancelled => ToolVerdict::Interrupted,
+            _ = session.retired.cancelled() => {
+                status = "\nPython eval cancelled.\n".to_string();
+                ToolVerdict::Interrupted
+            }
+            _ = cancelled => {
+                status = "\nPython eval cancelled.\n".to_string();
+                ToolVerdict::Interrupted
+            }
             _ = tokio::time::sleep(Duration::from_secs(timeout)) => {
                 status = format!("\nPython eval timed out after {timeout}s.\n");
                 ToolVerdict::Interrupted

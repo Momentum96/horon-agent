@@ -607,6 +607,119 @@ pub(super) mod connection_core {
         client.close_stdin().await;
     }
 
+    #[tokio::test]
+    async fn cancelled_v1_prompt_closes_all_open_tools_before_answering() {
+        let mut client = start_client();
+        client.initialize().await;
+        let (_session, mut daemon) = attach_fake_session(&client, "s1").await;
+        client.send(prompt(json!(102), "s1")).await;
+        let _first = daemon.recv_type("message").await;
+
+        for event in [
+            json!({"type":"tool_start","id":"c0","name":"read"}),
+            json!({"type":"tool_exec","id":"c0","name":"read"}),
+            json!({"type":"tool_done","id":"c0","name":"read","output":"ok"}),
+            json!({"type":"tool_start","id":"c1","name":"bash"}),
+            json!({"type":"tool_exec","id":"c1","name":"bash"}),
+            json!({"type":"tool_start","id":"c2","name":"bash"}),
+            json!({"type":"tool_exec","id":"c2","name":"bash"}),
+        ] {
+            daemon.emit(event).await;
+        }
+        client
+            .send(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s1"}}))
+            .await;
+        daemon.recv_type("cancel").await;
+        daemon
+            .emit(json!({"type":"turn_stopped","reason":"interrupted",
+                "message":"The turn was interrupted by a cancellation request."}))
+            .await;
+
+        let (before, response) = client.recv_response(json!(102)).await;
+        assert_eq!(response["result"]["stopReason"], "cancelled", "{response}");
+
+        let final_updates: Vec<(&str, &str, Option<&str>)> = before
+            .iter()
+            .filter_map(|line| {
+                let update = &line["params"]["update"];
+                if update["sessionUpdate"] != "tool_call_update" {
+                    return None;
+                }
+                let status = update["status"].as_str()?;
+                if !matches!(status, "completed" | "failed") {
+                    return None;
+                }
+                Some((
+                    update["toolCallId"].as_str()?,
+                    status,
+                    update["_meta"]["horon-agent"]["verdict"].as_str(),
+                ))
+            })
+            .collect();
+        assert_eq!(
+            final_updates,
+            vec![
+                ("c0", "completed", None),
+                ("c1", "failed", Some("interrupted")),
+                ("c2", "failed", Some("interrupted")),
+            ],
+            "expected every open tool to close before stopReason=cancelled without duplicating c0: {before:?}"
+        );
+        client.close_stdin().await;
+    }
+
+    #[tokio::test]
+    async fn peer_cancelled_and_retry_rollback_v1_prompt_closes_open_tools() {
+        let mut client = start_client();
+        client.initialize().await;
+        let (_session, mut daemon) = attach_fake_session(&client, "s1").await;
+        client.send(prompt(json!(103), "s1")).await;
+        let first = daemon.recv_type("message").await;
+        let prompt_id = first["id"].as_u64().expect("prompt id");
+
+        for event in [
+            json!({"type":"tool_start","id":"c_rollback","name":"bash"}),
+            json!({"type":"retry_rollback","attempt":1,"max":3}),
+            json!({"type":"tool_start","id":"c_peer","name":"bash"}),
+            json!({"type":"tool_exec","id":"c_peer","name":"bash"}),
+            json!({"type":"turn_stopped","reason":"interrupted","message":"peer cancelled"}),
+            json!({"type":"done","id":prompt_id}),
+        ] {
+            daemon.emit(event).await;
+        }
+
+        let (before, response) = client.recv_response(json!(103)).await;
+        assert_eq!(response["result"]["stopReason"], "cancelled", "{response}");
+
+        let final_updates: Vec<(&str, &str, Option<&str>)> = before
+            .iter()
+            .filter_map(|line| {
+                let update = &line["params"]["update"];
+                if update["sessionUpdate"] != "tool_call_update" {
+                    return None;
+                }
+                let status = update["status"].as_str()?;
+                if !matches!(status, "completed" | "failed") {
+                    return None;
+                }
+                Some((
+                    update["toolCallId"].as_str()?,
+                    status,
+                    update["_meta"]["horon-agent"]["verdict"].as_str(),
+                ))
+            })
+            .collect();
+        assert_eq!(
+            final_updates,
+            vec![
+                ("c_rollback", "failed", Some("interrupted")),
+                ("c_peer", "failed", Some("interrupted")),
+            ],
+            "expected RetryRollback and peer-cancelled turn end to close open tools: {before:?}"
+        );
+        client.close_stdin().await;
+    }
+
     fn request(id: Value, method: &str, params: Value) -> Value {
         json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
     }
@@ -957,5 +1070,61 @@ pub(super) mod connection_core {
             .unwrap();
         assert_eq!(call["params"]["update"]["locations"], json!([{"path": "/work/a.rs"}]));
         client.close_stdin().await;
+    }
+
+    /// A daemon reload closes the connection of every open session. The next
+    /// prompt attaches the stored session again instead of failing for good.
+    #[tokio::test]
+    async fn a_prompt_after_the_daemon_went_away_attaches_the_session_again() {
+        let (connector, mut daemons) = scripted_daemon();
+        let mut client = start_client_with(Some(connector));
+        client.initialize().await;
+        let (session, daemon) = attach_fake_session(&client, "s1").await;
+        session.remember_setup(&SessionSetup {
+            cwd: PathBuf::from("/work"),
+            additional_dirs: Vec::new(),
+            mcp_servers: Vec::new(),
+        });
+        drop(daemon);
+        within("the adapter to notice the daemon is gone", async {
+            while !session.is_closed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+
+        let params = json!({"sessionId": "s1", "prompt": [{"type": "text", "text": "again"}]});
+        client.send(request(json!(5), "session/prompt", params)).await;
+        let mut daemon = within("a new daemon connection", daemons.recv()).await.unwrap();
+        let subscribe = daemon.recv_type("subscribe").await;
+        assert_eq!(subscribe["target_session_id"], "s1");
+        daemon
+            .emit(json!({"type": "history", "id": 0, "session_id": "s1", "messages": [], "provider_model": "m0"}))
+            .await;
+        daemon.emit(json!({"type": "done", "id": subscribe["id"]})).await;
+        let approval = daemon.recv_type("set_session_approval_mode").await;
+        daemon.emit(json!({"type": "done", "id": approval["id"]})).await;
+        assert_eq!(daemon.recv_type("message").await["content"], "again");
+        client.close_stdin().await;
+    }
+
+    #[test]
+    fn void_client_methods_normalize_null_result_while_data_methods_reject_it() {
+        for method in ["fs/write_text_file", "terminal/kill", "terminal/release"] {
+            assert_eq!(
+                super::super::client_router::answer_for_daemon(method, Ok(Value::Null)),
+                super::super::client_router::ClientAnswerWire::Result(json!({})),
+                "{method} must accept JSON null as an empty object"
+            );
+        }
+        for method in ["fs/read_text_file", "terminal/create", "terminal/output"] {
+            assert!(
+                matches!(
+                    super::super::client_router::answer_for_daemon(method, Ok(Value::Null)),
+                    super::super::client_router::ClientAnswerWire::Error(_)
+                ),
+                "{method} must reject JSON null"
+            );
+        }
     }
 }

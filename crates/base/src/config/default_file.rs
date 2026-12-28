@@ -387,7 +387,7 @@ dual_confirm_classes = []
 # must not silently stop asking. Only the file tools are matched; a shell
 # command reaches paths this check cannot see, which is what bash_patterns are
 # for. Default: empty, which restricts nothing.
-# Example: ["**/.env", "/etc/**"]
+# Example: ["**/.env", "/etc/**", "~/.ssh/**"]
 restricted_paths = []
 # How long an answer of "allow this path" or "allow this folder" keeps working,
 # in days. Each such answer is stored in <agent home>/approvals.json (mode 0600)
@@ -527,17 +527,22 @@ openai_service_tier = "priority"
 # Preserve provider-native reasoning/thinking for future-turn context when supported.
 # Applies to reasoning replay on the OpenRouter and OpenAI-compatible routes. Display is separate.
 preserve_reasoning_context = true
-# Cross-provider failover when the same prompt would be resent elsewhere.
-# countdown = 3-second countdown before retrying on another provider (default)
-# manual = show a notice and let you switch yourself
+# What happens when the active profile cannot serve a prompt (rate limit, quota,
+# credential, 5xx, overloaded, no connection) and its own retries and
+# fallback_models ran out. Another [providers.<name>] profile can take the prompt,
+# and the session stays on it. `horon provider failover` lists them in order.
+# countdown = a client that shows questions, such as horon-tui, counts down
+#             3 seconds, with a way to refuse, before it resends (default)
+# manual = never resend to another profile; the turn ends with the error
 # cross_provider_failover = "manual"
-# Try another account on the same provider before switching providers (default: true)
+# Whether that may be a profile with the same endpoint and another credential.
+# Such a profile comes first; false leaves it out (default: true)
 # same_provider_account_failover = false
 cross_provider_failover = "countdown"
-# Let an unattended run switch provider routes on its own when the provider
-# refuses, instead of waiting for the interactive countdown (default: false)
+# Let a run nobody watches (horon run, a subagent, a turn without a client) make
+# that switch without asking; manual above still forbids it (default: false)
 # autonomous_failover = false
-# Route switches allowed per execution chain; 0 disables switching (default: 3)
+# Such switches allowed per prompt; 0 allows none (default: 3)
 # autonomous_failover_max_attempts = 3
 # Seconds between meaningful stream events after the first (default: 180).
 # HORON_AGENT_STREAM_IDLE_TIMEOUT_SECS overrides this global setting.
@@ -678,7 +683,8 @@ swarm_stall_after_secs = 600
 #
 # Recall is explicit: the agent calls the `memory` tool with the query it wrote,
 # and that call ranks candidates through Jev typed Decisions, without embeddings
-# or a sidecar LLM. No background pass recalls on its own between turns.
+# or a sidecar LLM. Without a key for any provider below it matches keywords
+# locally. No background pass recalls on its own between turns.
 # Provider values: auto, openrouter, typesafe, aimlapi.
 # auto prefers TypeSafe, then OpenRouter, then AI/ML API credentials.
 # Env override: HORON_AGENT_MEMORY_JEV_PROVIDER

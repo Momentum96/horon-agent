@@ -16,10 +16,12 @@
 
 ## `read`
 
-- Text comes with line numbers, at most 64 KiB per call; the result names the next `start_line` when there is more. Default page size is 5,000 lines (`[tools] read_default_limit`).
+- Text comes with line numbers, at most 256 KiB per call; the result names the next `start_line` when there is more. Default page size is 5,000 lines (`[tools] read_default_limit`).
 - Reading a file again: an unchanged range already shown comes back as one line saying so; a whole-file reread of a changed file comes back as a diff. `full: true` always sends the body.
 - `read` also opens URLs such as `skill://` and `horon://`, archives, SQLite files, PDFs and images ([read-addresses.md](read-addresses.md)).
 - Lines over 2,000 bytes are cut.
+- A UTF-8 byte order mark is not shown. `edit` and `apply_patch` match the text without it and leave it in the file; `write` stores exactly the content it is given.
+- A named pipe, a socket or a device is refused, because reading one may never end.
 
 ## `edit`
 
@@ -61,7 +63,14 @@ A changed code cell loses its old outputs and execution count. Every other byte 
 3. Each file keeps its line endings and its final newline or lack of one; in a mixed-ending file, unchanged lines keep their bytes.
 4. A write that fails after preflight (I/O error) leaves earlier files written and carries `failed`.
 
-Context and removed lines must match exactly where declared; the applier does not search for a nearby match.
+| Part of a patch | Rule |
+| --- | --- |
+| Context and removed lines | Must equal the file's lines exactly, indentation and trailing spaces included; otherwise the patch fails |
+| Position in a unified diff | The declared line; the hunk is not moved. When its lines stand elsewhere, the refusal names the line |
+| `git diff` output | Quoted names and empty new or deleted files work. A rename, copy, binary change, symbolic link or bare mode change fails the whole patch and says what to use; a mode beside other changes is left out and named |
+| Position in a `*** Begin Patch` hunk | The first exact match after the previous hunk; `@@ <line>` starts the search after that line, whose own indentation may differ |
+| `*** Add File` body | Every line starts with `+`, blank ones too; a line without it is refused |
+| `*** Add File` on an existing path | Replaces the file and says so; in a unified diff, creating an existing file is refused |
 
 ## Edit modes
 
@@ -89,7 +98,7 @@ Anchored `ops` name the lines `read` printed as `line#tag`.
 
 ## `ast_edit` and `ast_grep`
 
-Metavariables `$A` (one node) and `$$$ARGS` (many) work in every supported language, including Python and Go. Replacing a node keeps the statement terminator after it (`return a - b;` keeps its `;`).
+A template metavariable the pattern does not capture is refused, as is a capture group that a `replace` with `regex: true` does not define (`$1xt` names the group `1xt`; write `${1}xt`). Metavariables `$A` (one node) and `$$$ARGS` (many) work in every supported language, including Python and Go. Replacing a node keeps the statement terminator after it (`return a - b;` keeps its `;`).
 
 ## Undo and redo
 
@@ -99,6 +108,7 @@ Metavariables `$A` (one node) and `$$$ARGS` (many) work in every supported langu
 
 ## Guards on every write
 
-- Paths outside the workspace are writable by absolute path, `..` or a symlink, the same as from `bash`; `[tools] approval_mode` and `restricted_paths` decide whether the call asks first ([safety.md](safety.md)). A hosted process (`HORON_AGENT_HOSTING_MODE` set) keeps writes inside the workspace and `--add-dir` roots, across `..` and symlinks.
+- `~/…` and `file://…` name the file they stand for, in every tool that takes a path. A folder that is really called `~` is `./~`. Addresses such as `skill://` and `history://` are read-only.
+- Paths outside the workspace are writable by absolute path, `~/`, `..` or a symlink, the same as from `bash`; `[tools] approval_mode` and `restricted_paths` decide whether the call asks first ([safety.md](safety.md)). A hosted process (`HORON_AGENT_HOSTING_MODE` set) keeps writes inside the workspace and `--add-dir` roots, across `..` and symlinks.
 - Files marked as generated are refused when `[tools] block_auto_generated = true` (the default).
 - Deleting a protected path (the workspace root, home, system folders) is refused ([safety.md](safety.md)).

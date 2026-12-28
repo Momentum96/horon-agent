@@ -1,18 +1,27 @@
 --!strict
 -- Tern owns the ACP transport, including permission requests and session replay.
 local adapter = tern.plugin.dir .. "/acp.sh"
+local function is_horon_acp_entry(command: string?, args: { string }?): boolean
+    if not command or not args or args[1] ~= "acp" then
+        return false
+    end
+    local base = command:match("([^/\\]+)$") or command
+    local stem = base:lower():gsub("%.exe$", ""):gsub("%.cmd$", ""):gsub("%.bat$", "")
+    return stem == "horon" or stem == "horon-agent" or stem == "hrn"
+end
+
 local function register(cx: WindowCx): boolean
     local agents = cx.settings:get("agents.custom")
     for _, agent in ipairs(agents) do
         if agent.id == "horon" then
-            if agent.command == "sh" and agent.args[1] == adapter then
+            if agent.command == "sh" and agent.args and agent.args[1] == adapter then
                 if agent.name == "Horon Agent" then
                     agent.name = "Horon"
                     cx.settings:set("agents.custom", agents)
                 end
                 return true
             end
-            if agent.command == "horon" and agent.args[1] == "acp" then
+            if is_horon_acp_entry(agent.command, agent.args) then
                 return true
             end
             cx:toast("error", "Horon", "The custom agent ID 'horon' is in use. Rename it in Settings → Agents.")

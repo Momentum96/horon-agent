@@ -64,7 +64,7 @@ const PATCH_LINE_CHARS: usize = 400;
 /// A preview whose paths were cut would not be the set the user approved, and a
 /// confirmation for it would be a confirmation of something unseen, so a staged
 /// set past this bound is refused and the user commits it from a shell.
-const REVIEW_FILES: usize = 256;
+pub(crate) const REVIEW_FILES: usize = 256;
 
 /// Most untracked paths named in one `/diff`.
 const UNTRACKED_ROWS: usize = 8;
@@ -474,8 +474,38 @@ impl Scratch {
         let truncated = bytes.len() as u64 > limit;
         if truncated {
             bytes.truncate(limit as usize);
+            // Back off an incomplete trailing UTF-8 sequence when a byte cap
+            // cuts inside a multi-byte character (such as Korean diff text).
+            trim_incomplete_utf8_tail(&mut bytes);
         }
         Ok((bytes, truncated))
+    }
+}
+
+/// Remove an incomplete trailing UTF-8 multi-byte sequence cut off by a byte
+/// limit so lossy decoding does not emit a spurious replacement character.
+fn trim_incomplete_utf8_tail(bytes: &mut Vec<u8>) {
+    let mut back = 0usize;
+    while back < 4 && back < bytes.len() {
+        let idx = bytes.len() - 1 - back;
+        let byte = bytes[idx];
+        if byte < 0x80 {
+            return;
+        }
+        if byte >= 0xC0 {
+            let expected = if byte < 0xE0 {
+                2
+            } else if byte < 0xF0 {
+                3
+            } else {
+                4
+            };
+            if back + 1 < expected {
+                bytes.truncate(idx);
+            }
+            return;
+        }
+        back += 1;
     }
 }
 
@@ -693,7 +723,7 @@ impl Repo {
             .out
             .split(|byte| *byte == 0)
             .filter(|field| !field.is_empty())
-            .map(|field| String::from_utf8_lossy(field).into_owned())
+            .map(|field| sanitize_git_display(&String::from_utf8_lossy(field)))
             .collect();
         let more = captured.truncated || paths.len() > UNTRACKED_ROWS;
         Ok((paths.into_iter().take(UNTRACKED_ROWS).collect(), more))
@@ -875,7 +905,7 @@ impl Repo {
         if !captured.ok {
             return Err(Refusal::Git(captured.detail()));
         }
-        Ok(captured.text().trim().to_string())
+        Ok(sanitize_git_display(captured.text().trim()))
     }
 }
 
@@ -1006,7 +1036,9 @@ pub(crate) fn commit(review: &Review) -> Result<Committed, Refusal> {
     if repo.head_ref()?.as_deref() != Some(review.reference.as_str()) || repo.head()? != review.head {
         return Err(stale(review, "HEAD"));
     }
-    let expected = review.head.clone().unwrap_or_else(|| ZERO_OID.to_string());
+    // Match the object id width (40 hex for SHA-1, 64 hex for SHA-256) when
+    // updating a branch that has no commit yet.
+    let expected = review.head.clone().unwrap_or_else(|| "0".repeat(written.len()));
     repo.update_ref(&review.reference, &written, &expected)?;
     let subject = repo.subject(&written)?;
     let changes = repo.commit_changes(&written)?;
@@ -1048,14 +1080,30 @@ fn stale(review: &Review, moved: &'static str) -> Refusal {
     }
 }
 
-/// The object name a reference that does not exist yet is expected at.
-const ZERO_OID: &str = "0000000000000000000000000000000000000000";
+/// Escape control characters and strip ANSI escapes from git paths and
+/// subjects shown in `/diff` and `/commit`, so filenames containing newlines
+/// or escape sequences cannot spoof extra review lines.
+fn sanitize_git_display(raw: &str) -> String {
+    let stripped = crate::look::strip_ansi_escapes(raw);
+    if !stripped.chars().any(char::is_control) {
+        return stripped.into_owned();
+    }
+    let mut out = String::with_capacity(stripped.len());
+    for ch in stripped.chars() {
+        if ch.is_control() {
+            out.extend(ch.escape_default());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
 
 /// Read `--name-status -z` or `--raw -z --no-renames` output into changes.
 ///
 /// The NUL-separated pairs are status (or raw metadata ending with status) and
 /// path, in that order, with no quoting to undo: a path may hold a space, a
-/// newline or a leading dash and still be exactly the bytes git wrote.
+/// newline or a leading dash and still be safely formatted for review.
 fn parse_status(bytes: &[u8], raw: bool) -> Vec<Change> {
     let mut fields = bytes.split(|byte| *byte == 0);
     let mut changes = Vec::new();
@@ -1077,7 +1125,7 @@ fn parse_status(bytes: &[u8], raw: bool) -> Vec<Change> {
         let status = String::from_utf8_lossy(status_bytes);
         changes.push(Change {
             status: status.chars().next().unwrap_or('?'),
-            path: String::from_utf8_lossy(path).into_owned(),
+            path: sanitize_git_display(&String::from_utf8_lossy(path)),
         });
     }
     changes
@@ -1092,12 +1140,13 @@ fn bounded_patch(text: &str, cut_by_read: bool) -> (String, bool) {
             cut = true;
             break;
         }
-        let piece: String = line
+        let stripped = crate::look::strip_ansi_escapes(line);
+        let piece: String = stripped
             .chars()
             .take(PATCH_LINE_CHARS)
             .filter(|character| *character == '\t' || !character.is_control())
             .collect();
-        if line.chars().count() > PATCH_LINE_CHARS {
+        if stripped.chars().count() > PATCH_LINE_CHARS {
             cut = true;
         }
         if !kept.is_empty() {

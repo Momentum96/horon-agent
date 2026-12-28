@@ -222,3 +222,263 @@ async fn envelope_patch_keeps_crlf_and_a_missing_final_newline() {
     );
     assert_eq!(std::fs::read(&bare).expect("bare"), b"replaced");
 }
+
+#[tokio::test]
+async fn envelope_patch_refuses_context_with_another_indentation() {
+    let _env = TestEnv::new();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let file = dir.path().join("code.py");
+    let original = "class A:\n    def f(self):\n        b = 2\n        c = 3\n";
+    std::fs::write(&file, original).expect("seed");
+
+    let refused = run_patch(
+        dir.path(),
+        "envelope-indentation",
+        "*** Begin Patch\n*** Update File: code.py\n@@\n   b = 2\n-  c = 3\n+  c = 4\n*** End Patch",
+    )
+    .await;
+    assert_eq!(refused.verdict, Some(crate::tool::ToolVerdict::Failed));
+    assert_eq!(std::fs::read_to_string(&file).expect("unchanged"), original);
+
+    // The `@@` anchor is never written, so it may leave its indentation out.
+    let applied = run_patch(
+        dir.path(),
+        "envelope-indentation",
+        "*** Begin Patch\n*** Update File: code.py\n@@ def f(self):\n         b = 2\n-        c = 3\n+        c = 4\n*** End Patch",
+    )
+    .await;
+    assert!(!body(&applied).contains('✗'), "{}", body(&applied));
+    assert_eq!(
+        std::fs::read_to_string(&file).expect("patched"),
+        "class A:\n    def f(self):\n        b = 2\n        c = 4\n"
+    );
+}
+
+#[tokio::test]
+async fn edits_of_the_first_line_keep_a_byte_order_mark() {
+    let _env = TestEnv::new();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let file = dir.path().join("Program.cs");
+    std::fs::write(&file, "\u{feff}using System;\nend\n").expect("seed");
+    let session = "byte-order-mark";
+
+    let listing = crate::tool::read::ReadTool::new()
+        .execute(
+            json!({"file_path": "Program.cs", "hashline": true}),
+            ctx(dir.path(), session),
+        )
+        .await
+        .expect("read")
+        .output;
+    let anchor = listing
+        .trim_start()
+        .split(':')
+        .next()
+        .expect("first anchor")
+        .to_string();
+    crate::tool::edit::EditTool::new()
+        .execute(
+            json!({"file_path": "Program.cs", "ops": [{"start_anchor": anchor, "new_text": "using System.IO;"}]}),
+            ctx(dir.path(), session),
+        )
+        .await
+        .expect("the anchor `read` printed is accepted");
+    let patched = run_patch(
+        dir.path(),
+        session,
+        "*** Begin Patch\n*** Update File: Program.cs\n@@\n using System.IO;\n-end\n+END\n*** End Patch",
+    )
+    .await;
+
+    assert!(!listing.contains('\u{feff}'), "{listing:?}");
+    assert!(!body(&patched).contains('✗'), "{}", body(&patched));
+    assert_eq!(
+        std::fs::read_to_string(&file).expect("edited"),
+        "\u{feff}using System.IO;\nEND\n"
+    );
+}
+
+#[tokio::test]
+async fn preflight_rejects_non_regular_targets_before_mutating_earlier_korean_files() {
+    let _env = TestEnv::new();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let good = dir.path().join("한글.txt");
+    let original = "첫째줄\n둘째줄\n";
+    std::fs::write(&good, original).expect("seed good");
+    std::fs::create_dir(dir.path().join("existing_dir")).expect("mkdir");
+
+    // Hunk 1 is valid, Hunk 2 tries to overwrite or delete a directory -> preflight must leave 한글.txt untouched.
+    for second_hunk in [
+        "*** Add File: existing_dir\n+nope",
+        "*** Delete File: existing_dir",
+        "*** Update File: 한글.txt\n*** Move to: existing_dir\n@@\n-첫째줄\n+변경",
+    ] {
+        let patch =
+            format!("*** Begin Patch\n*** Update File: 한글.txt\n@@\n-둘째줄\n+수정됨\n{second_hunk}\n*** End Patch");
+        let out = run_patch(dir.path(), "preflight-non-regular", &patch).await;
+        assert_eq!(out.verdict, Some(crate::tool::ToolVerdict::Failed), "{second_hunk}");
+        assert_eq!(
+            std::fs::read_to_string(&good).expect("read good"),
+            original,
+            "earlier hunk must stay untouched when preflight rejects {second_hunk}"
+        );
+    }
+
+    // FIFO destination must also be rejected before mutating 한글.txt or blocking.
+    let fifo = dir.path().join("pipe.fifo");
+    if std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .is_ok_and(|s| s.success() && fifo.exists())
+    {
+        let patch = "*** Begin Patch\n*** Update File: 한글.txt\n@@\n-둘째줄\n+수정됨\n*** Add File: pipe.fifo\n+blocked\n*** End Patch";
+        let err = ApplyPatchTool
+            .execute(json!({ "patch_text": patch }), ctx(dir.path(), "preflight-fifo"))
+            .await
+            .expect_err("FIFO destination must be rejected");
+        assert!(
+            err.to_string().contains("named pipe") || err.to_string().contains("not a regular file"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_to_string(&good).expect("read good"), original);
+    }
+}
+
+#[tokio::test]
+async fn self_move_preserves_file_and_preflight_blocks_file_parent_and_generated_overwrite() {
+    let _env = TestEnv::new();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let target = dir.path().join("한글.txt");
+    std::fs::write(&target, "첫째줄\n둘째줄\n").expect("seed target");
+
+    // Moving a file onto an alias of itself (`./한글.txt`) must update in place without deleting it.
+    let self_move =
+        "*** Begin Patch\n*** Update File: 한글.txt\n*** Move to: ./한글.txt\n@@\n-둘째줄\n+수정됨\n*** End Patch";
+    let out = run_patch(dir.path(), "self-move", self_move).await;
+    assert_ne!(out.verdict, Some(crate::tool::ToolVerdict::Failed), "{}", out.output);
+    assert_eq!(
+        std::fs::read_to_string(&target).expect("file must still exist after self-move"),
+        "첫째줄\n수정됨\n"
+    );
+
+    // AddFile whose parent is an existing regular file must fail preflight before mutating earlier hunks.
+    let parent_file = dir.path().join("not_a_dir");
+    std::fs::write(&parent_file, "blocker").expect("seed blocker");
+    let bad_parent = "*** Begin Patch\n*** Update File: 한글.txt\n@@\n-수정됨\n+변하면안됨\n*** Add File: not_a_dir/child.txt\n+nope\n*** End Patch";
+    let out = run_patch(dir.path(), "bad-parent", bad_parent).await;
+    assert_eq!(out.verdict, Some(crate::tool::ToolVerdict::Failed));
+    assert_eq!(std::fs::read_to_string(&target).expect("unchanged"), "첫째줄\n수정됨\n");
+
+    // Unified diff deleting a directory or creating under a regular file must also fail preflight atomically.
+    std::fs::create_dir(dir.path().join("keep_dir")).expect("mkdir");
+    for bad_unified in [
+        "--- a/한글.txt\n+++ b/한글.txt\n@@ -1,2 +1,2 @@\n 첫째줄\n-수정됨\n+변하면안됨\n--- a/keep_dir\n+++ /dev/null\n",
+        "--- a/한글.txt\n+++ b/한글.txt\n@@ -1,2 +1,2 @@\n 첫째줄\n-수정됨\n+변하면안됨\n--- /dev/null\n+++ b/not_a_dir/child.txt\n@@ -0,0 +1 @@\n+nope\n",
+    ] {
+        let out = run_patch(dir.path(), "bad-unified", bad_unified).await;
+        assert_eq!(out.verdict, Some(crate::tool::ToolVerdict::Failed), "{bad_unified}");
+        assert_eq!(std::fs::read_to_string(&target).expect("unchanged"), "첫째줄\n수정됨\n");
+    }
+
+    // Overwriting an existing @generated file via AddFile must be refused by generated_guard.
+    let generated = dir.path().join("schema.rs");
+    std::fs::write(&generated, "// @generated by codegen\npub struct X;\n").expect("seed generated");
+    let overwrite_gen = "*** Begin Patch\n*** Add File: schema.rs\n+pub struct Replaced;\n*** End Patch";
+    let err = ApplyPatchTool
+        .execute(json!({ "patch_text": overwrite_gen }), ctx(dir.path(), "gen-overwrite"))
+        .await
+        .expect_err("AddFile overwriting existing @generated file must be refused");
+    assert!(err.to_string().contains("auto-generated"), "{err}");
+    assert!(
+        std::fs::read_to_string(&generated)
+            .expect("read")
+            .contains("@generated")
+    );
+}
+
+#[test]
+fn names_in_a_diff_are_read_as_git_writes_them() {
+    use crate::tool::patch::git_headers::{name, same_path};
+    assert_eq!(name("a/x y.txt\t2026-01-01"), "a/x y.txt");
+    assert_eq!(name("\"b/\\355\\225\\234 \\\"q\\\"\\\\.txt\"\t"), "b/한 \"q\"\\.txt");
+    // Not a name in quotes: it does not end, or is no text.
+    assert_eq!(name("\"b/x"), "\"b/x");
+    assert_eq!(name("\"b/\\377\""), "\"b/\\377\"");
+
+    assert_eq!(same_path("diff --git a/x y.txt b/x y.txt").as_deref(), Some("x y.txt"));
+    let quoted = "diff --git \"a/\\355\\225\\234\" \"b/\\355\\225\\234\"";
+    assert_eq!(same_path(quoted).as_deref(), Some("한"));
+    assert_eq!(same_path("diff --git a/x b/yy"), None);
+    assert_eq!(same_path("diff --git "), None);
+}
+
+/// What `git diff` prints, with the changes that have no hunks.
+#[tokio::test]
+async fn a_git_diff_applies_with_quoted_names_and_empty_files() {
+    let _env = TestEnv::new();
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("한.txt"), "one\n").unwrap();
+    std::fs::write(dir.path().join("gone.txt"), "").unwrap();
+    let patch = "diff --git \"a/\\355\\225\\234.txt\" \"b/\\355\\225\\234.txt\"\nold mode 100644\nnew mode 100755\nindex 5626abf..814f4a4\n--- \"a/\\355\\225\\234.txt\"\n+++ \"b/\\355\\225\\234.txt\"\n@@ -1 +1,2 @@\n one\n+two\ndiff --git a/new empty.txt b/new empty.txt\nnew file mode 100644\nindex 0000000..e69de29\ndiff --git a/gone.txt b/gone.txt\ndeleted file mode 100644\nindex e69de29..0000000\n";
+    let output = run_patch(dir.path(), "git-diff", patch).await;
+    let text = body(&output);
+    assert!(
+        text.contains("한.txt: modified (1 hunks); mode 100755 not set"),
+        "{text}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("한.txt")).unwrap(),
+        "one\ntwo\n"
+    );
+    assert_eq!(std::fs::read_to_string(dir.path().join("new empty.txt")).unwrap(), "");
+    assert!(!dir.path().join("gone.txt").exists());
+}
+
+/// Leaving a change out would report a patch as applied that is not.
+#[tokio::test]
+async fn a_git_change_the_tool_cannot_make_fails_the_whole_patch() {
+    let _env = TestEnv::new();
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+    let edit = "diff --git a/a.txt b/a.txt\nindex 5626abf..814f4a4 100644\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-one\n+two\n";
+    for (change, reason) in [
+        (
+            "diff --git a/x b/y\nsimilarity index 100%\nrename from x\nrename to y\n",
+            "renames x to y",
+        ),
+        (
+            "diff --git a/x b/y\nsimilarity index 100%\ncopy from x\ncopy to y\n",
+            "copies x to y",
+        ),
+        (
+            "diff --git a/i.png b/i.png\nindex 1..2 100644\nBinary files a/i.png and b/i.png differ\n",
+            "binary file",
+        ),
+        (
+            "diff --git a/a.sh b/a.sh\nold mode 100644\nnew mode 100755\n",
+            "only changes a file mode",
+        ),
+        (
+            "diff --git a/l b/l\nnew file mode 120000\nindex 0000000..1\n--- /dev/null\n+++ b/l\n@@ -0,0 +1 @@\n+a.txt\n",
+            "symbolic link",
+        ),
+    ] {
+        let input = json!({ "patch_text": format!("{edit}{change}") });
+        let error = match ApplyPatchTool.execute(input, ctx(dir.path(), "git-change")).await {
+            Ok(output) => panic!("applied: {}", output.output),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains(reason), "{error}");
+        assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "one\n");
+    }
+}
+
+#[tokio::test]
+async fn a_hunk_with_another_line_number_says_where_its_lines_are() {
+    let _env = TestEnv::new();
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("a.txt"), "new\nnew\none\ntwo\n").unwrap();
+    let patch = "--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@\n one\n-two\n+three\n";
+    let text = body(&run_patch(dir.path(), "moved-hunk", patch).await);
+    assert!(text.contains("the same lines start at line 3"), "{text}");
+}

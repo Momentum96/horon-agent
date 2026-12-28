@@ -26,9 +26,12 @@ impl ReplaceTool {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ReplaceInput {
     #[serde(default)]
     intent: Option<String>,
+    #[serde(default, rename = "accept_large_output")]
+    _accept_large_output: Option<bool>,
     pattern: String,
     replacement: String,
     /// File or directory. Defaults to the working directory.
@@ -68,6 +71,13 @@ impl Matcher {
             .dot_matches_new_line(input.multiline)
             .build()
             .with_context(|| format!("invalid regex: {}", input.pattern))?;
+        if input.regex
+            && let Some(name) = unknown_reference(&regex, &input.replacement)
+        {
+            anyhow::bail!(
+                "The replacement names capture group {name:?}, which the pattern does not define, so nothing was written. Write ${{1}} to end a group's name before more text, or $$ for a literal $."
+            );
+        }
         Ok(Self {
             regex,
             literal: !input.regex,
@@ -80,6 +90,7 @@ impl Matcher {
         if count == 0 {
             return (content.to_string(), 0);
         }
+        let replacement = &*super::file_write::in_line_endings_of(content, replacement);
         let replaced = if self.literal {
             self.regex.replace_all(content, NoExpand(replacement))
         } else {
@@ -87,6 +98,39 @@ impl Matcher {
         };
         (replaced.into_owned(), count)
     }
+}
+
+/// The first group reference in `replacement` that `regex` does not define.
+///
+/// The regex crate expands one to nothing, so `$1xt` (the group named `1xt`)
+/// would delete every match without a word.
+fn unknown_reference<'a>(regex: &Regex, replacement: &'a str) -> Option<&'a str> {
+    let mut rest = replacement;
+    while let Some(at) = rest.find('$') {
+        rest = &rest[at + 1..];
+        if let Some(after) = rest.strip_prefix('$') {
+            rest = after;
+            continue;
+        }
+        let braced = rest.strip_prefix('{').and_then(|inner| inner.split_once('}'));
+        let (name, after) = braced.unwrap_or_else(|| {
+            let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
+            rest.split_at(end.unwrap_or(rest.len()))
+        });
+        rest = after;
+        // A `$` no name follows is plain text.
+        if name.is_empty() && braced.is_none() {
+            continue;
+        }
+        let known = match name.parse::<usize>() {
+            Ok(index) => index < regex.captures_len(),
+            Err(_) => regex.capture_names().flatten().any(|defined| defined == name),
+        };
+        if !known {
+            return Some(name);
+        }
+    }
+    None
 }
 
 struct FileChange {
@@ -163,14 +207,22 @@ impl Tool for ReplaceTool {
             tokio::task::spawn_blocking(move || collect_files(&root, glob.as_deref())).await??
         };
 
+        let workspace = ctx.resolve_path(Path::new("."));
         let mut changes = Vec::new();
         let mut skipped = Vec::new();
+        let walk_mode = !root.is_file();
         let _locks = super::file_lock::lock_all(files.iter().cloned()).await;
         for file in files {
+            if walk_mode
+                && (super::path_policy::enforce_path("write", &file, &ctx).is_err()
+                    || crate::approval_grants::restricted_path_match(&file, ctx.working_dir.as_deref()).is_some())
+            {
+                continue;
+            }
             let (before, on_disk) = match super::client_fs::read_text(&file, &ctx).await? {
                 super::client_fs::TextRead::Client(text) => (text, false),
                 super::client_fs::TextRead::NotFound => continue,
-                super::client_fs::TextRead::Local => match tokio::fs::read_to_string(&file).await {
+                super::client_fs::TextRead::Local => match super::file_write::read_regular_text(&file).await {
                     Ok(text) => (text, true),
                     Err(_) => continue, // binary or unreadable
                 },
@@ -179,7 +231,7 @@ impl Tool for ReplaceTool {
             if count == 0 {
                 continue;
             }
-            let display = display_path(&file, &root);
+            let display = super::path_suffix::relative_display(&workspace, &file);
             if super::generated_guard::refusal(&file, &display).is_some() {
                 skipped.push(display);
                 continue;
@@ -350,15 +402,6 @@ fn collect_files(root: &Path, glob: Option<&str>) -> Result<Vec<PathBuf>> {
     }
     files.sort();
     Ok(files)
-}
-
-fn display_path(path: &Path, root: &Path) -> String {
-    if root.is_file() {
-        return root.display().to_string();
-    }
-    path.strip_prefix(root)
-        .map(|relative| relative.display().to_string())
-        .unwrap_or_else(|_| path.display().to_string())
 }
 
 fn summary_lines(changes: &[FileChange]) -> String {

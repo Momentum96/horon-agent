@@ -32,8 +32,10 @@
 //! why the catastrophic tier is a small, absolute, path-based deny that does
 //! not depend on parsing the command correctly.
 
+mod fresh_paths;
 mod gate;
 mod locals;
+mod loops;
 mod paths;
 mod tokenize;
 
@@ -206,14 +208,16 @@ pub fn assess(command: &str, ctx: &RiskContext) -> RiskAssessment {
 
     // A variable the command itself sets to a literal path is resolved before
     // classification, so `D=$HORON_AGENT_SCRATCH_DIR/x; cat > $D/a` is judged
-    // by the path it writes instead of as an unknowable runtime value.
-    let locals = locals::Locals::collect(
-        &tokenize::tokenize(command),
-        &tokenize::without_heredoc_bodies(command),
-        ctx,
-    );
-    for (index, segment) in tokenize::split_segments(command).into_iter().enumerate() {
-        assess_segment(&locals.substitute(index, segment), ctx, &mut findings);
+    // by the path it writes instead of as an unknowable runtime value. So is a
+    // path `mktemp` makes, and a loop variable for each word it takes.
+    let source = fresh_paths::name(&tokenize::without_heredoc_bodies(command));
+    let tokens = tokenize::tokenize(&source);
+    let locals = locals::Locals::collect(&tokens, &source, ctx);
+    let loops = loops::Loops::collect(&tokens, &source, ctx);
+    for (index, segment) in tokenize::split_segments(&source).into_iter().enumerate() {
+        for segment in loops.variants(index, locals.substitute(index, segment, ctx)) {
+            assess_segment(&segment, ctx, &mut findings);
+        }
     }
 
     // `"$(...)"`, backticks and unquoted heredoc bodies run commands the
@@ -262,7 +266,13 @@ fn reassigns_trusted_variable(command: &str) -> bool {
 fn assess_segment(tokens: &[Token], ctx: &RiskContext, findings: &mut Vec<RiskFinding>) {
     // Shell redirects happen even when a wrapper only prints information.
     for target in tokens.iter().filter(|t| t.is_truncating_redirect_target) {
-        if !is_safe_redirect_sink(&target.text) {
+        if names_a_socket_at_runtime(&target.text) {
+            findings.push(RiskFinding {
+                level: RiskLevel::Confirm,
+                reason: "opens a network address that is computed at runtime".into(),
+                target: Some(target.text.clone()),
+            });
+        } else if !is_safe_redirect_sink(&target.text) {
             let expanded = paths::expand(&target.text, ctx);
             if let Some(finding) = paths::classify_target(&expanded, &target.text, false, ctx) {
                 findings.push(finding);
@@ -412,7 +422,8 @@ fn assess_segment(tokens: &[Token], ctx: &RiskContext, findings: &mut Vec<RiskFi
         false
     };
 
-    if !triggered {
+    let only_prints = matches!(tokens, [_, asked] if matches!(asked.text.as_str(), "--help" | "--version"));
+    if !triggered || only_prints {
         return;
     }
 
@@ -457,6 +468,14 @@ fn assess_segment(tokens: &[Token], ctx: &RiskContext, findings: &mut Vec<RiskFi
     let recursive = triggered && tokens.iter().any(|t| t.is_recursive_flag());
 
     for target in targets {
+        // `dd` only reads its `if=` file: `if=/dev/zero` is how a test file is
+        // made. A value the shell still expands could hold more operands.
+        if program_name == "dd"
+            && target.text.starts_with("if=")
+            && !target.text.contains(['$', '`', '*', '?', '[', '{'])
+        {
+            continue;
+        }
         // `dd`-style `key=value` operands hide the path from a naive scan.
         let raw = target
             .text
@@ -606,10 +625,34 @@ fn is_prefix_assignment(token: &Token) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// Conventional bit buckets are safe *redirect* destinations. They remain
-/// protected when explicitly passed to a destructive command such as `rm`.
+/// Conventional bit buckets and the terminal are safe *redirect* destinations.
+/// They remain protected when explicitly passed to a destructive command such
+/// as `rm`.
 fn is_safe_redirect_sink(raw: &str) -> bool {
-    matches!(raw, "/dev/null" | "/dev/stdout" | "/dev/stderr" | "NUL")
+    matches!(raw, "/dev/null" | "/dev/stdout" | "/dev/stderr" | "/dev/tty" | "NUL") || is_socket_name(raw)
+}
+
+/// [`is_socket_name`] with a variable in the address.
+fn names_a_socket_at_runtime(raw: &str) -> bool {
+    raw.contains('$') && is_socket_name(&raw.replace(['$', '{', '}'], ""))
+}
+
+/// `/dev/tcp/HOST/PORT`, which Bash opens as a connection: how a script waits
+/// for a port. No file has that name.
+fn is_socket_name(raw: &str) -> bool {
+    let Some(address) = raw.strip_prefix("/dev/tcp/").or_else(|| raw.strip_prefix("/dev/udp/")) else {
+        return false;
+    };
+    address.split_once('/').is_some_and(|(host, port)| {
+        host.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
+            && !port.is_empty()
+            && port
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    })
 }
 
 #[cfg(test)]

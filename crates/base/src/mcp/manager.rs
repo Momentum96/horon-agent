@@ -87,29 +87,40 @@ struct McpWatchState {
     session_id: String,
 }
 
+fn lock_unpoisoned<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 impl McpWatchState {
     /// Per-server connect lock, shared by every path that can spawn a process.
     fn connect_lock(&self, server: &str) -> Arc<Mutex<()>> {
-        let mut locks = self
-            .connect_locks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Arc::clone(locks.entry(server.to_string()).or_default())
+        Arc::clone(
+            lock_unpoisoned(&self.connect_locks)
+                .entry(server.to_string())
+                .or_default(),
+        )
     }
 
-    fn config_snapshot(&self) -> McpConfig {
-        self.config
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+    fn server_config(&self, server: &str) -> Option<McpServerConfig> {
+        lock_unpoisoned(&self.config).servers.get(server).cloned()
+    }
+
+    fn remember_server(&self, server: &str, config: &McpServerConfig) {
+        lock_unpoisoned(&self.config)
+            .servers
+            .insert(server.to_string(), config.clone());
+    }
+
+    fn forget_server(&self, server: &str) {
+        lock_unpoisoned(&self.config).servers.remove(server);
+    }
+
+    fn replace_config(&self, config: McpConfig) {
+        *lock_unpoisoned(&self.config) = config;
     }
 
     fn notify_tools_changed(&self, server: &str) {
-        let callback = self
-            .on_tools_changed
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
+        let callback = lock_unpoisoned(&self.on_tools_changed).clone();
         if let Some(callback) = callback {
             callback(server.to_string());
         }
@@ -117,7 +128,7 @@ impl McpWatchState {
 
     /// Remaining suspension for a server, in whole seconds.
     fn suspension_seconds(&self, server: &str) -> Option<u64> {
-        let mut breaker = self.breaker.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut breaker = lock_unpoisoned(&self.breaker);
         let state = breaker.get_mut(server)?;
         let until = state.suspended_until?;
         let now = Instant::now();
@@ -132,7 +143,7 @@ impl McpWatchState {
     /// repeated failure. Returns the suspension message when it just tripped.
     fn record_attempt(&self, server: &str) -> Option<String> {
         let now = Instant::now();
-        let mut breaker = self.breaker.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut breaker = lock_unpoisoned(&self.breaker);
         let state = breaker.entry(server.to_string()).or_default();
         state
             .attempts
@@ -147,7 +158,7 @@ impl McpWatchState {
     }
 
     fn record_success(&self, server: &str) {
-        let mut breaker = self.breaker.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut breaker = lock_unpoisoned(&self.breaker);
         if let Some(state) = breaker.get_mut(server) {
             state.attempts.clear();
             state.suspended_until = None;
@@ -155,31 +166,19 @@ impl McpWatchState {
     }
 
     fn reset_breaker(&self) {
-        self.breaker
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
+        lock_unpoisoned(&self.breaker).clear();
     }
 
     fn mark_shutting_down(&self, server: &str) {
-        self.shutting_down
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(server.to_string());
+        lock_unpoisoned(&self.shutting_down).insert(server.to_string());
     }
 
     fn clear_shutting_down(&self, server: &str) {
-        self.shutting_down
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(server);
+        lock_unpoisoned(&self.shutting_down).remove(server);
     }
 
     fn is_shutting_down(&self, server: &str) -> bool {
-        self.shutting_down
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .contains(server)
+        lock_unpoisoned(&self.shutting_down).contains(server)
     }
 
     /// The live handle for a server, from either connection map.
@@ -475,6 +474,7 @@ impl McpManager {
                 pool.connect_server(name, config).await?;
                 if let Some(handle) = pool.get_handle(name).await {
                     self.pool_handles.write().await.insert(name.to_string(), handle.clone());
+                    self.watch.remember_server(name, config);
                     self.watch.record_success(name);
                     self.watch_connection(name, &handle);
                 }
@@ -587,6 +587,7 @@ impl McpManager {
         drop(connecting);
 
         if let Some(handle) = handle {
+            self.watch.remember_server(name, config);
             self.watch.record_success(name);
             self.watch_connection(name, &handle);
         }
@@ -596,9 +597,12 @@ impl McpManager {
 
     /// Disconnect from a server
     pub async fn disconnect(&self, name: &str) -> Result<()> {
-        // An intentional disconnect must not trip the reconnect ladder; the
-        // watcher checks this flag when the transport-closed signal arrives.
+        // An intentional disconnect must not trip the reconnect ladder or
+        // resurrect an ad-hoc server not present in the static config.
         self.watch.mark_shutting_down(name);
+        if !self.config.servers.contains_key(name) {
+            self.watch.forget_server(name);
+        }
         // Check if it's a pool handle; drop the map lock before awaiting pool work.
         let removed_pooled = self.pool_handles.write().await.remove(name).is_some();
         if removed_pooled {
@@ -649,6 +653,7 @@ impl McpManager {
         if !owned.is_empty() {
             futures::future::join_all(owned.iter_mut().map(McpClient::shutdown)).await;
         }
+        self.watch.replace_config(self.config.clone());
     }
 
     /// Get list of connected server names
@@ -710,7 +715,7 @@ impl McpManager {
         let schema_cache = super::McpSchemaCache::load_cached();
 
         for (server, config) in &self.config.servers {
-            if !config.is_enabled() {
+            if !config.is_enabled() || !super::hosted::permits_server_config(server, config) {
                 continue;
             }
             if let Some(cached) = schema_cache.tools_for(server, config) {
@@ -729,68 +734,62 @@ impl McpManager {
         tools.into_iter().map(|((server, _), tool)| (server, tool)).collect()
     }
 
-    /// Call a tool on a specific server.
-    ///
-    /// Connect-on-first-call: if the server is configured but not yet connected
-    /// (e.g. because we advertised its tools early from the on-disk schema cache
-    /// while the background connection was still settling), this connects it
-    /// first, bounded by `CONNECT_ON_CALL_TIMEOUT`. This is the latency we
-    /// deliberately deferred from spawn — paid only when a tool is actually
-    /// used, never blocking startup.
-    pub async fn call_tool(&self, server: &str, tool: &str, arguments: serde_json::Value) -> Result<ToolCallResult> {
+    /// Resolve the live [`McpHandle`] for `server`, connecting on first use (and
+    /// reconnecting once if the transport was already gone before send). Callers
+    /// holding an `RwLockReadGuard<McpManager>` should drop it before awaiting
+    /// [`McpHandle::call_tool`] so a slow server never stalls manager writes.
+    pub async fn resolve_tool_handle(&self, server: &str, tool: &str) -> Result<McpHandle> {
         if let Some(seconds) = self.watch.suspension_seconds(server) {
             anyhow::bail!(
                 "MCP server '{server}' is suspended after repeated connection failures; \
                  retry in {seconds}s or run the mcp tool with action=reload."
             );
         }
-
-        // Whether a live connection existed before this attempt. A call that
-        // started on a live handle may already have reached the server, so its
-        // failure is never replayed; only a server that was already gone can be
-        // reconnected and retried.
         if let Some(handle) = self.watch.handle_for(server).await {
-            return handle.call_tool(tool, arguments).await;
+            return Ok(handle);
         }
-        let first = self.call_tool_once(server, tool, arguments.clone()).await;
-        match first {
-            // One reconnect-and-retry, and only when the failure happened
-            // before the request was written: replaying a call the server may
-            // already have executed is how duplicates happen.
-            Err(error) if is_presend_transport_failure(&error) => {
+        match self.connect_for_call(server, tool).await {
+            Err(error) if is_transport_failure(&error) => {
                 crate::logging::info(&format!(
                     "MCP: transport to '{server}' was gone before the request was sent; reconnecting once"
                 ));
                 match self.reconnect_now(server).await {
-                    Ok(()) => self.call_tool_once(server, tool, arguments).await,
+                    Ok(()) => self.connect_for_call(server, tool).await,
                     Err(reconnect_error) => {
                         Err(error.context(format!("MCP reconnect for '{server}' failed: {reconnect_error:#}")))
                     }
                 }
             }
-            other => other,
+            connected => connected,
         }
     }
 
-    async fn call_tool_once(&self, server: &str, tool: &str, arguments: serde_json::Value) -> Result<ToolCallResult> {
+    /// Call a tool on a specific server, connecting on first use if needed.
+    pub async fn call_tool(&self, server: &str, tool: &str, arguments: serde_json::Value) -> Result<ToolCallResult> {
+        let handle = self.resolve_tool_handle(server, tool).await?;
+        handle.call_tool(tool, arguments).await
+    }
+
+    /// The handle a call to `tool` goes through, connecting its server first
+    /// when it is configured or was connected dynamically.
+    async fn connect_for_call(&self, server: &str, tool: &str) -> Result<McpHandle> {
         // Fast path: already connected. Clone the handle and drop the read
         // guard before awaiting the RPC so a disconnect can stop an in-flight
         // server without waiting out the request timeout.
         if let Some(handle) = self.watch.handle_for(server).await {
-            return handle.call_tool(tool, arguments).await;
+            return Ok(handle);
         }
 
-        // Not connected yet. If the server is configured, connect-on-first-call.
-        if let Some(config) = self.config.servers.get(server).cloned() {
+        // Not connected yet. If the server is configured or was connected dynamically, connect on call.
+        if let Some(config) = self.watch.server_config(server) {
             crate::logging::info(&format!(
                 "MCP: connecting to '{server}' on first tool call (connect-on-first-call)"
             ));
             let connect = self.connect(server, &config);
             match tokio::time::timeout(CONNECT_ON_CALL_TIMEOUT, connect).await {
                 Ok(Ok(())) => {
-                    // Retry once now that we should be connected.
                     if let Some(handle) = self.watch.handle_for(server).await {
-                        return handle.call_tool(tool, arguments).await;
+                        return Ok(handle);
                     }
                     anyhow::bail!("MCP server '{server}' connected but exposed no handle for tool '{tool}'");
                 }
@@ -807,7 +806,14 @@ impl McpManager {
             }
         }
 
-        anyhow::bail!("MCP server '{}' not connected", server)
+        let mut names: Vec<String> = lock_unpoisoned(&self.watch.config).servers.keys().cloned().collect();
+        names.sort_unstable();
+        let names = if names.is_empty() {
+            "none".to_owned()
+        } else {
+            names.join(", ")
+        };
+        anyhow::bail!("MCP server '{server}' is not configured. Configured servers: {names}")
     }
 
     /// Handle for `server`, connecting a configured server on first use exactly
@@ -817,7 +823,7 @@ impl McpManager {
         if let Some(handle) = self.watch.handle_for(server).await {
             return Ok(handle);
         }
-        let Some(config) = self.config.servers.get(server).cloned() else {
+        let Some(config) = self.watch.server_config(server) else {
             anyhow::bail!("MCP server '{server}' is not connected or configured");
         };
         crate::logging::info(&format!(
@@ -840,7 +846,7 @@ impl McpManager {
     /// Reconnect a server once, replacing a closed connection. Used by the
     /// pre-send retry path; the background ladder handles unprompted recovery.
     async fn reconnect_now(&self, server: &str) -> Result<()> {
-        let Some(config) = self.config.servers.get(server).cloned() else {
+        let Some(config) = self.watch.server_config(server) else {
             anyhow::bail!("MCP server '{server}' is not configured");
         };
         if let Some(seconds) = self.watch.suspension_seconds(server) {
@@ -880,7 +886,7 @@ impl McpManager {
         if self.watch.is_connected(server).await {
             return Ok(());
         }
-        let Some(config) = self.config.servers.get(server).cloned() else {
+        let Some(config) = self.watch.server_config(server) else {
             anyhow::bail!("MCP server '{server}' is not configured");
         };
         match tokio::time::timeout(timeout, self.connect(server, &config)).await {
@@ -894,21 +900,11 @@ impl McpManager {
         // Disconnect all (releases pool handles, shuts down owned)
         self.disconnect_all().await;
 
-        // Reload config
+        // Reload config and clear the breaker (the escape hatch in the suspension message).
         self.config = McpConfig::load_for_dir(self.project_dir.as_deref());
-        *self
-            .watch
-            .config
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = self.config.clone();
-        // An explicit reload is the escape hatch the suspension message points
-        // at, so it must clear the breaker.
+        self.watch.replace_config(self.config.clone());
         self.watch.reset_breaker();
-        self.watch
-            .shutting_down
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
+        lock_unpoisoned(&self.watch.shutting_down).clear();
 
         // If we have a pool, reload it too (reconnects shared servers)
         if let Some(pool) = &self.pool {
@@ -927,6 +923,7 @@ impl McpManager {
     /// Add or replace one server in this manager's own config. Nothing is
     /// written to disk and nothing connects until [`Self::connect`] is called.
     pub fn insert_server(&mut self, name: String, config: McpServerConfig) {
+        self.watch.remember_server(&name, &config);
         self.config.servers.insert(name, config);
     }
 
@@ -998,13 +995,9 @@ fn estimate_tool_bytes(tool: &McpToolDef) -> usize {
         + crate::process_memory::estimate_json_bytes(&tool.input_schema)
 }
 
-/// Whether a failed MCP call is safe to retry.
-///
-/// Only failures that happened before the request was written qualify: a
-/// connect error, a handle that was already closed, or a transport that died
-/// while the request was still queued. A request the server received and then
-/// failed or timed out is never replayed — the server may have executed it.
-fn is_presend_transport_failure(error: &anyhow::Error) -> bool {
+/// Whether connecting failed because the transport was lost, which another
+/// attempt may cure. The call itself has not been sent by then.
+fn is_transport_failure(error: &anyhow::Error) -> bool {
     let text = format!("{error:#}").to_ascii_lowercase();
     if text.contains("request timeout") {
         return false;
@@ -1019,6 +1012,7 @@ fn is_presend_transport_failure(error: &anyhow::Error) -> bool {
         "transport closed",
         "not connected",
         "connection closed",
+        "exited before it answered",
         "failed to send request",
         // Remote: an HTTP failure on session initialization means nothing was
         // accepted yet.
@@ -1202,10 +1196,7 @@ async fn reconnect_once(server: &str, state: &Arc<McpWatchState>) -> Result<McpH
         return Ok(handle);
     }
     let config = state
-        .config_snapshot()
-        .servers
-        .get(server)
-        .cloned()
+        .server_config(server)
         .with_context(|| format!("MCP server '{server}' is no longer configured"))?;
     state.record_attempt(server);
     if config.shared

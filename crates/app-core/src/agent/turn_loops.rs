@@ -1,6 +1,7 @@
 use super::response_recovery::MalformedToolCallInfo;
+use super::tools::{turn_print as print, turn_println as println};
 use super::*;
-use crate::{terminal_eprintln as eprintln, terminal_print as print, terminal_println as println};
+use crate::terminal_eprintln as eprintln;
 use futures::FutureExt;
 use std::panic::AssertUnwindSafe;
 
@@ -425,6 +426,8 @@ impl Agent {
         // The loop guard ends the turn through the ordinary stop path, so the
         // outcome alone cannot name it. This is the one place that observes it.
         self.observe_stop_cause(StopProvenance::LoopGuard);
+        // `horon run` reads this to report an unfinished turn and exit 1.
+        self.last_guardrail_notice = Some(notice.to_string());
         self.add_message_with_display_role(
             Role::Assistant,
             vec![ContentBlock::Text {
@@ -458,8 +461,8 @@ impl Agent {
         self.current_turn_system_reminder = None;
         match outcome {
             Ok(result) => {
-                self.settle_soft_interrupt_turn(&mut in_flight, result.is_ok() && !self.is_graceful_shutdown())
-                    .await;
+                let apply = result.is_ok() && !self.is_graceful_shutdown();
+                self.settle_soft_interrupt_turn(&mut in_flight, apply).await;
                 self.settle_turn_outcome(result.is_err());
                 // The run id and cause are captured from the turn that just
                 // ended, so a late stop can never describe a newer run.
@@ -628,8 +631,7 @@ impl Agent {
                 Ok(stream) => stream,
                 Err(e) => {
                     self.record_failed_credential_route(&e.to_string());
-                    let attached_client = crate::server::session_has_attached_client(&self.session.id);
-                    match self.handle_provider_error(&e, attached_client).await {
+                    match self.handle_provider_error(&e, None).await {
                         ProviderErrorAction::Resend { .. } => continue,
                         ProviderErrorAction::Stop(error) => {
                             self.observe_stop_cause(cause_for_turn_failure(&error.to_string()));
@@ -690,7 +692,7 @@ impl Agent {
             let mut usage_cache_creation: Option<u64> = None;
             let mut saw_message_end = false;
             let mut stop_reason: Option<String> = None;
-            let mut _thinking_start: Option<Instant> = None;
+            let mut thinking_line_open = false;
             let provider_name = self.provider.name().to_string();
             let store_reasoning_content = crate::provider::stores_reasoning_content_for_context(&provider_name);
             let mut reasoning_content = String::new();
@@ -707,7 +709,7 @@ impl Agent {
             let mut retry_after_compaction = false;
             let mut retry_after_recovery = false;
             let mut retry_after_stream_drop = false;
-            let mut prose_repeat_stop = false;
+            let mut text_guard_outcome = super::stream_rules::BlockingTextGuardOutcome::Continue;
             let mut prose_guard = crate::config::config()
                 .features
                 .repeat_guard
@@ -727,8 +729,7 @@ impl Agent {
                     Err(e) => {
                         let err_str = format!("{e:#}");
                         self.record_failed_credential_route(&err_str);
-                        let attached_client = crate::server::session_has_attached_client(&self.session.id);
-                        match self.handle_provider_error(&e, attached_client).await {
+                        match self.handle_provider_error(&e, None).await {
                             ProviderErrorAction::Resend { .. } => {
                                 // A resend restarts the response, and the partial already
                                 // printed to stdout cannot be retracted there. History is
@@ -804,14 +805,15 @@ impl Agent {
                 let (event, input_tool_id) = call_ids.enter(event, current_tool.as_ref(), &self.session);
                 match event {
                     StreamEvent::ThinkingStart => {
-                        // Track start but don't print - wait for ThinkingDone
-                        _thinking_start = Some(Instant::now());
+                        // Printed with its first text, ended by ThinkingDone.
                     }
                     StreamEvent::ThinkingDelta(thinking_text) => {
                         // Display reasoning content only if enabled
                         if print_output && !self.is_graceful_shutdown() && crate::config::config().display.show_thinking
                         {
-                            crate::terminal_println!("💭 {}", thinking_text);
+                            print!("{}{thinking_text}", if thinking_line_open { "" } else { "💭 " });
+                            io::stdout().flush()?;
+                            thinking_line_open = true;
                         }
                         // Always capture reasoning text so it can be persisted as a
                         // history-only trace, regardless of provider replay support.
@@ -824,28 +826,34 @@ impl Agent {
                     }
                     StreamEvent::ThinkingEnd => {
                         // Don't print here - ThinkingDone has accurate timing
-                        _thinking_start = None;
                     }
                     StreamEvent::ThinkingDone { duration_secs } => {
                         // Bridge provides accurate wall-clock timing
                         if print_output && !self.is_graceful_shutdown() {
+                            if std::mem::take(&mut thinking_line_open) {
+                                println!();
+                            }
                             println!("Thought for {:.1}s\n", duration_secs);
                         }
                     }
                     StreamEvent::TextDelta(text) => {
-                        if print_output && !self.is_graceful_shutdown() {
-                            crate::terminal_print!("{}", text);
-                            io::stdout().flush()?;
-                        }
                         text_content.push_str(&text);
-                        if let Some(sentence) = prose_guard.as_mut().and_then(|guard| guard.feed(&text)) {
-                            logging::warn("Repeated prose detected; stopping the turn");
-                            let notice = self.finish_prose_repeat_stop(&text_content, &sentence)?;
-                            if print_output && !self.is_graceful_shutdown() {
-                                println!("\n{}", notice);
-                            }
-                            prose_repeat_stop = true;
+                        text_guard_outcome = self.check_blocking_text_guards(
+                            &mut stream_rule_state,
+                            &mut prose_guard,
+                            &text_content,
+                            &text,
+                            print_output,
+                        )?;
+                        if !matches!(
+                            text_guard_outcome,
+                            super::stream_rules::BlockingTextGuardOutcome::Continue
+                        ) {
                             break;
+                        }
+                        if print_output && !self.is_graceful_shutdown() {
+                            print!("{}", text);
+                            io::stdout().flush()?;
                         }
                     }
                     StreamEvent::TextSuffixReplace { old_text, new_text } => {
@@ -855,7 +863,7 @@ impl Agent {
                         {
                             // Plain stdout cannot retract already printed deltas.
                             // Still surface the real source links to CLI users.
-                            crate::terminal_print!("\n{}", new_text);
+                            print!("\n{}", new_text);
                             io::stdout().flush()?;
                         }
                     }
@@ -865,10 +873,6 @@ impl Agent {
                         }
                         if trace {
                             eprintln!("\n[trace] tool_use_start name={} id={}", name, id);
-                        }
-                        if print_output && !self.is_graceful_shutdown() {
-                            print!("\n[{}] ", name);
-                            io::stdout().flush()?;
                         }
                         current_tool = Some(id.clone());
                         streaming_tools.entry(id.clone()).or_insert_with(|| {
@@ -909,11 +913,14 @@ impl Agent {
                                 }
                             }
 
-                            if print_output {
-                                // Show brief tool info
-                                print_tool_summary(&tool);
+                            if print_output && !self.is_graceful_shutdown() {
+                                // Emit header and summary together at ToolUseEnd so parallel
+                                // tool calls never clump all `[name]` headers before their
+                                // target paths/commands.
+                                print_tool_summary(&tool)?;
                             }
 
+                            provider_native_items.mark_call(text_content.len());
                             tool_calls.push(tool);
                             if current_tool == input_tool_id {
                                 current_tool = None;
@@ -1156,7 +1163,7 @@ impl Agent {
                         }
                         if print_output {
                             let tokens_str = pre_tokens.map(|t| format!(" ({} tokens)", t)).unwrap_or_default();
-                            crate::terminal_println!("📦 Context compacted ({}){}", trigger, tokens_str);
+                            println!("📦 Context compacted ({}){}", trigger, tokens_str);
                         }
                     }
                     StreamEvent::NativeToolCall {
@@ -1199,8 +1206,7 @@ impl Agent {
                             eprintln!("[trace] stream_error {}", message);
                         }
                         let stream_error: anyhow::Error = StreamError::new(message.clone(), retry_after_secs).into();
-                        let attached_client = crate::server::session_has_attached_client(&self.session.id);
-                        match self.handle_provider_error(&stream_error, attached_client).await {
+                        match self.handle_provider_error(&stream_error, None).await {
                             ProviderErrorAction::Resend { .. } => {
                                 if print_output && !self.is_graceful_shutdown() && !text_content.is_empty() {
                                     println!("\n[connection interrupted, retrying response from the top]");
@@ -1279,8 +1285,10 @@ impl Agent {
                 }
             }
 
-            if prose_repeat_stop {
-                break;
+            match text_guard_outcome {
+                super::stream_rules::BlockingTextGuardOutcome::Stop => break,
+                super::stream_rules::BlockingTextGuardOutcome::Retry => continue,
+                super::stream_rules::BlockingTextGuardOutcome::Continue => {}
             }
 
             let reported_usage = TokenUsage {
@@ -1297,7 +1305,7 @@ impl Agent {
             if retry_after_recovery {
                 if retry_after_stream_drop && provider_reported_usage {
                     if print_output && !self.is_graceful_shutdown() {
-                        write_blocking_usage(&reported_usage)?;
+                        report_blocking_usage(&reported_usage);
                     }
                     self.set_last_usage(reported_usage.clone());
                     recovered_usage = Some(reported_usage);
@@ -1334,6 +1342,7 @@ impl Agent {
                 vec![
                     ("mode", "blocking".to_string()),
                     ("saw_message_end", saw_message_end.to_string()),
+                    ("stop_reason", stop_reason.clone().unwrap_or_else(|| "none".to_string())),
                     ("input_tokens", usage_input.unwrap_or(0).to_string()),
                     ("output_tokens", usage_output.unwrap_or(0).to_string()),
                     ("cache_read", usage_cache_read.unwrap_or(0).to_string()),
@@ -1342,7 +1351,7 @@ impl Agent {
             );
 
             if print_output && !self.is_graceful_shutdown() && provider_reported_usage {
-                write_blocking_usage(&reported_usage)?;
+                report_blocking_usage(&reported_usage);
             }
             if provider_reported_usage {
                 recovered_usage = None;
@@ -1350,33 +1359,28 @@ impl Agent {
             self.set_last_usage(reported_usage);
 
             let visible_text_is_empty = text_content.trim().is_empty();
+            self.apply_passive_text_stream_rules(&mut stream_rule_state, &text_content);
 
             // Add assistant message to history. Avoid persisting whitespace-only text as a
             // successful visible answer: some OpenRouter/Kimi tool continuations can finish
             // cleanly with only spaces despite non-zero output tokens. Persisting that makes the
             // UI look like the agent stopped after tools with no explanation.
-            let mut content_blocks = Vec::new();
-            if !provider_native_items.is_empty() {
-                content_blocks.extend(provider_native_items.interleave(&text_content));
-            } else if !text_content.is_empty() && !visible_text_is_empty {
-                content_blocks.push(ContentBlock::Text {
-                    text: text_content.clone(),
-                    cache_control: None,
-                });
-            }
+            let mut reasoning_blocks = Vec::new();
             crate::message::push_reasoning_blocks(
-                &mut content_blocks,
+                &mut reasoning_blocks,
                 &provider_name,
                 &reasoning_content,
                 Some(&reasoning_signature),
                 store_reasoning_content,
             );
             if store_reasoning_content {
-                content_blocks.extend(openai_reasoning_items.iter().cloned());
+                reasoning_blocks.extend(openai_reasoning_items.iter().cloned());
             }
-            for tc in &tool_calls {
-                content_blocks.push(tc.to_tool_use_block());
-            }
+            let content_blocks = provider_native_items.assistant_blocks(
+                &text_content,
+                reasoning_blocks,
+                tool_calls.iter().map(ToolCall::to_tool_use_block),
+            );
 
             let assistant_message_id = if !content_blocks.is_empty() {
                 let token_usage = Some(crate::session::StoredTokenUsage {
@@ -1413,9 +1417,7 @@ impl Agent {
                 }
             }
 
-            // If stop_reason indicates truncation (e.g. max_tokens), discard tool calls
-            // with null/empty inputs since they were likely truncated mid-generation.
-            // This prevents executing broken tool calls and instead requests a continuation.
+            // A truncated turn can leave calls with null or empty inputs: ask for a continuation instead.
             self.filter_truncated_tool_calls(stop_reason.as_deref(), &mut tool_calls, assistant_message_id.as_ref());
 
             if tool_calls.is_empty() && !generated_image_contexts.is_empty() {
@@ -1427,9 +1429,7 @@ impl Agent {
                 continue;
             }
 
-            // If no tool calls, we're done
             if tool_calls.is_empty() {
-                // Ask for a native call before retrying a text-only tool attempt.
                 if saw_message_end
                     && !tools.is_empty()
                     && let Some(notice) =
@@ -1456,31 +1456,30 @@ impl Agent {
                         .await?
                 {
                     match outcome {
-                        AutoContinuation::Continued => continue,
+                        AutoContinuation::Continued => {
+                            Self::end_printed_answer(print_output);
+                            continue;
+                        }
                         AutoContinuation::Exhausted(notice) => {
-                            if print_output {
-                                println!("\n{}", notice);
-                            }
-                            let final_text = if text_content.trim().is_empty() {
-                                notice
-                            } else {
-                                format!("{}\n\n{}", text_content, notice)
-                            };
-                            self.turn_state.set_final_text(&final_text);
-                            self.turn_state
-                                .finish(outcome_for_stop_reason(stop_reason.as_deref()))?;
+                            self.end_with_notice(&notice, &text_content, stop_reason.as_deref(), print_output)?;
                             break;
                         }
                     }
                 }
-                if self.maybe_continue_incomplete_response(stop_reason.as_deref())? {
+                if self.maybe_continue_incomplete_response(stop_reason.as_deref())?
+                    || self.maybe_continue_stranded_tool_use(stop_reason.as_deref())?
+                {
                     continue;
                 }
                 if self.goes_on_with_edit_errors(&mut in_flight).await || self.maybe_continue_run()? {
+                    Self::end_printed_answer(print_output);
                     continue;
                 }
-                // Surface silent guardrail/refusal stops instead of returning
-                // an empty final answer with no explanation.
+                if let Some(notice) = self.cut_off_notice(stop_reason.as_deref(), &text_content)? {
+                    self.end_with_notice(&notice, &text_content, stop_reason.as_deref(), print_output)?;
+                    break;
+                }
+                // Say why the final answer of a silent guardrail or refusal stop is empty.
                 if let Some(notice) = Self::provider_guardrail_notice(
                     stop_reason.as_deref(),
                     visible_text_is_empty && recovered_partial_prefix.trim().is_empty(),
@@ -1596,7 +1595,6 @@ impl Agent {
                 // one terminal event at its own index, so they are decided here
                 // and applied below in the same index order.
                 let mut members: Vec<RoundMember> = Vec::with_capacity(group.len());
-                let mut validation_error: Option<anyhow::Error> = None;
                 for index in group.range() {
                     let tc = &tool_calls[index];
 
@@ -1605,16 +1603,15 @@ impl Agent {
                         continue;
                     }
 
+                    if let Some(message) = self.refuse_tool_call(&tc.name) {
+                        members.push(RoundMember::Refused { message });
+                        continue;
+                    }
+
                     // A call that passed validation is genuinely valid even if
                     // the tool itself later fails: it resets the malformed-round
                     // bound in handle_malformed_tool_round below.
                     executed_valid_call = true;
-                    if let Err(error) = self.validate_tool_allowed(&tc.name) {
-                        // A sequential round stopped here too. The members
-                        // resolved before this one still run and land first.
-                        validation_error = Some(error);
-                        break;
-                    }
 
                     // Check if SDK already executed this tool
                     if let Some((sdk_content, sdk_verdict)) = sdk_tool_results.remove(&tc.id) {
@@ -1785,10 +1782,7 @@ impl Agent {
                     let tc = &tool_calls[index];
                     match member {
                         RoundMember::Malformed { error } => {
-                            malformed_calls.push(MalformedToolCallInfo {
-                                name: tc.name.clone(),
-                                error: error.clone(),
-                            });
+                            malformed_calls.push(MalformedToolCallInfo::malformed(&tc.name, error));
                             logging::warn(error);
                             Bus::global().publish(BusEvent::ToolUpdated(ToolEvent {
                                 session_id: self.session.id.clone(),
@@ -1858,11 +1852,14 @@ impl Agent {
                             );
                             tool_results_dirty = true;
                         }
-                        RoundMember::RuleBlocked { message } => {
-                            // A tool-scoped stream rule refused this call. It
-                            // owes one terminal event and one tool result like
-                            // any refused call, but it is not a malformed call:
-                            // the round's malformed bound must not move.
+                        RoundMember::RuleBlocked { message } | RoundMember::Refused { message } => {
+                            // A tool-scoped stream rule or the session's tool
+                            // policy refused this call. It owes one terminal
+                            // event and one tool result like any refused call.
+                            // Only a policy refusal moves the malformed bound.
+                            if matches!(member, RoundMember::Refused { .. }) {
+                                malformed_calls.push(MalformedToolCallInfo::refused(&tc.name, message));
+                            }
                             Bus::global().publish(BusEvent::ToolUpdated(ToolEvent {
                                 session_id: self.session.id.clone(),
                                 message_id: message_id.clone(),
@@ -1929,7 +1926,7 @@ impl Agent {
                                     // the context size from BEFORE the round; the
                                     // round's own running total is what decides
                                     // once a group has already spent the window.
-                                    let mut output = round_budget.admit(&tc.name, output);
+                                    let mut output = round_budget.admit_for(&self.session.id, &tc.name, output);
                                     if let Some(reminder) = rule_passive.get(&index) {
                                         output.output.push_str(reminder);
                                     }
@@ -1995,8 +1992,8 @@ impl Agent {
                                         title: None,
                                     }));
 
-                                    crate::tool::run_approval::record_receipt(&self.session.id, &tc.name, &e);
-                                    let error_msg = format!("Error: {}", e);
+                                    crate::tool::run_approval::record_receipt(&self.session.id, &e);
+                                    let error_msg = format!("Error: {}", crate::util::format_error_chain(&e));
                                     self.note_a2ui_round_failure();
                                     if trace {
                                         eprintln!(
@@ -2029,15 +2026,8 @@ impl Agent {
                     }
                 }
 
-                // A takeover outranks a later member's validation error: the
-                // sequential loop stopped at the handing-over call and never
-                // evaluated the calls after it.
                 if superseded_stop {
                     break;
-                }
-
-                if let Some(error) = validation_error {
-                    return Err(error);
                 }
 
                 if loop_guard_stop.is_some() {
@@ -2134,7 +2124,11 @@ impl Agent {
     }
 }
 
-fn write_blocking_usage(usage: &TokenUsage) -> Result<()> {
+/// Status, not answer: it goes to stderr, and `--quiet` leaves it out.
+fn report_blocking_usage(usage: &TokenUsage) {
+    if std::env::var_os("HORON_AGENT_QUIET").is_some() {
+        return;
+    }
     let cache_str = if usage.cache_read_input_tokens.is_some() || usage.cache_creation_input_tokens.is_some() {
         format!(
             " cache_read: {} cache_write: {}",
@@ -2144,12 +2138,10 @@ fn write_blocking_usage(usage: &TokenUsage) -> Result<()> {
     } else {
         String::new()
     };
-    print!(
-        "\n[Tokens] upload: {} download: {}{}\n",
+    eprintln!(
+        "\n[Tokens] upload: {} download: {}{}",
         usage.input_tokens, usage.output_tokens, cache_str
     );
-    io::stdout().flush()?;
-    Ok(())
 }
 
 /// How one call of a tool round is resolved: executed locally, answered by the
@@ -2174,6 +2166,11 @@ enum RoundMember {
     /// result as `Blocked`, but it is not a loop-guard decision and must not
     /// count as a malformed call.
     RuleBlocked {
+        message: String,
+    },
+    /// The session does not allow this tool: an unknown, disallowed or disabled
+    /// name, or a write in plan mode. The message is the error result.
+    Refused {
         message: String,
     },
 }

@@ -3,6 +3,7 @@
 
 use anyhow::{Result, anyhow};
 use ignore::overrides::{Override, OverrideBuilder};
+use ignore::types::{Types, TypesBuilder};
 use ignore::{DirEntry, WalkBuilder, WalkState};
 use std::collections::HashSet;
 use std::fs;
@@ -18,7 +19,7 @@ const BATCH: usize = 16;
 const ALONE_ENTRIES: usize = 4000;
 const MAX_THREADS: usize = 12;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct SearchScope<'a> {
     pub root: &'a Path,
     /// The one file to search, which no ignore file or glob leaves out.
@@ -27,6 +28,8 @@ pub struct SearchScope<'a> {
     pub glob: Option<&'a str>,
     pub hidden: bool,
     pub no_ignore: bool,
+    /// Optional per-file predicate checked before a walked file is opened.
+    pub allow_path: Option<&'a (dyn Fn(&Path) -> bool + Sync)>,
 }
 
 #[derive(Debug, Clone)]
@@ -94,10 +97,11 @@ pub fn every_file(root: &Path, hidden: bool) -> Vec<FileEntry> {
         glob: None,
         hidden,
         no_ignore: false,
+        allow_path: None,
     };
     let walk = Walk {
         scope: &scope,
-        extension: None,
+        file_type: None,
         glob: None,
     };
     walk.map(|file| Some(file.clone()))
@@ -186,7 +190,7 @@ fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
 /// A walk over the tree of a scope, and the filters on its files.
 struct Walk<'a> {
     scope: &'a SearchScope<'a>,
-    extension: Option<String>,
+    file_type: Option<Types>,
     glob: Option<Override>,
 }
 
@@ -194,7 +198,7 @@ impl<'a> Walk<'a> {
     fn new(scope: &'a SearchScope<'a>) -> Result<Self> {
         Ok(Self {
             scope,
-            extension: scope.file_type.map(normalize_file_type),
+            file_type: scope.file_type.map(build_file_type).transpose()?,
             glob: scope.glob.map(|glob| build_glob(scope.root, glob)).transpose()?,
         })
     }
@@ -246,8 +250,13 @@ impl<'a> Walk<'a> {
             return None;
         }
         let path = entry.into_path();
-        if let Some(extension) = &self.extension
-            && path.extension().and_then(|found| found.to_str()) != Some(extension)
+        if let Some(file_type) = &self.file_type
+            && file_type.matched(&path, false).is_ignore()
+        {
+            return None;
+        }
+        if let Some(allow) = self.scope.allow_path
+            && !allow(&path)
         {
             return None;
         }
@@ -260,10 +269,19 @@ impl<'a> Walk<'a> {
 }
 
 /// The text of a file, or `None` when it is binary or cannot be read.
+///
+/// A byte order mark is not part of the text, and one of UTF-16 says how to read
+/// a file that would look binary otherwise.
 pub fn read_text_file(path: &Path) -> Option<String> {
-    let Ok(bytes) = fs::read(path) else {
+    let Ok(mut bytes) = fs::read(path) else {
         return None;
     };
+    match bytes.as_slice() {
+        [0xFF, 0xFE, text @ ..] => return Some(decode_utf16(text, u16::from_le_bytes)),
+        [0xFE, 0xFF, text @ ..] => return Some(decode_utf16(text, u16::from_be_bytes)),
+        [0xEF, 0xBB, 0xBF, ..] => drop(bytes.drain(..3)),
+        _ => {}
+    }
     if memchr::memchr(0, &bytes).is_some() {
         return None;
     }
@@ -271,6 +289,13 @@ pub fn read_text_file(path: &Path) -> Option<String> {
         Ok(text) => text,
         Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
     })
+}
+
+fn decode_utf16(bytes: &[u8], unit: fn([u8; 2]) -> u16) -> String {
+    let units = bytes.as_chunks::<2>().0.iter().map(|pair| unit(*pair));
+    char::decode_utf16(units)
+        .map(|found| found.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect()
 }
 
 /// The filter ripgrep builds for `-g`, with the rules of ignore files: a bare
@@ -282,13 +307,33 @@ fn build_glob(root: &Path, glob: &str) -> Result<Override> {
     builder.build().map_err(|error| anyhow!("invalid glob: {error}"))
 }
 
-pub fn normalize_file_type(file_type: &str) -> String {
-    match file_type {
-        "rust" => "rs".to_string(),
-        "javascript" => "js".to_string(),
-        "typescript" => "ts".to_string(),
-        other => other.trim_start_matches('.').to_string(),
+/// The files a type stands for: the name of a ripgrep type, such as `python` or
+/// `make`, or else an extension, such as `tsx`. Commas separate several.
+fn build_file_type(names: &str) -> Result<Types> {
+    let mut builder = TypesBuilder::new();
+    builder.add_defaults();
+    let known: HashSet<String> = builder
+        .definitions()
+        .iter()
+        .map(|definition| definition.name().to_string())
+        .collect();
+    for (index, name) in names.split(',').map(str::trim).enumerate() {
+        let name = name.trim_start_matches("*.").trim_start_matches('.');
+        if name.is_empty() {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        if known.contains(&lower) {
+            builder.select(&lower);
+            continue;
+        }
+        let own = format!("extension{index}");
+        builder
+            .add(&own, &format!("*.{name}"))
+            .map_err(|error| anyhow!("invalid type: {error}"))?;
+        builder.select(&own);
     }
+    builder.build().map_err(|error| anyhow!("invalid type: {error}"))
 }
 
 /// The path below the root as it is shown and ranked, with `/` on every system.

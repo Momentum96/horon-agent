@@ -110,3 +110,158 @@ async fn an_attached_ask_client_answers_and_its_label_reaches_the_result() {
     ask_bridge::clear(session, token);
     ask_bridge::clear_all();
 }
+
+#[tokio::test]
+async fn disconnecting_second_ask_client_falls_back_to_first_client() {
+    let _bridge = bridge_guard();
+    let session = "ask-two-clients";
+    ask_bridge::clear_all();
+    let (tx1, mut rx1) = tokio::sync::mpsc::unbounded_channel::<AskPrompt>();
+    let token1 = ask_bridge::install(session, tx1);
+    let (tx2, _rx2) = tokio::sync::mpsc::unbounded_channel::<AskPrompt>();
+    let token2 = ask_bridge::install(session, tx2);
+
+    // Second client leaves; first client is still attached and must receive asks.
+    ask_bridge::clear(session, token2);
+
+    let client1 = tokio::spawn(async move {
+        let prompt = rx1.recv().await.expect("first client receives ask after second leaves");
+        prompt
+            .response_tx
+            .send(vec![answer("scope", &["every client"]), answer("style", &["strict"])])
+            .expect("tool waits for first client");
+    });
+
+    let output = AskTool::with_policy(AskPolicy::Recommended)
+        .execute(two_questions(), context(session))
+        .await
+        .expect("first client resolves ask");
+    client1.await.expect("client1 task");
+
+    let metadata = output.metadata.expect("answers travel in metadata");
+    let answers = metadata["answers"].as_array().expect("answers array");
+    assert_eq!(answers[0]["auto_resolved"], json!(false));
+    assert_eq!(answers[0]["selected"], json!(["every client"]));
+
+    ask_bridge::clear(session, token1);
+    ask_bridge::clear_all();
+}
+
+#[tokio::test]
+async fn dual_client_ask_prefers_turn_owner_and_falls_back_when_owner_absent() {
+    let _bridge = bridge_guard();
+    let session = "ask-turn-owner-routing";
+    ask_bridge::clear_all();
+
+    let (tx_a, mut rx_a) = tokio::sync::mpsc::unbounded_channel::<AskPrompt>();
+    let token_a = ask_bridge::install_for_connection(session, "conn-a", tx_a);
+    let (tx_b, mut rx_b) = tokio::sync::mpsc::unbounded_channel::<AskPrompt>();
+    let token_b = ask_bridge::install_for_connection(session, "conn-b", tx_b);
+
+    // Client A owns the active turn while Client B is a newer idle attachment:
+    // the ask prompt must reach Client A rather than Client B.
+    let turn_a = crate::tool::acp_session::claim_turn(session, Some("conn-a"));
+    // Even if a sibling ACP connection subscribes and disconnects during Client A's
+    // turn, Client A keeps turn ownership.
+    let (acp_tx, _acp_rx) = tokio::sync::mpsc::unbounded_channel();
+    let acp_token = crate::tool::acp_session::install_with_version(session, "conn-acp", acp_tx, Some(2), false);
+    crate::tool::acp_session::clear(session, acp_token);
+
+    let owner_responder = tokio::spawn(async move {
+        let prompt = rx_a.recv().await.expect("turn owner receives ask");
+        prompt
+            .response_tx
+            .send(vec![answer("scope", &["daemon only"]), answer("style", &["lenient"])])
+            .expect("tool waits for owner");
+        rx_a
+    });
+
+    let output = AskTool::with_policy(AskPolicy::Recommended)
+        .execute(two_questions(), context(session))
+        .await
+        .expect("turn owner resolves ask");
+    let _rx_a = owner_responder.await.expect("owner task");
+    assert!(
+        rx_b.try_recv().is_err(),
+        "idle newer client must not steal ask from the turn owner"
+    );
+    let answers = output.metadata.expect("metadata")["answers"]
+        .as_array()
+        .expect("answers")
+        .clone();
+    assert_eq!(answers[0]["selected"], json!(["daemon only"]));
+
+    // When the turn owner withdraws its ask installation, fallback routes to the
+    // newest remaining live client (Client B).
+    ask_bridge::clear(session, token_a);
+    let fallback_responder = tokio::spawn(async move {
+        let prompt = rx_b.recv().await.expect("remaining client receives fallback ask");
+        prompt
+            .response_tx
+            .send(vec![answer("scope", &["every client"]), answer("style", &["strict"])])
+            .expect("tool waits for fallback");
+    });
+
+    let fallback = AskTool::with_policy(AskPolicy::Recommended)
+        .execute(two_questions(), context(session))
+        .await
+        .expect("fallback client resolves ask");
+    fallback_responder.await.expect("fallback task");
+    let fallback_answers = fallback.metadata.expect("metadata")["answers"]
+        .as_array()
+        .expect("answers")
+        .clone();
+    assert_eq!(fallback_answers[0]["selected"], json!(["every client"]));
+
+    drop(turn_a);
+    ask_bridge::clear(session, token_b);
+    ask_bridge::clear_all();
+}
+
+#[tokio::test]
+async fn turn_owner_disconnecting_mid_ask_fails_over_to_surviving_sibling_client() {
+    let _bridge = bridge_guard();
+    let session = "ask-mid-prompt-disconnect-failover";
+    ask_bridge::clear_all();
+
+    let (tx_a, mut rx_a) = tokio::sync::mpsc::unbounded_channel::<AskPrompt>();
+    let token_a = ask_bridge::install_for_connection(session, "conn-a", tx_a);
+    let (tx_b, mut rx_b) = tokio::sync::mpsc::unbounded_channel::<AskPrompt>();
+    let token_b = ask_bridge::install_for_connection(session, "conn-b", tx_b);
+    let turn_a = crate::tool::acp_session::claim_turn(session, Some("conn-a"));
+
+    // Client A receives the prompt first, then disconnects without answering
+    // (dropping both prompt.response_tx and its ask registration). Client B
+    // must receive the failover prompt and resolve the ask even under Error policy.
+    let owner_disconnect = tokio::spawn(async move {
+        let prompt = rx_a.recv().await.expect("turn owner receives initial ask");
+        drop(prompt);
+        ask_bridge::clear(session, token_a);
+        drop(rx_a);
+    });
+    let sibling_answer = tokio::spawn(async move {
+        let prompt = rx_b.recv().await.expect("surviving sibling receives failover ask");
+        prompt
+            .response_tx
+            .send(vec![answer("scope", &["every client"]), answer("style", &["strict"])])
+            .expect("tool waits for surviving sibling");
+    });
+
+    let output = AskTool::with_policy(AskPolicy::Error)
+        .execute(two_questions(), context(session))
+        .await
+        .expect("surviving sibling answers after turn owner disconnects mid-ask");
+    owner_disconnect.await.expect("owner disconnect task");
+    sibling_answer.await.expect("sibling answer task");
+
+    let answers = output.metadata.expect("metadata")["answers"]
+        .as_array()
+        .expect("answers")
+        .clone();
+    assert_eq!(answers[0]["selected"], json!(["every client"]));
+    assert_eq!(answers[1]["selected"], json!(["strict"]));
+
+    drop(turn_a);
+    ask_bridge::clear(session, token_b);
+    ask_bridge::clear_all();
+}

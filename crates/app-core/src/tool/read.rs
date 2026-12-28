@@ -19,6 +19,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
+#[path = "read/read_media.rs"]
+mod read_media;
+
 pub struct ReadTool;
 
 impl ReadTool {
@@ -28,7 +31,12 @@ impl ReadTool {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ReadInput {
+    #[serde(default, rename = "intent")]
+    _intent: Option<String>,
+    #[serde(default, rename = "accept_large_output")]
+    _accept_large_output: Option<bool>,
     file_path: String,
     #[serde(default)]
     start_line: Option<usize>,
@@ -209,7 +217,7 @@ impl Tool for ReadTool {
         if read_archive::resolve(&params.file_path, &cwd)?.is_some() {
             return read_archive::read_archive(&params, &ctx, &cwd);
         }
-        if read_sqlite::resolve(&params.file_path, &cwd).is_some() {
+        if read_sqlite::resolve(&params.file_path, &cwd)?.is_some() {
             return read_sqlite::read_sqlite(&params, &ctx, &cwd);
         }
         let (authored_path, selector) = split_path_and_selector(&params.file_path, &cwd)?;
@@ -231,6 +239,7 @@ impl Tool for ReadTool {
 
         let mut path = ctx.resolve_path(Path::new(&authored_path));
         let mut suffix_note: Option<String> = None;
+        let mut candidates = Vec::new();
         if !path.exists()
             && !authored_path.is_empty()
             && !Path::new(&authored_path).is_absolute()
@@ -238,13 +247,22 @@ impl Tool for ReadTool {
         {
             let lookup_cwd = cwd.clone();
             let needle = authored_path.clone();
-            let found = tokio::task::spawn_blocking(move || {
-                super::path_suffix::unique_suffix_match(&lookup_cwd, &needle, std::time::Duration::from_secs(5))
+            let mut found = tokio::task::spawn_blocking(move || {
+                super::path_suffix::suffix_matches(&lookup_cwd, &needle, std::time::Duration::from_secs(5))
             })
-            .await
-            .unwrap_or(None);
-            if let Some(found) = found {
+            .await?;
+            if found.len() > 1 {
+                candidates = (found.iter())
+                    .map(|path| super::path_suffix::relative_display(&cwd, path))
+                    .collect();
+            } else if let Some(found) = found.pop() {
                 let relative = super::path_suffix::relative_display(&cwd, &found);
+                if let Some(pattern) = crate::approval_grants::restricted_path_match(&found, Some(&cwd)) {
+                    return Err(crate::tool::ToolRejected(format!(
+                        "Path '{authored_path}' resolved to '{relative}', which matches [tools] restricted_paths ({pattern}); pass '{relative}' explicitly so approval can be requested."
+                    ))
+                    .into());
+                }
                 suffix_note = Some(format!(
                     "[Path '{authored_path}' not found; resolved to '{relative}' via suffix match]\n"
                 ));
@@ -259,6 +277,21 @@ impl Tool for ReadTool {
             super::path_policy::enforce_path("read", &path, &ctx)?;
         }
 
+        // Opening a named pipe waits for a writer that may never come, and a
+        // device may never end. A path only the client knows has no metadata.
+        if let Ok(found) = std::fs::metadata(&path)
+            && !found.is_file()
+        {
+            return Err(if found.is_dir() {
+                anyhow::anyhow!("{} is a directory. List it with `ls`.", params.file_path)
+            } else {
+                anyhow::anyhow!(
+                    "{} is a named pipe, a socket or a device, not a regular file. Read it with `bash` and a timeout.",
+                    params.file_path
+                )
+            });
+        }
+
         // An image, PDF or binary path needs bytes, vision encoding or PDF
         // extraction, so it stays on local disk even when the client serves text.
         let file_kind = classify_file(&path);
@@ -269,7 +302,7 @@ impl Tool for ReadTool {
         };
 
         if matches!(served, super::client_fs::TextRead::NotFound) {
-            return Err(file_not_found(&params.file_path, &path));
+            return Err(file_not_found(&params.file_path, &path, candidates));
         }
 
         let content = match served {
@@ -277,31 +310,34 @@ impl Tool for ReadTool {
             super::client_fs::TextRead::Local | super::client_fs::TextRead::NotFound => match file_kind {
                 FileKind::Image => {
                     if !path.exists() {
-                        return Err(file_not_found(&params.file_path, &path));
+                        return Err(file_not_found(&params.file_path, &path, candidates));
                     }
-                    return handle_image_file(&path, &params.file_path);
+                    return show_image(&path, &params.file_path).await;
                 }
                 FileKind::Pdf => {
                     if !path.exists() {
-                        return Err(file_not_found(&params.file_path, &path));
+                        return Err(file_not_found(&params.file_path, &path, candidates));
                     }
-                    return handle_pdf_file(&path, &params.file_path, &ctx.session_id);
+                    let pages = pages_named(&selector, range.filter(|_| explicit_range));
+                    return read_media::handle_pdf_file(&path, &params.file_path, pages, &ctx.session_id).await;
                 }
                 FileKind::Binary => {
                     if !path.exists() {
-                        return Err(file_not_found(&params.file_path, &path));
+                        return Err(file_not_found(&params.file_path, &path, candidates));
                     }
                     return Ok(ToolOutput::new(format!(
                         "Binary file detected: {}\nUse appropriate tools to handle binary files.",
                         params.file_path
                     )));
                 }
-                FileKind::Text => match read_local_text_or_binary(&path, &params.file_path).await? {
-                    LocalTextOutcome::Binary => {
-                        return Ok(ToolOutput::new(format!(
-                            "Binary file detected: {}\nUse appropriate tools to handle binary files.",
-                            params.file_path
-                        )));
+                FileKind::Text => match read_local_text_or_binary(&path, &params.file_path, candidates).await? {
+                    LocalTextOutcome::Image => return show_image(&path, &params.file_path).await,
+                    LocalTextOutcome::Pdf => {
+                        let pages = pages_named(&selector, range.filter(|_| explicit_range));
+                        return read_media::handle_pdf_file(&path, &params.file_path, pages, &ctx.session_id).await;
+                    }
+                    LocalTextOutcome::Other(bytes) => {
+                        return Err(anyhow::anyhow!(read_media::not_text(&params.file_path, &bytes)));
                     }
                     LocalTextOutcome::Text(text) => text,
                 },
@@ -313,7 +349,7 @@ impl Tool for ReadTool {
             selector,
             Selector::Raw | Selector::Lines { raw: true, .. } | Selector::Tail { raw: true, .. }
         );
-        let (content, notebook) = if raw {
+        let (mut content, notebook) = if raw {
             (content, None)
         } else {
             super::notebook::open(&path, content)
@@ -323,10 +359,10 @@ impl Tool for ReadTool {
         // send a diff for a changed whole file. Recorded even under `full`,
         // since that output is in context too. Only the start_line/offset form
         // is tracked; a selector read is rendered as asked.
-        // Python receives bridge output directly and may discard it without
-        // ever putting the file in the model's context.
+        // Python and codemode scripts receive the output directly and may
+        // discard it without ever putting the file in the model's context.
         let tools = &crate::config::config().tools;
-        let track = range.is_some() && !super::eval::owns_subcall();
+        let track = range.is_some() && !super::eval::owns_subcall() && !super::codemode::owns_subcall();
         let edit_evidence = track && tools.enforce_seen_line_guard;
         // Running a notebook changes its outputs and not the lines compared here.
         let dedup = track && tools.read_dedup && notebook.is_none();
@@ -335,6 +371,12 @@ impl Tool for ReadTool {
         let previous = read_key
             .as_ref()
             .and_then(|key| read_state::lookup(&ctx.session_id, key));
+        // An invisible byte order mark would be part of line 1 and of its
+        // anchor. The edit tools leave the mark in the file.
+        if !raw {
+            let mark = super::file_write::split_byte_order_mark(&content).0.len();
+            content.drain(..mark);
+        }
         if !params.full
             && dedup
             && !edit_evidence
@@ -431,10 +473,23 @@ impl Tool for ReadTool {
         // when they are relevant.
         let rule_context = nested_agents::inject_rules_for_path(&path, &ctx);
 
+        let empty_notice: std::borrow::Cow<'static, str> = if rendered.total_lines == 0 {
+            std::borrow::Cow::Borrowed("(empty file)")
+        } else if let Some(range) = range {
+            std::borrow::Cow::Owned(format!(
+                "(no lines in requested range: starts at line {}, file has {} line{})",
+                range.offset + 1,
+                rendered.total_lines,
+                if rendered.total_lines == 1 { "" } else { "s" }
+            ))
+        } else {
+            std::borrow::Cow::Borrowed("(no matching lines)")
+        };
+
         let mut final_output = match suffix_note {
             Some(mut prefix) => {
                 if base_is_empty {
-                    prefix.push_str("(empty file)");
+                    prefix.push_str(&empty_notice);
                 } else {
                     prefix.push_str(&output);
                 }
@@ -442,7 +497,7 @@ impl Tool for ReadTool {
             }
             None => {
                 if base_is_empty {
-                    output.push_str("(empty file)");
+                    output.push_str(&empty_notice);
                 }
                 output
             }
@@ -773,18 +828,37 @@ fn classify_file(path: &Path) -> FileKind {
     }
 }
 
+/// The pages of a PDF that a call names, by a selector or as lines.
+fn pages_named(selector: &Selector, range: Option<NormalizedReadRange>) -> Selector {
+    match range {
+        Some(range) => Selector::Lines {
+            ranges: vec![(range.offset + 1, Some(range.offset.saturating_add(range.limit)))],
+            raw: false,
+        },
+        None => selector.clone(),
+    }
+}
+
+async fn show_image(path: &Path, requested: &str) -> Result<ToolOutput> {
+    let (path, requested) = (path.to_path_buf(), requested.to_string());
+    tokio::task::spawn_blocking(move || read_media::handle_image_file(&path, &requested)).await?
+}
+
 enum LocalTextOutcome {
-    Binary,
+    Image,
+    Pdf,
+    /// The bytes of anything else that is no UTF-8 text.
+    Other(Vec<u8>),
     Text(String),
 }
 
-async fn read_local_text_or_binary(path: &Path, requested: &str) -> Result<LocalTextOutcome> {
+async fn read_local_text_or_binary(path: &Path, requested: &str, candidates: Vec<String>) -> Result<LocalTextOutcome> {
     let owned_path = path.to_path_buf();
     let outcome = tokio::task::spawn_blocking(move || read_local_text_or_binary_sync(&owned_path)).await?;
     match outcome {
         Ok(outcome) => Ok(outcome),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(file_not_found(requested, path)),
-        Err(err) => Err(err.into()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(file_not_found(requested, path, candidates)),
+        Err(err) => Err(super::file_write::unreadable_text(requested, &err)),
     }
 }
 
@@ -802,8 +876,16 @@ fn read_local_text_or_binary_sync(path: &Path) -> std::io::Result<LocalTextOutco
     if bytes.is_empty() {
         return Ok(LocalTextOutcome::Text(String::new()));
     }
-    if bytes.iter().filter(|&&b| b == 0).count() > bytes.len() / 10 {
-        return Ok(LocalTextOutcome::Binary);
+    if read_media::is_image(&bytes) {
+        return Ok(LocalTextOutcome::Image);
+    }
+    if bytes.starts_with(b"%PDF-") {
+        return Ok(LocalTextOutcome::Pdf);
+    }
+    // What a ZIP file holds is listed at its end.
+    let zip = bytes.starts_with(b"PK\x03\x04") && hint <= MAX_ZIP_LOOK;
+    if !zip && bytes.iter().filter(|&&b| b == 0).count() > bytes.len() / 10 {
+        return Ok(LocalTextOutcome::Other(bytes));
     }
     if bytes.len() == 8192 {
         if hint > 8192 {
@@ -811,13 +893,28 @@ fn read_local_text_or_binary_sync(path: &Path) -> std::io::Result<LocalTextOutco
         }
         file.read_to_end(&mut bytes)?;
     }
-    let text = String::from_utf8(bytes)
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "stream did not contain valid UTF-8"))?;
-    Ok(LocalTextOutcome::Text(text))
+    if zip {
+        return Ok(LocalTextOutcome::Other(bytes));
+    }
+    Ok(match String::from_utf8(bytes) {
+        Ok(text) => LocalTextOutcome::Text(text),
+        Err(error) => LocalTextOutcome::Other(error.into_bytes()),
+    })
 }
 
-fn file_not_found(requested: &str, path: &Path) -> anyhow::Error {
-    let suggestions = find_similar_files(path);
+/// The largest ZIP file read whole to tell a document from an archive.
+const MAX_ZIP_LOOK: usize = 32 * 1024 * 1024;
+
+/// `candidates` are files elsewhere in the workspace that end with the path.
+fn file_not_found(requested: &str, path: &Path, candidates: Vec<String>) -> anyhow::Error {
+    if std::fs::symlink_metadata(path).is_ok_and(|meta| horon_agent_platform::fs::is_path_link(&meta)) {
+        return anyhow::anyhow!("Broken symlink: {requested} (target does not exist)");
+    }
+    let suggestions = if candidates.is_empty() {
+        find_similar_files(path)
+    } else {
+        candidates
+    };
     if suggestions.is_empty() {
         anyhow::anyhow!("File not found: {requested}")
     } else {
@@ -833,12 +930,17 @@ fn find_similar_files(path: &Path) -> Vec<String> {
 
     if let Ok(entries) = std::fs::read_dir(parent) {
         for entry in entries.filter_map(|e| e.ok()) {
+            let entry_path = entry.path();
+            if entry_path == path || !entry_path.exists() {
+                continue;
+            }
             let name = entry.file_name().to_string_lossy().to_lowercase();
             if let Some(ref target) = filename {
                 // Simple similarity check
                 let target_str: &str = target.as_ref();
-                if name.contains(target_str) || target_str.contains(&name as &str) {
-                    suggestions.push(entry.path().display().to_string());
+                let shortened = target_str.contains(&name as &str) && name.len() * 2 >= target_str.len();
+                if name.contains(target_str) || shortened {
+                    suggestions.push(entry_path.display().to_string());
                     if suggestions.len() >= 3 {
                         break;
                     }
@@ -848,164 +950,4 @@ fn find_similar_files(path: &Path) -> Vec<String> {
     }
 
     suggestions
-}
-
-fn format_file_size(bytes: u64) -> String {
-    if bytes < 1024 {
-        format!("{bytes} bytes")
-    } else if bytes < 1024 * 1024 {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
-    } else {
-        format!("{:.1} MB", bytes as f64 / 1024.0 / 1024.0)
-    }
-}
-
-/// Handle reading an image file: return it base64-encoded for model vision.
-/// Clients render the attached image themselves. The server never writes
-/// terminal escape sequences, since it may have no terminal (daemon, remote).
-fn handle_image_file(path: &Path, file_path: &str) -> Result<ToolOutput> {
-    let data = std::fs::read(path)?;
-    let file_size = data.len() as u64;
-    let dim_str = get_image_dimensions_from_data(&data)
-        .map(|(w, h)| format!("{w}x{h}"))
-        .unwrap_or_else(|| "unknown".to_string());
-    let size_str = format_file_size(file_size);
-
-    const MAX_IMAGE_SIZE: u64 = 20 * 1024 * 1024;
-    let mut output = if file_size <= MAX_IMAGE_SIZE {
-        // Detect the format from the bytes and only ever attach a format every
-        // provider accepts. A stored BMP/ICO block used to 400 every later
-        // request in the session (#1712).
-        match crate::image_normalize::normalize_image_bytes(data) {
-            Ok(image) => {
-                let converted_note = image
-                    .converted_from
-                    .map(|format| format!("Converted from {format} to PNG. "))
-                    .unwrap_or_default();
-                let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &image.data);
-                ToolOutput::new(format!(
-                    "Image: {} ({})\nDimensions: {}\n{}Image sent to model for vision analysis.",
-                    file_path, size_str, dim_str, converted_note
-                ))
-                .with_labeled_image(image.media_type, b64, file_path.to_string())
-            }
-            Err(reason) => ToolOutput::new(format!(
-                "Image: {} ({})\nDimensions: {}\nNot sent to the model: {}.",
-                file_path, size_str, dim_str, reason
-            )),
-        }
-    } else {
-        ToolOutput::new(format!(
-            "Image: {} ({})\nDimensions: {}\nImage too large for vision (max 20MB).",
-            file_path, size_str, dim_str
-        ))
-    };
-
-    output = output.with_title(format!("📷 {}", file_path));
-    Ok(output)
-}
-
-/// Get image dimensions from raw data (duplicated from tui::image for convenience)
-fn get_image_dimensions_from_data(data: &[u8]) -> Option<(u32, u32)> {
-    // PNG: check signature and parse IHDR chunk
-    if data.len() > 24 && &data[0..8] == b"\x89PNG\r\n\x1a\n" {
-        let width = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
-        let height = u32::from_be_bytes([data[20], data[21], data[22], data[23]]);
-        return Some((width, height));
-    }
-
-    // JPEG: look for SOF0/SOF2 markers
-    if data.len() > 2 && data[0] == 0xFF && data[1] == 0xD8 {
-        let mut i = 2;
-        while i + 9 < data.len() {
-            if data[i] != 0xFF {
-                i += 1;
-                continue;
-            }
-            let marker = data[i + 1];
-            // SOF0 (baseline) or SOF2 (progressive)
-            if marker == 0xC0 || marker == 0xC2 {
-                let height = u16::from_be_bytes([data[i + 5], data[i + 6]]) as u32;
-                let width = u16::from_be_bytes([data[i + 7], data[i + 8]]) as u32;
-                return Some((width, height));
-            }
-            // Skip to next marker
-            if i + 3 < data.len() {
-                let len = u16::from_be_bytes([data[i + 2], data[i + 3]]) as usize;
-                i += 2 + len;
-            } else {
-                break;
-            }
-        }
-    }
-
-    // GIF: parse header
-    if data.len() > 10 && (&data[0..6] == b"GIF87a" || &data[0..6] == b"GIF89a") {
-        let width = u16::from_le_bytes([data[6], data[7]]) as u32;
-        let height = u16::from_le_bytes([data[8], data[9]]) as u32;
-        return Some((width, height));
-    }
-
-    None
-}
-
-/// Context budget for extracted PDF text, which is not on disk to re-read.
-#[cfg(feature = "pdf")]
-const PDF_OUTPUT_BUDGET_BYTES: usize = 64 * 1024;
-
-/// Handle reading a PDF file - extract text content
-#[cfg(feature = "pdf")]
-fn handle_pdf_file(path: &Path, file_path: &str, session_id: &str) -> Result<ToolOutput> {
-    let size_str = format_file_size(std::fs::metadata(path)?.len());
-
-    // Extract text from PDF
-    match horon_agent_pdf::extract_text(path) {
-        Ok(text) => {
-            let mut output = String::new();
-            output.push_str(&format!("PDF: {} ({})\n", file_path, size_str));
-            output.push_str(&format!("{}\n", "=".repeat(60)));
-
-            // Split into pages (pdf_extract uses form feed \x0c as page separator)
-            let pages: Vec<&str> = text.split('\x0c').collect();
-            let page_count = pages.len();
-
-            output.push_str(&format!("Pages: {}\n\n", page_count));
-
-            for (i, page) in pages.iter().enumerate() {
-                let page_text = page.trim();
-                if !page_text.is_empty() {
-                    output.push_str(&format!("--- Page {} ---\n", i + 1));
-                    output.push_str(page_text);
-                    output.push_str("\n\n");
-                }
-            }
-
-            // Extracted text is not on disk; a long PDF is condensed with the
-            // full text kept as an artifact rather than cut per page.
-            Ok(ToolOutput::new(artifacts::condense_for_context(
-                session_id,
-                "read",
-                output,
-                PDF_OUTPUT_BUDGET_BYTES,
-            )))
-        }
-        Err(e) => {
-            // Fall back to metadata only if text extraction fails
-            Ok(ToolOutput::new(format!(
-                "PDF: {} ({})\nCould not extract text: {}\nThis may be a scanned/image-based PDF.",
-                file_path, size_str, e
-            )))
-        }
-    }
-}
-
-/// Handle reading a PDF file when PDF support is not compiled in.
-#[cfg(not(feature = "pdf"))]
-fn handle_pdf_file(path: &Path, file_path: &str, _session_id: &str) -> Result<ToolOutput> {
-    let size_str = format_file_size(std::fs::metadata(path)?.len());
-
-    Ok(ToolOutput::new(format!(
-        "PDF: {} ({})\nPDF text extraction is not available in this build. Rebuild with the `pdf` feature enabled to extract text.",
-        file_path, size_str
-    )))
 }

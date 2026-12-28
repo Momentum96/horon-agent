@@ -54,13 +54,21 @@ pub(crate) fn session_model_preset(session_id: &str) -> Option<String> {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Input {
     context: Option<String>,
     tasks: Vec<Assignment>,
     blocking: Option<bool>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    intent: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    accept_large_output: Option<bool>,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Assignment {
     agent: Option<String>,
     name: Option<String>,
@@ -306,6 +314,7 @@ impl Tool for TaskTool {
             slots: self.slots.clone(),
             memory_only: policy.memory_only,
             detached,
+            transcript_token: super::acp_session::task_transcript(&ctx.session_id),
         });
         let children: Vec<Child> = prepared
             .into_iter()

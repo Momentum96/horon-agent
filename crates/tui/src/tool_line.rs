@@ -437,7 +437,7 @@ fn unescape_partial(raw: &str) -> String {
 }
 
 /// Collapse whitespace so a value with newlines stays on one line.
-fn one_line(value: &str) -> String {
+pub(crate) fn one_line(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for word in value.split_whitespace() {
         if !out.is_empty() {
@@ -465,7 +465,8 @@ pub fn cut_output(output: &str, lines: usize) -> Option<OutputHead> {
             if rows.is_empty() {
                 rows.reserve(keep);
             }
-            rows.push(truncate_cells(row, MAX_PREVIEW_CELLS));
+            let clean = crate::look::strip_ansi_escapes(row);
+            rows.push(truncate_cells(&clean, MAX_PREVIEW_CELLS));
         }
     }
     if total_rows == 0 {

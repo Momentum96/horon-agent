@@ -87,6 +87,57 @@ fn write_provider_config(contents: &str) {
     crate::config::Config::invalidate_cache();
 }
 
+/// A resume and `/model` switch by `<profile>:<model>`. A profile of the
+/// user's own may share a built-in provider's name, and a model id may hold a
+/// colon; both used to be sent to the built-in endpoint of that name.
+#[test]
+fn a_model_spec_selects_the_configured_profile_whatever_its_name() {
+    for name in ["deepseek", "openai", "openai-api"] {
+        with_clean_provider_test_env(|| {
+            write_provider_config(&format!(
+                r#"
+[providers.{name}]
+type = "openai-compatible"
+base_url = "http://127.0.0.1:18080/v1"
+auth = "none"
+default_model = "one"
+
+[[providers.{name}.models]]
+id = "one"
+
+[[providers.{name}.models]]
+id = "mistral:7b"
+"#
+            ));
+            let provider = MultiProvider::from_named_provider_profile(name).expect("build the profile runtime");
+            for spec in ["mistral:7b".to_string(), format!("{name}:mistral:7b")] {
+                provider.set_model(&format!("{name}:one")).expect("select by profile");
+                assert_eq!(provider.model(), "one");
+                provider.set_model(&spec).expect("select a model id with a colon");
+                assert_eq!(provider.model(), "mistral:7b", "{spec}");
+                assert_eq!(provider.display_name(), name);
+                // What the session stores, and what a resume makes of it.
+                let key = MultiProvider::session_provider_key_after_model_switch(
+                    &spec,
+                    provider.name(),
+                    None,
+                    provider.session_provider_key().as_deref(),
+                );
+                assert_eq!(key.as_deref(), Some(name));
+                assert_eq!(
+                    MultiProvider::model_switch_request_for_session_route("mistral:7b", key.as_deref(), None),
+                    format!("{name}:mistral:7b")
+                );
+            }
+            // A worker that was given another provider's model does not stay here.
+            assert_eq!(
+                MultiProvider::model_switch_request_for_session_route("openai-oauth:gpt", Some(name), None),
+                "openai-oauth:gpt"
+            );
+        });
+    }
+}
+
 /// An explicit `openai:` prefix names the built-in [OI] runtime, so it must
 /// never be absorbed by the active [OI]-compatible profile. This build ships
 /// only the direct runtime, so the switch has to fail and name both the
@@ -437,6 +488,7 @@ context_window = 128000
 id = "effort-low"
 reasoning_effort = "low"
 context_window = 8192
+input = ["text"]
 
 [[providers.effort.models]]
 id = "effort-none"
@@ -449,6 +501,7 @@ id = "effort-none"
             .execution_provider()
             .expect("the effort profile must install its runtime");
         assert_eq!(runtime.context_window(), 128_000);
+        assert!(runtime.supports_image_input());
         assert_eq!(
             runtime.reasoning_effort().as_deref(),
             Some("high"),
@@ -481,6 +534,10 @@ id = "effort-none"
             .set_model("effort-low")
             .expect("the profile declares its other model");
         assert_eq!(runtime.fork().context_window(), 8_192);
+        assert!(
+            !runtime.supports_image_input(),
+            "a model declared with text input gets no images"
+        );
         assert_eq!(
             runtime.reasoning_effort().as_deref(),
             Some("low"),

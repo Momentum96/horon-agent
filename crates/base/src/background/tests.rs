@@ -38,6 +38,59 @@ async fn wait_returns_when_task_finishes() -> Result<()> {
     Ok(())
 }
 
+/// A process that ends would otherwise leave the children of its shells behind.
+#[tokio::test]
+async fn ending_the_process_ends_a_task_with_its_children_and_records_why() -> Result<()> {
+    if !horon_agent_platform::process::process_groups_supported() {
+        return Ok(());
+    }
+    let tmp = tempdir()?;
+    let manager = BackgroundTaskManager::with_output_dir(tmp.path().to_path_buf());
+    let mut command = std::process::Command::new("sh");
+    command.args(["-c", "sleep 60 & wait"]);
+    horon_agent_platform::process::isolate_process_group(&mut command);
+    let started = std::time::Instant::now();
+    let child = command.stdout(std::process::Stdio::piped()).spawn()?;
+    let pid = child.id();
+    let info = manager
+        .spawn("bash", "session-ends", |_| std::future::pending())
+        .await?;
+    manager.record_task_pid(&info.task_id, pid).await?;
+    // The pipe ends only once the shell and its `sleep` are both gone.
+    let ended = std::thread::spawn(move || child.wait_with_output());
+
+    assert_eq!(manager.stop_live_tasks("the run ended").await, 1);
+
+    assert!(ended.join().is_ok_and(|output| output.is_ok()));
+    assert!(started.elapsed() < Duration::from_secs(30));
+    let status = manager
+        .status(&info.task_id)
+        .await
+        .ok_or_else(|| anyhow!("no record"))?;
+    assert_eq!(status.status, BackgroundTaskStatus::Failed);
+    assert_eq!(status.error.as_deref(), Some("the run ended"));
+    assert_eq!(manager.stop_live_tasks("again").await, 0);
+    Ok(())
+}
+
+/// A task that could not write its files would run unseen, so it is refused.
+#[tokio::test]
+async fn a_task_is_refused_when_its_directory_is_not_usable() -> Result<()> {
+    let tmp = tempdir()?;
+    let taken = tmp.path().join("taken");
+    std::fs::write(&taken, "not a directory")?;
+    let manager = BackgroundTaskManager::with_output_dir(taken.clone());
+
+    let refused = manager
+        .spawn("bash", "session-no-dir", |_| async {
+            Ok(TaskResult::completed(Some(0)))
+        })
+        .await;
+    let error = refused.err().ok_or_else(|| anyhow!("the task must not start"))?;
+    assert!(error.to_string().contains("taken"), "{error}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn reconcile_marks_orphan_from_reloaded_process_failed() -> Result<()> {
     let tmp = tempdir()?;
@@ -167,5 +220,24 @@ async fn status_reads_never_observe_a_torn_write() -> Result<()> {
         .filter(|name| name.ends_with(".tmp"))
         .collect();
     assert!(leftovers.is_empty(), "temporary files left behind: {leftovers:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cleanup_filtered_handles_extreme_max_age_hours_without_panic_or_deleting_fresh_files() -> Result<()> {
+    let tmp = tempdir()?;
+    let manager = BackgroundTaskManager::with_output_dir(tmp.path().to_path_buf());
+    let fresh = tmp.path().join("fresh.output");
+    std::fs::write(&fresh, b"keep me")?;
+
+    let filter = std::collections::HashSet::new();
+    for extreme in [u64::MAX, 1_000_000_000_000] {
+        let report = manager.cleanup_filtered(extreme, &filter, false).await?;
+        assert_eq!(
+            report.removed_files, 0,
+            "extreme max_age_hours={extreme} deleted fresh file"
+        );
+        assert!(fresh.exists(), "fresh file must survive max_age_hours={extreme}");
+    }
     Ok(())
 }

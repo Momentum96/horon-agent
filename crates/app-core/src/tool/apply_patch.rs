@@ -18,9 +18,12 @@ impl ApplyPatchTool {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ApplyPatchInput {
     #[serde(default)]
     intent: Option<String>,
+    #[serde(default, rename = "accept_large_output")]
+    _accept_large_output: Option<bool>,
     patch_text: String,
 }
 
@@ -52,13 +55,17 @@ enum PatchHunk {
     },
 }
 
-/// A unified diff has `---`/`+++` file headers and no Codex patch envelope.
+/// A unified diff has `---`/`+++` file headers, or a git header alone when a
+/// file has no hunks, and no Codex patch envelope.
 fn is_unified_diff(text: &str) -> bool {
     if text.lines().any(|line| line.trim() == "*** Begin Patch") {
         return false;
     }
     let mut lines = text.lines();
     while let Some(line) = lines.next() {
+        if line.starts_with("diff --git ") {
+            return true;
+        }
         if line.starts_with("--- ") {
             return lines.next().is_some_and(|next| next.starts_with("+++ "));
         }
@@ -102,17 +109,25 @@ impl Tool for ApplyPatchTool {
         }
         let hunks = parse_apply_patch(&params.patch_text)?;
 
-        // A generated file is regenerated from its source, so editing or
-        // deleting one loses the change. Refuse the whole patch before anything
-        // is written; `apply_patch` is atomic anyway.
+        // A generated file is regenerated from its source, so editing,
+        // overwriting, or deleting one loses the change. Refuse the whole patch
+        // before anything is written; `apply_patch` is atomic anyway.
         for hunk in &hunks {
-            let path = match hunk {
-                PatchHunk::UpdateFile { path, .. } | PatchHunk::DeleteFile { path } => path,
-                PatchHunk::AddFile { .. } => continue,
+            let paths: Vec<(&str, bool)> = match hunk {
+                PatchHunk::UpdateFile { path, move_to, .. } => std::iter::once((path.as_str(), false))
+                    .chain(move_to.as_deref().map(|dest| (dest, false)))
+                    .collect(),
+                PatchHunk::DeleteFile { path } => vec![(path.as_str(), false)],
+                PatchHunk::AddFile { path, .. } => vec![(path.as_str(), true)],
             };
-            let resolved = ctx.resolve_path(Path::new(path));
-            if let Some(refusal) = super::generated_guard::refusal(&resolved, path) {
-                anyhow::bail!(refusal);
+            for (path, only_if_existing) in paths {
+                let resolved = ctx.resolve_path(Path::new(path));
+                if only_if_existing && !resolved.exists() {
+                    continue;
+                }
+                if let Some(refusal) = super::generated_guard::refusal(&resolved, path) {
+                    anyhow::bail!(refusal);
+                }
             }
         }
 
@@ -165,10 +180,23 @@ impl Tool for ApplyPatchTool {
         let mut planned: HashMap<PathBuf, Option<String>> = HashMap::new();
         let mut computed: Vec<Option<(String, String)>> = Vec::with_capacity(hunks.len());
         let mut failures = Vec::new();
+        let non_regular_local_destination =
+            |resolved: &Path, planned: &HashMap<PathBuf, Option<String>>| -> Option<&'static str> {
+                if live.get(resolved).is_some_and(|entry| entry.uses_client) {
+                    return None;
+                }
+                super::patch::non_regular_local_destination(resolved, |p| matches!(planned.get(p), Some(None)))
+            };
+
         for hunk in &hunks {
             match hunk {
                 PatchHunk::AddFile { path, contents } => {
-                    planned.insert(ctx.resolve_path(Path::new(path)), Some(contents.clone()));
+                    let resolved = ctx.resolve_path(Path::new(path));
+                    if let Some(reason) = non_regular_local_destination(&resolved, &planned) {
+                        failures.push(format!("✗ {path}: {reason}"));
+                    } else {
+                        planned.insert(resolved, Some(contents.clone()));
+                    }
                     computed.push(None);
                 }
                 PatchHunk::DeleteFile { path } => {
@@ -177,6 +205,10 @@ impl Tool for ApplyPatchTool {
                         failures.push(refusal);
                     } else if !planned_exists(&planned, &live, &resolved) {
                         failures.push(format!("✗ {path}: file does not exist"));
+                    } else if !matches!(planned.get(&resolved), Some(Some(_)))
+                        && std::fs::symlink_metadata(&resolved).is_ok_and(|meta| meta.is_dir())
+                    {
+                        failures.push(format!("✗ {path}: cannot delete directory"));
                     } else {
                         planned.insert(resolved, None);
                     }
@@ -193,18 +225,26 @@ impl Tool for ApplyPatchTool {
                         },
                     };
                     match original.and_then(|old| compute_update(&old, &resolved, chunks).map(|new| (old, new))) {
-                        Ok((old, new)) => {
-                            match move_to {
-                                Some(dest) => {
-                                    planned.insert(resolved, None);
-                                    planned.insert(ctx.resolve_path(Path::new(dest)), Some(new.clone()));
-                                }
-                                None => {
+                        Ok((old, new)) => match move_to {
+                            Some(dest) => {
+                                let dest_resolved = ctx.resolve_path(Path::new(dest));
+                                if same_local_target(&resolved, &dest_resolved) {
                                     planned.insert(resolved, Some(new.clone()));
+                                    computed.push(Some((old, new)));
+                                } else if let Some(reason) = non_regular_local_destination(&dest_resolved, &planned) {
+                                    failures.push(format!("✗ {dest}: {reason}"));
+                                    computed.push(None);
+                                } else {
+                                    planned.insert(resolved, None);
+                                    planned.insert(dest_resolved, Some(new.clone()));
+                                    computed.push(Some((old, new)));
                                 }
                             }
-                            computed.push(Some((old, new)));
-                        }
+                            None => {
+                                planned.insert(resolved, Some(new.clone()));
+                                computed.push(Some((old, new)));
+                            }
+                        },
                         Err(error) => {
                             failures.push(format!("✗ {path}: {error}"));
                             computed.push(None);
@@ -261,10 +301,15 @@ impl Tool for ApplyPatchTool {
                         super::edit_stats::record_counts(&ctx, super::edit_stats::changed_lines("", contents, true))
                             .await;
                     }
-                    let diff = generate_diff_summary("", contents);
-                    publish_file_touch(&ctx, &resolved, path, "created", &diff, params.intent.as_deref());
+                    let verb = if existed {
+                        "replaced the existing file"
+                    } else {
+                        "created"
+                    };
+                    let diff = generate_diff_summary(old.as_deref().unwrap_or(""), contents);
+                    publish_file_touch(&ctx, &resolved, path, verb, &diff, params.intent.as_deref());
                     touched_paths.push(path.clone());
-                    results.push(format_hunk_result(path, "created", &diff));
+                    results.push(format_hunk_result(path, verb, &diff));
                 }
                 PatchHunk::DeleteFile { path } => {
                     let resolved = ctx.resolve_path(Path::new(path));
@@ -276,7 +321,7 @@ impl Tool for ApplyPatchTool {
                     let old = match live.get(&resolved).and_then(|s| s.local_disk_utf8.as_ref()) {
                         Some(Some(text)) => Some(text.clone()),
                         Some(None) => Some(String::new()),
-                        None => tokio::fs::read_to_string(&resolved).await.ok(),
+                        None => super::file_write::read_regular_text(&resolved).await.ok(),
                     };
                     let old_contents = old.as_deref().unwrap_or("");
                     let before_undo = undo_before_for_local(&live, &resolved).await;
@@ -312,7 +357,9 @@ impl Tool for ApplyPatchTool {
                         .take()
                         .ok_or_else(|| anyhow::anyhow!("the preflight computed no content for this update"))?;
                     let diff = generate_diff_summary(&old_contents, &new_contents);
-                    if let Some(dest) = move_to {
+                    if let Some(dest) = move_to
+                        && !same_local_target(&resolved, &ctx.resolve_path(Path::new(dest)))
+                    {
                         let dest_resolved = ctx.resolve_path(Path::new(dest));
                         let dest_existed = live
                             .get(&dest_resolved)
@@ -320,7 +367,7 @@ impl Tool for ApplyPatchTool {
                         let dest_old = match live.get(&dest_resolved).and_then(|s| s.local_disk_utf8.as_ref()) {
                             Some(opt) => opt.clone(),
                             None if !dest_existed => None,
-                            None => tokio::fs::read_to_string(&dest_resolved).await.ok(),
+                            None => super::file_write::read_regular_text(&dest_resolved).await.ok(),
                         };
                         let dest_before = undo_before_for_local(&live, &dest_resolved).await;
                         let source_before = undo_before_for_local(&live, &resolved).await;
@@ -630,7 +677,7 @@ async fn capture_entry(resolved: &Path, ctx: &ToolContext) -> FileEntry {
             read_error: None,
             uses_client: true,
         },
-        Ok(super::client_fs::TextRead::Local) => match tokio::fs::read_to_string(resolved).await {
+        Ok(super::client_fs::TextRead::Local) => match super::file_write::read_regular_text(resolved).await {
             Ok(text) => FileEntry {
                 snapshot: Some((true, text.clone())),
                 existed: true,
@@ -673,6 +720,10 @@ async fn undo_before_for_local(
     }
 }
 
+fn same_local_target(a: &Path, b: &Path) -> bool {
+    a == b || super::patch::identity_path(a) == super::patch::identity_path(b)
+}
+
 /// Whether `path` exists once the hunks planned so far have run.
 fn planned_exists(planned: &HashMap<PathBuf, Option<String>>, live: &HashMap<PathBuf, FileEntry>, path: &Path) -> bool {
     match planned.get(path) {
@@ -690,7 +741,9 @@ fn planned_exists(planned: &HashMap<PathBuf, Option<String>>, live: &HashMap<Pat
 /// The patch carries its lines without carriage returns. A uniformly CRLF file
 /// is matched and rebuilt with CRLF; in a file with mixed endings the lines the
 /// patch did not change keep their exact bytes, and the lines it adds use LF.
+/// A byte order mark stays in place without the patch naming it.
 fn compute_update(original: &str, path: &Path, chunks: &[UpdateFileChunk]) -> Result<String> {
+    let (mark, original) = super::file_write::split_byte_order_mark(original);
     let ends_with_newline = original.ends_with('\n');
     let mut lines: Vec<&str> = original.split('\n').collect();
     let newlines = lines.len() - 1;
@@ -724,7 +777,10 @@ fn compute_update(original: &str, path: &Path, chunks: &[UpdateFileChunk]) -> Re
     let trailing = !new_lines.is_empty() && (ends_with_newline || original.is_empty());
     let body_bytes: usize = new_lines.iter().map(|line| line.len()).sum();
     let sep_count = new_lines.len().saturating_sub(1) + usize::from(trailing);
-    let mut text = String::with_capacity(body_bytes + sep_count * separator.len());
+    let mut text = String::with_capacity(mark.len() + body_bytes + sep_count * separator.len());
+    if !new_lines.is_empty() {
+        text.push_str(mark);
+    }
     for (idx, line) in new_lines.iter().enumerate() {
         if idx > 0 {
             text.push_str(separator);
@@ -795,8 +851,15 @@ fn compute_replacements<'a>(
 
     for chunk in chunks {
         if let Some(ctx_line) = &chunk.change_context {
-            if let Some(idx) = seek_sequence(original_lines, std::slice::from_ref(ctx_line), line_index, false) {
-                line_index = idx + 1;
+            // The anchor only says where to start looking and is never written,
+            // so its indentation may differ.
+            let rest = &original_lines[line_index..];
+            let anchor = rest
+                .iter()
+                .position(|line| line.trim_end() == ctx_line)
+                .or_else(|| rest.iter().position(|line| line.trim() == ctx_line.trim()));
+            if let Some(offset) = anchor {
+                line_index += offset + 1;
             } else {
                 anyhow::bail!("Failed to find context '{}' in {}", ctx_line, path.display());
             }
@@ -817,11 +880,14 @@ fn compute_replacements<'a>(
 
         let mut new_slice: &'a [String] = &chunk.new_lines;
 
-        if found.is_none() && pattern.last().is_some_and(String::is_empty) {
+        // A blank last line may be the gap before the next directive rather
+        // than context.
+        if found.is_none()
+            && pattern.last().is_some_and(String::is_empty)
+            && new_slice.last().is_some_and(String::is_empty)
+        {
             pattern = &pattern[..pattern.len() - 1];
-            if new_slice.last().is_some_and(String::is_empty) {
-                new_slice = &new_slice[..new_slice.len() - 1];
-            }
+            new_slice = &new_slice[..new_slice.len() - 1];
             found = seek_sequence(original_lines, pattern, line_index, chunk.is_end_of_file);
         }
 
@@ -830,7 +896,7 @@ fn compute_replacements<'a>(
             line_index = start_idx + pattern.len();
         } else {
             anyhow::bail!(
-                "Failed to find expected lines in {}:\n{}",
+                "Failed to find expected lines in {} (context and removed lines must match exactly, indentation included):\n{}",
                 path.display(),
                 chunk.old_lines.join("\n"),
             );
@@ -919,52 +985,30 @@ fn keep_unchanged_bytes<'a>(replaced: &[Cow<'a, str>], segment: &'a [String]) ->
     out
 }
 
-fn seek_sequence<L: AsRef<str>, P: AsRef<str>>(lines: &[L], pattern: &[P], start: usize, eof: bool) -> Option<usize> {
+/// The first place at or after `start` where the file has exactly `pattern`.
+///
+/// Only the `\r` a patch line cannot carry is ignored: a nearby match with other
+/// whitespace would write the patch's context over lines it did not change.
+fn seek_sequence(lines: &[&str], pattern: &[String], start: usize, eof: bool) -> Option<usize> {
     if pattern.is_empty() {
         return Some(start);
     }
-    if pattern.len() > lines.len() {
-        return None;
-    }
-    let last_start = lines.len() - pattern.len();
+    let last_start = lines.len().checked_sub(pattern.len())?;
     let search_start = if eof { last_start } else { start };
-    if search_start > last_start {
-        return None;
-    }
-
-    for i in search_start..=last_start {
-        if lines[i..i + pattern.len()]
+    (search_start..=last_start).find(|&index| {
+        lines[index..index + pattern.len()]
             .iter()
             .zip(pattern)
-            .all(|(line, pat)| line.as_ref() == pat.as_ref())
-        {
-            return Some(i);
-        }
-    }
+            .all(|(line, wanted)| line.strip_suffix('\r').unwrap_or(line) == wanted)
+    })
+}
 
-    let trimmed_end: Vec<&str> = pattern.iter().map(|pat| pat.as_ref().trim_end()).collect();
-    for i in search_start..=last_start {
-        if lines[i..i + pattern.len()]
-            .iter()
-            .zip(&trimmed_end)
-            .all(|(line, &pat)| line.as_ref().trim_end() == pat)
-        {
-            return Some(i);
-        }
-    }
-
-    let trimmed: Vec<&str> = trimmed_end.iter().map(|pat| pat.trim_start()).collect();
-    for i in search_start..=last_start {
-        if lines[i..i + pattern.len()]
-            .iter()
-            .zip(&trimmed)
-            .all(|(line, &pat)| line.as_ref().trim() == pat)
-        {
-            return Some(i);
-        }
-    }
-
-    None
+/// A line that would otherwise be dropped, together with the hunks after it.
+fn unexpected_line(path: &str, index: usize, line: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "Update File '{path}': patch line {} starts with none of ' ', '+', '-' or '@@': {line}",
+        index + 1
+    )
 }
 
 fn parse_apply_patch(input: &str) -> Result<Vec<PatchHunk>> {
@@ -988,14 +1032,23 @@ fn parse_apply_patch(input: &str) -> Result<Vec<PatchHunk>> {
             let path = path.trim().to_string();
             i += 1;
             let mut contents = String::new();
+            let mut after_blank = false;
             while i < lines.len() {
                 let current = lines[i];
                 if current.starts_with("*** ") {
                     break;
                 }
-                if let Some(added) = current.strip_prefix('+') {
-                    contents.push_str(added);
-                    contents.push('\n');
+                match current.strip_prefix('+') {
+                    Some(added) if !after_blank => {
+                        contents.push_str(added);
+                        contents.push('\n');
+                    }
+                    // Blank lines may only separate the body from what follows.
+                    None if current.trim().is_empty() => after_blank = true,
+                    _ => anyhow::bail!(
+                        "Add File '{path}': a line at or just before patch line {} does not start with '+'. Every line of a new file does, blank ones too.",
+                        i + 1
+                    ),
                 }
                 i += 1;
             }
@@ -1052,7 +1105,7 @@ fn parse_apply_patch(input: &str) -> Result<Vec<PatchHunk>> {
                 } else if is_first_chunk {
                     change_context = None;
                 } else {
-                    break;
+                    return Err(unexpected_line(&path, i, lines[i]));
                 }
 
                 let mut old_lines = Vec::new();
@@ -1088,8 +1141,8 @@ fn parse_apply_patch(input: &str) -> Result<Vec<PatchHunk>> {
                         new_lines.push(String::new());
                         had_diff_lines = true;
                     } else {
-                        if had_diff_lines {
-                            break;
+                        if had_diff_lines && !cl.starts_with('\\') {
+                            return Err(unexpected_line(&path, i, cl));
                         }
                         i += 1;
                         continue;

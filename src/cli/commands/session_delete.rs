@@ -31,6 +31,7 @@ pub(crate) async fn run_session_delete_command(session_ref: &str, yes: bool, jso
         confirm_interactively(&session_id)?;
     }
 
+    let stored = session::session_exists(&session_id);
     let deleted_via = if crate::cli::dispatch::server_is_running().await {
         delete_through_daemon(&session_id).await?;
         "daemon"
@@ -42,36 +43,39 @@ pub(crate) async fn run_session_delete_command(session_ref: &str, yes: bool, jso
 
     let output = SessionDeleteOutput {
         session_id,
-        status: "deleted",
+        status: if stored { "deleted" } else { "not_found" },
         deleted_via,
     };
 
     if json {
         println!("{}", serde_json::to_string_pretty(&output)?);
-    } else {
+    } else if stored {
         println!("deleted session {} ({deleted_via})", output.session_id);
+    } else {
+        // Still a success: a second delete, or a session that never stored a
+        // message, has nothing left to remove.
+        println!("no stored session {}; nothing to delete", output.session_id);
     }
     Ok(())
 }
 
 /// Resolve a session reference to the id the store uses.
 ///
-/// A full store id is taken as itself. Every other command loads the transcript
-/// to resolve a name, but that is exactly what a delete must not require: a
-/// corrupt session has to be deletable, and a session that is already gone has
-/// to resolve so that deleting it twice succeeds. The store's own parser is the
-/// gate, so a reference cannot name a path outside the store.
-///
-/// Anything else — a short name or a title — goes through the name matcher.
+/// Only the ID, the memorable name or the whole title of one session will do: a
+/// delete can't be undone. A corrupt session has to be deletable, so its ID is
+/// taken without loading it, and a session that is already gone has to resolve
+/// so that deleting it twice succeeds. The store's own parser is the gate, so a
+/// reference cannot name a path outside the store.
 fn resolve_session_id(session_ref: &str) -> Result<String> {
     let trimmed = session_ref.trim();
     if trimmed.is_empty() {
         bail!("a session ID or name is required");
     }
-    if session::is_store_session_id(trimmed) {
-        return Ok(trimmed.to_string());
+    match session::find_one_session(trimmed)? {
+        Some(id) => Ok(id),
+        None if session::is_store_session_id(trimmed) => Ok(trimmed.to_string()),
+        None => session::require_one_session(trimmed),
     }
-    session::find_session_by_name_or_id(trimmed)
 }
 
 /// Ask before erasing a transcript.

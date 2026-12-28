@@ -26,18 +26,18 @@ pub use model::{
     ARTIFACT_BYTE_BUDGET, ARTIFACT_FILE_BUDGET, ARTIFACT_RETENTION_ENV, ArtifactRetention, ArtifactRetentionPolicy,
     BackgroundCleanupResult, BackgroundTaskEventKind, BackgroundTaskEventRecord, BackgroundTaskInfo,
     BackgroundTaskWaitReason, BackgroundTaskWaitResult, RETAIN_RECENT_TERMINAL, RunningBackgroundProgress, TaskResult,
-    TaskStatusFile, format_progress_display, format_progress_summary, render_progress_bar,
+    TaskStatusFile, format_progress_display, format_progress_summary, render_progress_bar, task_dir,
 };
 use model::{
-    EXIT_MARKER_PREFIX, RunningTask, normalize_delivery, progress_equivalent, progress_event_record,
-    progress_wait_reason, push_task_event, task_dir, terminal_event_record,
+    EXIT_MARKER_PREFIX, RunningTask, normalize_delivery, prepare_task_dir, progress_equivalent, progress_event_record,
+    progress_wait_reason, push_task_event, terminal_event_record,
 };
 
 /// How long a completed budget sweep is reused by the spawn path.
 ///
-/// A sweep walks the whole shared task directory (`read_dir` plus a `metadata`
+/// A sweep walks the whole task directory (`read_dir` plus a `metadata`
 /// and a JSON parse per status file), so its cost grows with the number of
-/// tasks on the machine. Running it inline on every spawn made spawn latency
+/// this user's tasks. Running it inline on every spawn made spawn latency
 /// proportional to that directory: measured at 2037 ms for 4097 files against
 /// 68 ms for an empty directory. Reusing a sweep younger than this window
 /// means a session that spawns every few seconds pays for one walk per window
@@ -49,6 +49,9 @@ use model::{
 /// a burst must not re-walk the directory between its first and second spawn,
 /// which is exactly the case the self-dev build-queue test exercises.
 const ARTIFACT_SWEEP_THROTTLE: Duration = Duration::from_secs(30);
+
+/// How long a stopped command has between SIGTERM and SIGKILL.
+const CANCEL_GRACE: Duration = Duration::from_millis(400);
 
 /// The most recent budget sweep, reused by the spawn path while it is younger
 /// than [`ARTIFACT_SWEEP_THROTTLE`].
@@ -154,11 +157,12 @@ async fn write_status_json(path: &std::path::Path, json: &str) {
 
 /// Blocking form of [`write_status_json`] for the spawn paths, which persist
 /// the initial status before they return the task id.
-fn write_status_json_blocking(path: &std::path::Path, json: &str) {
+fn write_status_json_blocking(path: &std::path::Path, json: &str) -> std::io::Result<()> {
     let temp = status_temp_path(path);
-    if std::fs::write(&temp, json).is_err() || std::fs::rename(&temp, path).is_err() {
+    let written = std::fs::write(&temp, json).and_then(|()| std::fs::rename(&temp, path));
+    written.inspect_err(|_| {
         let _ = std::fs::remove_file(&temp);
-    }
+    })
 }
 
 /// Manages background task execution
@@ -205,7 +209,6 @@ impl BackgroundTaskManager {
         retention: ArtifactRetention,
         retention_policy: ArtifactRetentionPolicy,
     ) -> Self {
-        std::fs::create_dir_all(&output_dir).ok();
         Self {
             tasks: Arc::new(RwLock::new(HashMap::new())),
             progress_updates: Arc::new(Mutex::new(())),
@@ -231,29 +234,6 @@ impl BackgroundTaskManager {
     pub fn new() -> Self {
         let output_dir = task_dir();
         Self::with_output_dir(output_dir)
-    }
-
-    /// Generate a short, unique task ID
-    fn generate_task_id() -> String {
-        use std::time::{SystemTime, UNIX_EPOCH};
-        const TASK_ID_ALPHABET: &[u8; 36] = b"abcdefghijklmnopqrstuvwxyz0123456789";
-
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis();
-        // Use last 6 digits of timestamp + 4 random chars
-        let rand_part: String = (0..4)
-            .map(|_| {
-                let idx = (rand::random::<u8>() as usize) % TASK_ID_ALPHABET.len();
-                TASK_ID_ALPHABET[idx] as char
-            })
-            .collect();
-        format!(
-            "{}{}",
-            &timestamp.to_string()[timestamp.to_string().len().saturating_sub(6)..],
-            rand_part
-        )
     }
 
     pub fn output_path_for(&self, task_id: &str) -> PathBuf {
@@ -312,10 +292,8 @@ impl BackgroundTaskManager {
     /// Only owner-tagged files are considered, using the liveness rules of
     /// [`Self::status_is_reconcilable_orphan`]. Files without owner metadata
     /// (written by older builds, or by processes that legitimately still run
-    /// them) are left untouched: the task dir is shared machine-wide, so
-    /// without owner metadata there is no safe way to distinguish a phantom
-    /// from another live process's task. Returns how many files were
-    /// reconciled.
+    /// them) are left untouched: every process of this user shares the task
+    /// dir, so nothing else tells a phantom from a live task. Returns the count.
     pub async fn reconcile_orphaned_tasks(&self) -> usize {
         let mut reconciled = 0;
         let Ok(mut entries) = fs::read_dir(&self.output_dir).await else {
@@ -341,15 +319,16 @@ impl BackgroundTaskManager {
         reconciled
     }
 
-    pub fn reserve_task_info(&self) -> BackgroundTaskInfo {
+    pub fn reserve_task_info(&self) -> Result<BackgroundTaskInfo> {
+        prepare_task_dir(&self.output_dir)?;
         let task_id = Self::generate_task_id();
         let output_file = self.output_path_for(&task_id);
         let status_file = self.status_path_for(&task_id);
-        BackgroundTaskInfo {
+        Ok(BackgroundTaskInfo {
             task_id,
             output_file,
             status_file,
-        }
+        })
     }
 
     #[expect(
@@ -531,7 +510,7 @@ impl BackgroundTaskManager {
     /// Get full output of a task
     pub async fn output(&self, task_id: &str) -> Option<String> {
         let output_path = self.output_path_for(task_id);
-        fs::read_to_string(&output_path).await.ok()
+        lifecycle::read_output_text(&output_path).await.ok()
     }
 
     /// Wait for a task to finish, emit progress, or reach the caller's maximum wait.
@@ -708,7 +687,7 @@ impl BackgroundTaskManager {
         let Some(mut status) = self.read_status_file(&status_path).await else {
             return Ok(());
         };
-        if status.pid == Some(pid) {
+        if status.pid == Some(pid) || status.status != BackgroundTaskStatus::Running {
             return Ok(());
         }
         status.pid = Some(pid);
@@ -867,7 +846,7 @@ impl BackgroundTaskManager {
                 fired_this_episode = true;
 
                 let running_secs = elapsed_secs(&started_at, Timestamp::now()).unwrap_or_default();
-                let output_tail = fs::read_to_string(&output_path)
+                let output_tail = lifecycle::read_output_text(&output_path)
                     .await
                     .map(|output| {
                         let tail: Vec<&str> = output.lines().rev().take(20).collect();
@@ -962,8 +941,7 @@ impl BackgroundTaskManager {
 
     /// Cancel a running task
     pub async fn cancel(&self, task_id: &str) -> Result<bool> {
-        self.cancel_with_grace(task_id, std::time::Duration::from_millis(400))
-            .await
+        self.cancel_with_grace(task_id, CANCEL_GRACE).await
     }
 
     /// Cancel a running task, allowing detached processes a configurable grace period
@@ -1015,7 +993,7 @@ impl BackgroundTaskManager {
                 session_id: task.session_id,
                 status: BackgroundTaskStatus::Failed,
                 exit_code: None,
-                error: Some("Cancelled by user".to_string()),
+                error: Some(model::CANCELLED_BY_USER.to_string()),
                 started_at: task.started_at_rfc3339,
                 completed_at: Some(Timestamp::now().to_rfc3339()),
                 duration_secs: Some(task.started_at.elapsed().as_secs_f64()),
@@ -1082,7 +1060,7 @@ impl BackgroundTaskManager {
             let completed_at = Timestamp::now();
             status.status = BackgroundTaskStatus::Failed;
             status.exit_code = None;
-            status.error = Some("Cancelled by user".to_string());
+            status.error = Some(model::CANCELLED_BY_USER.to_string());
             status.completed_at = Some(completed_at.to_rfc3339());
             status.duration_secs = elapsed_secs(&status.started_at, completed_at);
             let event_status = status.status.clone();
@@ -1100,29 +1078,38 @@ impl BackgroundTaskManager {
         }
     }
 
-    /// Abort every live in-process task before an exec-based server reload.
+    /// Stop every live in-process task because this process goes away, `why`.
     ///
-    /// `exec` replaces the process image without running destructors, so
-    /// without this the spawned task futures simply vanish: their
-    /// `kill_on_drop` children (e.g. cargo builds) are never killed and keep
-    /// running orphaned, and their status files stay `Running` until the next
-    /// process's reconcile sweep happens to notice. Aborting the handles here
-    /// drops the futures (killing children) and persisting a terminal
-    /// `Failed` status makes the interruption deterministic and immediately
-    /// visible to `wait action=wait`/`wait status` and self-dev queue reconciliation.
+    /// Neither `exec` nor `exit` runs destructors, so without this the spawned
+    /// task futures simply vanish: their children (a build, a dev server) keep
+    /// running with nobody to read or stop them, and their status files stay
+    /// `Running` until another process's reconcile sweep happens to notice.
+    /// Aborting the handles ends each shell, the process group takes its
+    /// children, and a terminal `Failed` status makes the interruption visible
+    /// at once to `wait action=wait` and `wait status`.
     ///
     /// Returns the number of tasks finalized.
-    pub async fn abort_live_tasks_for_reload(&self) -> usize {
+    pub async fn stop_live_tasks(&self, why: &str) -> usize {
         let tasks: Vec<RunningTask> = {
             let mut map = self.tasks.write().await;
             map.drain().map(|(_, task)| task).collect()
         };
+        let mut groups = Vec::new();
+        for task in &tasks {
+            let status = self.read_status_file(&task.status_path).await;
+            let live = status.filter(|status| status.status == BackgroundTaskStatus::Running);
+            task.handle.abort();
+            if let Some(pid) = live.and_then(|status| status.pid) {
+                groups.push(tokio::task::spawn_blocking(move || {
+                    horon_agent_platform::terminate_process_group(pid, CANCEL_GRACE)
+                }));
+            }
+        }
+        futures::future::join_all(groups).await;
         let mut finalized = 0;
 
         for task in tasks {
-            task.handle.abort();
-            // Wait (bounded) for the aborted future to actually drop, so
-            // kill_on_drop children are killed before the upcoming exec.
+            // Wait (bounded) for the aborted future to actually drop.
             let _ = tokio::time::timeout(Duration::from_secs(2), task.handle).await;
 
             let (notify_flag, wake_flag) = *task.delivery_flags.borrow();
@@ -1135,8 +1122,7 @@ impl BackgroundTaskManager {
             {
                 continue;
             }
-            let error = "Interrupted by server reload: the owning server process was replaced before the task finished"
-                .to_string();
+            let error = why.to_string();
             let mut final_status = TaskStatusFile {
                 task_id: task.task_id,
                 tool_name: task.tool_name,
@@ -1202,7 +1188,10 @@ impl BackgroundTaskManager {
             remaining_files: 0,
             removed_task_ids: Vec::new(),
         };
-        let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(max_age_hours * 3600);
+        let max_age = std::time::Duration::from_secs(max_age_hours.saturating_mul(3600));
+        let cutoff = std::time::SystemTime::now()
+            .checked_sub(max_age)
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
 
         if let Ok(mut entries) = fs::read_dir(&self.output_dir).await {
             while let Ok(Some(entry)) = entries.next_entry().await {
@@ -1395,6 +1384,7 @@ impl BackgroundTaskManager {
     /// A spawn that pushes the directory over budget is therefore refused by
     /// the very next spawn, not one spawn later.
     pub async fn prepare_for_new_task(&self) -> Result<()> {
+        prepare_task_dir(&self.output_dir)?;
         let report = match self.recent_sweep().await {
             Some(report) if self.retention_policy == ArtifactRetentionPolicy::Rotate || report.over_budget => report,
             _ => self.enforce_artifact_budget().await,

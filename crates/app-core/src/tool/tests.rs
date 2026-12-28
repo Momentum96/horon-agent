@@ -370,6 +370,500 @@ async fn tool_schemas_are_sendable_to_every_provider_dialect() {
     );
 }
 
+#[tokio::test]
+async fn built_in_tools_reject_unknown_fields_and_empty_inputs() {
+    // Tool hooks are read from the process environment, so share the
+    // lock the hook tests hold while they install theirs.
+    let _env_lock = crate::storage::lock_test_env();
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let ctx = ToolContext {
+        session_id: "strict-validation-session".to_string(),
+        message_id: "m1".to_string(),
+        tool_call_id: "c1".to_string(),
+        working_dir: Some(temp.path().to_path_buf()),
+        stdin_request_tx: None,
+        graceful_shutdown_signal: None,
+        execution_mode: ToolExecutionMode::Direct,
+    };
+
+    let ask_err = ask::AskTool::new()
+        .execute(
+            serde_json::json!({
+                "questions": [{
+                    "question": "Pick",
+                    "options": [{"label": "A"}, {"label": "B"}],
+                    "multi_select": true
+                }]
+            }),
+            ctx.clone(),
+        )
+        .await
+        .expect_err("ask must reject unknown multi_select field");
+    assert!(ask_err.to_string().contains("unknown field"), "{ask_err}");
+
+    let provider: Arc<dyn Provider> = Arc::new(MockProvider);
+    let registry = Registry::new(provider).await;
+    let task_err = registry
+        .execute(
+            "task",
+            serde_json::json!({"tasks": [{"task": "check", "subagent_type": "explore"}]}),
+            ctx.clone(),
+        )
+        .await
+        .expect_err("task must reject unknown subagent_type field");
+    assert!(task_err.to_string().contains("unknown field"), "{task_err}");
+
+    let conv = conversation_search::ConversationSearchTool::new(registry.compaction());
+    for invalid in [
+        serde_json::json!({"query": ""}),
+        serde_json::json!({"query": "   "}),
+        serde_json::json!({}),
+    ] {
+        let out = conv
+            .execute(invalid.clone(), ctx.clone())
+            .await
+            .expect("empty conversation_search returns Failed verdict");
+        assert_eq!(
+            out.verdict,
+            Some(horon_agent_tool_types::ToolVerdict::Failed),
+            "expected Failed verdict for {invalid}"
+        );
+    }
+    let conv_err = conv
+        .execute(serde_json::json!({"search": "한글"}), ctx.clone())
+        .await
+        .expect_err("conversation_search must reject unknown search field");
+    assert!(conv_err.to_string().contains("unknown field"), "{conv_err}");
+
+    let mem = memory::MemoryTool::new_test();
+    for bad in [
+        serde_json::json!({"action": "list", "unknown_param": 1}),
+        serde_json::json!({"action": "learn", "memory": "lesson", "skill": {"action": "create", "name": "s", "title": "bad"}}),
+    ] {
+        let err = mem
+            .execute(bad, ctx.clone())
+            .await
+            .expect_err("memory must reject unknown fields");
+        assert!(err.to_string().contains("unknown field"), "{err}");
+    }
+    let blank_err = mem
+        .execute(
+            serde_json::json!({"action": "remember", "content": "   ", "scope": "project"}),
+            ctx.clone(),
+        )
+        .await
+        .expect_err("memory remember must reject whitespace-only content");
+    assert!(blank_err.to_string().contains("content cannot be empty"), "{blank_err}");
+
+    let todo_err = todo::TodoTool::new()
+        .execute(serde_json::json!({"items": [{"content": "x"}]}), ctx.clone())
+        .await
+        .expect_err("todo must reject unknown items field");
+    assert!(todo_err.to_string().contains("unknown field"), "{todo_err}");
+
+    let ls_err = ls::LsTool::new()
+        .execute(serde_json::json!({"path": ".", "recursive": true}), ctx.clone())
+        .await
+        .expect_err("ls must reject unknown recursive field");
+    assert!(ls_err.to_string().contains("unknown field"), "{ls_err}");
+
+    let cp_err = checkpoint::CheckpointTool::new()
+        .execute(serde_json::json!({"label": "x"}), ctx.clone())
+        .await
+        .expect_err("checkpoint must reject unknown label field");
+    assert!(cp_err.to_string().contains("unknown field"), "{cp_err}");
+
+    let rw_err = checkpoint::RewindTool::new()
+        .execute(serde_json::json!({"report": "r", "target": "x"}), ctx.clone())
+        .await
+        .expect_err("rewind must reject unknown target field");
+    assert!(rw_err.to_string().contains("unknown field"), "{rw_err}");
+
+    let ws_empty = websearch::WebSearchTool::new()
+        .execute(serde_json::json!({"query": "   "}), ctx.clone())
+        .await
+        .expect_err("web_search must reject blank query without hitting network");
+    assert!(ws_empty.to_string().contains("query must not be empty"), "{ws_empty}");
+    let ws_unknown = websearch::WebSearchTool::new()
+        .execute(serde_json::json!({"query": "rust", "max_results_typo": 3}), ctx.clone())
+        .await
+        .expect_err("web_search must reject unknown fields");
+    assert!(ws_unknown.to_string().contains("unknown field"), "{ws_unknown}");
+
+    let write_target = temp.path().join("untouched.txt");
+    let write_err = write::WriteTool::new()
+        .execute(
+            serde_json::json!({"file_path": write_target.to_string_lossy(), "content": "hi", "append": true}),
+            ctx.clone(),
+        )
+        .await
+        .expect_err("write must reject unknown append field");
+    assert!(write_err.to_string().contains("unknown field"), "{write_err}");
+    assert!(!write_target.exists(), "rejected write must not create the file");
+
+    let bash_err = bash::BashTool::new()
+        .execute(serde_json::json!({"command": "echo hi", "workdir": "."}), ctx.clone())
+        .await
+        .expect_err("bash must reject unknown workdir field");
+    assert!(bash_err.to_string().contains("unknown field"), "{bash_err}");
+    let bash_ready_err = bash::BashTool::new()
+        .execute(
+            serde_json::json!({"command": "echo hi", "name": "svc", "ready": {"port": 8080, "bad_key": 1}}),
+            ctx.clone(),
+        )
+        .await
+        .expect_err("bash ready must reject unknown fields");
+    assert!(bash_ready_err.to_string().contains("unknown field"), "{bash_ready_err}");
+
+    let replace_target = temp.path().join("replace.txt");
+    std::fs::write(&replace_target, "before").expect("seed replace target");
+    let replace_err = replace::ReplaceTool::new()
+        .execute(
+            serde_json::json!({
+                "pattern": "before",
+                "replacement": "after",
+                "path": replace_target.to_string_lossy(),
+                "dry_run_typo": true
+            }),
+            ctx.clone(),
+        )
+        .await
+        .expect_err("replace must reject unknown dry_run_typo field");
+    assert!(replace_err.to_string().contains("unknown field"), "{replace_err}");
+    assert_eq!(
+        std::fs::read_to_string(&replace_target).expect("read replace target"),
+        "before"
+    );
+
+    let patch_err = apply_patch::ApplyPatchTool::new()
+        .execute(
+            serde_json::json!({"patch_text": "*** Begin Patch\n*** End Patch", "strict_typo": true}),
+            ctx.clone(),
+        )
+        .await
+        .expect_err("apply_patch must reject unknown fields");
+    assert!(patch_err.to_string().contains("unknown field"), "{patch_err}");
+
+    let irc_err = irc::IrcTool::new()
+        .execute(
+            serde_json::json!({"action": "list", "channel_typo": "general"}),
+            ctx.clone(),
+        )
+        .await
+        .expect_err("irc must reject unknown fields");
+    assert!(irc_err.to_string().contains("unknown field"), "{irc_err}");
+
+    let horon_unknown = horon_agent_docs::HoronAgentDocsTool::new()
+        .execute(serde_json::json!({"topic": "tools"}), ctx.clone())
+        .await
+        .expect_err("horon docs tool must reject unknown topic field");
+    assert!(horon_unknown.to_string().contains("unknown field"), "{horon_unknown}");
+    let horon_blank = horon_agent_docs::HoronAgentDocsTool::new()
+        .execute(serde_json::json!({"action": "search", "query": "   "}), ctx.clone())
+        .await
+        .expect_err("horon docs search must fail on blank query");
+    assert!(
+        horon_blank
+            .to_string()
+            .contains("Search query must contain at least one word."),
+        "{horon_blank}"
+    );
+
+    let edit_target = temp.path().join("edit_target.txt");
+    std::fs::write(&edit_target, "line1\n").expect("seed edit target");
+    let edit_err = edit::EditTool::new()
+        .execute(
+            serde_json::json!({
+                "file_path": edit_target.to_string_lossy(),
+                "old_string": "line1",
+                "new_string": "changed",
+                "replace_all_typo": true
+            }),
+            ctx.clone(),
+        )
+        .await
+        .expect_err("edit replace mode must reject unknown fields");
+    assert!(edit_err.to_string().contains("unknown field"), "{edit_err}");
+    let edit_hash_err = edit::EditTool::new()
+        .execute(
+            serde_json::json!({
+                "file_path": edit_target.to_string_lossy(),
+                "ops": [],
+                "extra_typo": true
+            }),
+            ctx.clone(),
+        )
+        .await
+        .expect_err("edit hashline mode must reject unknown fields");
+    assert!(edit_hash_err.to_string().contains("unknown field"), "{edit_hash_err}");
+    assert_eq!(
+        std::fs::read_to_string(&edit_target).expect("read edit target"),
+        "line1\n"
+    );
+
+    let ag_unk = agentgrep::AgentGrepTool::new()
+        .execute(
+            serde_json::json!({"pattern": "line1", "ignore_case": true}),
+            ctx.clone(),
+        )
+        .await
+        .expect_err("agentgrep must reject unknown fields");
+    assert!(ag_unk.to_string().contains("unknown field"), "{ag_unk}");
+    let ag_empty = agentgrep::AgentGrepTool::new()
+        .execute(serde_json::json!({"pattern": ""}), ctx.clone())
+        .await
+        .expect_err("agentgrep grep must reject empty query");
+    assert!(ag_empty.to_string().contains("non-empty 'query'"), "{ag_empty}");
+
+    for (tool_name, payload) in [
+        (
+            "batch",
+            serde_json::json!({"tool_calls": [{"tool": "ls", "parameters": {"path": "."}}], "parallel": true}),
+        ),
+        ("monitor", serde_json::json!({"action": "list", "interval": 5})),
+        (
+            "manage_skill",
+            serde_json::json!({"action": "list", "extra_typo": true}),
+        ),
+        ("bg", serde_json::json!({"action": "list", "unknown_opt": 1})),
+        (
+            "ast_grep",
+            serde_json::json!({"pattern": "fn $A()", "language_typo": "rust"}),
+        ),
+        (
+            "ast_edit",
+            serde_json::json!({"ops": [{"pattern": "a", "rewrite": "b"}], "paths": ["."], "dry_run_typo": true}),
+        ),
+        ("swarm", serde_json::json!({"action": "list", "unknown_flag": true})),
+    ] {
+        let err = registry
+            .execute(tool_name, payload, ctx.clone())
+            .await
+            .expect_err(&format!("{tool_name} must reject unknown fields"));
+        assert!(
+            err.to_string().contains("unknown field"),
+            "{tool_name} error did not mention unknown field: {err}"
+        );
+    }
+
+    let mcp_manager = Arc::new(tokio::sync::RwLock::new(crate::mcp::McpManager::new()));
+    let mcp_err = mcp::McpManagementTool::new(mcp_manager)
+        .execute(serde_json::json!({"action": "list", "extra_opt": true}), ctx)
+        .await
+        .expect_err("mcp must reject unknown fields");
+    assert!(mcp_err.to_string().contains("unknown field"), "{mcp_err}");
+}
+
+#[tokio::test]
+async fn remaining_builtin_tools_reject_unknown_fields_while_preserving_intent() {
+    let _env_lock = crate::storage::lock_test_env();
+    let cfg_home = tempfile::tempdir().expect("config home");
+    let previous_home = std::env::var_os("HORON_HOME");
+    crate::env::set_var("HORON_HOME", cfg_home.path());
+    std::fs::write(cfg_home.path().join("config.toml"), "[tools]\nplan_mode = true\n").expect("write config");
+    crate::config::invalidate_config_cache();
+    struct Restore(Option<std::ffi::OsString>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(value) => crate::env::set_var("HORON_HOME", value),
+                None => crate::env::remove_var("HORON_HOME"),
+            }
+            crate::config::invalidate_config_cache();
+        }
+    }
+    let _restore = Restore(previous_home);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sample = dir.path().join("sample.txt");
+    std::fs::write(&sample, "hello world\n").expect("seed sample");
+
+    let ctx = ToolContext {
+        session_id: "strict-remaining-tools".to_string(),
+        message_id: "msg-strict-2".to_string(),
+        tool_call_id: "call-strict-2".to_string(),
+        working_dir: Some(dir.path().to_path_buf()),
+        stdin_request_tx: None,
+        graceful_shutdown_signal: None,
+        execution_mode: ToolExecutionMode::Direct,
+    };
+
+    // Valid read with `intent` and `accept_large_output` must still succeed.
+    let ok = read::ReadTool::new()
+        .execute(
+            serde_json::json!({
+                "file_path": "sample.txt",
+                "intent": "read sample",
+                "accept_large_output": true
+            }),
+            ctx.clone(),
+        )
+        .await
+        .expect("read with intent and accept_large_output must succeed");
+    assert!(ok.output.contains("hello world"), "{}", ok.output);
+
+    crate::plan_mode::set_state(&ctx.session_id, crate::plan_mode::PlanState::Planning);
+    let tools: Vec<(&str, Box<dyn Tool>, serde_json::Value)> = vec![
+        (
+            "read",
+            Box::new(read::ReadTool::new()),
+            serde_json::json!({"file_path": "sample.txt", "line_typo": 1}),
+        ),
+        (
+            "goal",
+            Box::new(goal::InitiativeTool::new()),
+            serde_json::json!({"action": "list", "extra_flag": true}),
+        ),
+        (
+            "browser",
+            Box::new(browser::BrowserTool),
+            serde_json::json!({"action": "close", "headless_typo": true}),
+        ),
+        (
+            "generate_image",
+            Box::new(generate_image::GenerateImageTool::new()),
+            serde_json::json!({"prompt": "cat", "quality_typo": "hd"}),
+        ),
+        (
+            "aux_complete",
+            Box::new(aux_complete::AuxCompleteTool::new()),
+            serde_json::json!({"prompt": "hi", "temperature_typo": 0.5}),
+        ),
+        (
+            "submit_plan",
+            Box::new(submit_plan::SubmitPlanTool::new()),
+            serde_json::json!({"plan": "Step 1", "approve_typo": true}),
+        ),
+        (
+            "patch",
+            Box::new(patch::PatchTool::new()),
+            serde_json::json!({"patch_text": "", "dry_run_typo": true}),
+        ),
+        (
+            "schedule",
+            Box::new(ambient::ScheduleTool::new()),
+            serde_json::json!({"action": "list", "cron_typo": "* * * * *"}),
+        ),
+        (
+            "memory_edit",
+            Box::new(memory_edit::MemoryEditTool::new()),
+            serde_json::json!({"id": "m1", "op": "forget", "force_typo": true}),
+        ),
+        (
+            "learn",
+            Box::new(memory_learn::MemoryLearnTool::new()),
+            serde_json::json!({"memory": "lesson", "extra_typo": 1}),
+        ),
+        (
+            "recall",
+            Box::new(memory_recall::MemoryRecallTool::new()),
+            serde_json::json!({"query": "lesson", "top_k_typo": 5}),
+        ),
+        (
+            "reflect",
+            Box::new(memory_reflect::MemoryReflectTool::new()),
+            serde_json::json!({"query": "lesson", "depth_typo": 2}),
+        ),
+        (
+            "retain",
+            Box::new(memory_retain::MemoryRetainTool::new()),
+            serde_json::json!({"content": "fact", "ttl_typo": 60}),
+        ),
+    ];
+
+    for (name, tool, payload) in tools {
+        let err = tool
+            .execute(payload, ctx.clone())
+            .await
+            .expect_err(&format!("{name} must reject unknown fields"));
+        assert!(
+            err.to_string().contains("unknown field"),
+            "{name} error did not mention unknown field: {err}"
+        );
+    }
+    crate::plan_mode::set_state(&ctx.session_id, crate::plan_mode::PlanState::Off);
+}
+
+#[tokio::test]
+async fn failing_skill_memory_and_invalid_outputs_carry_failed_verdict() {
+    let _env_lock = crate::storage::lock_test_env();
+    let cfg_home = tempfile::tempdir().expect("config home");
+    let previous_home = std::env::var_os("HORON_HOME");
+    crate::env::set_var("HORON_HOME", cfg_home.path());
+    std::fs::write(cfg_home.path().join("config.toml"), "[tools]\nmanaged_skills = false\n").expect("write config");
+    crate::config::invalidate_config_cache();
+    struct Restore(Option<std::ffi::OsString>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(value) => crate::env::set_var("HORON_HOME", value),
+                None => crate::env::remove_var("HORON_HOME"),
+            }
+            crate::config::invalidate_config_cache();
+        }
+    }
+    let _restore = Restore(previous_home);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ctx = ToolContext {
+        session_id: "verdict-audit".to_string(),
+        message_id: "msg-verdict".to_string(),
+        tool_call_id: "call-verdict".to_string(),
+        working_dir: Some(dir.path().to_path_buf()),
+        stdin_request_tx: None,
+        graceful_shutdown_signal: None,
+        execution_mode: ToolExecutionMode::Direct,
+    };
+
+    let skill_registry = Arc::new(tokio::sync::RwLock::new(
+        crate::skill::SkillRegistry::load_global().expect("skills"),
+    ));
+    let skill_tool = skill::SkillTool::new(skill_registry);
+    for payload in [
+        serde_json::json!({"action": "read", "name": "no-such-skill"}),
+        serde_json::json!({"action": "reload", "name": "no-such-skill"}),
+        serde_json::json!({"action": "create", "name": "demo", "description": "d", "body": "b"}),
+        serde_json::json!({"action": "update", "name": "demo", "description": "d", "body": "b"}),
+        serde_json::json!({"action": "install", "name": "demo"}),
+    ] {
+        let out = skill_tool
+            .execute(payload.clone(), ctx.clone())
+            .await
+            .expect("skill output");
+        assert_eq!(
+            out.verdict,
+            Some(horon_agent_tool_types::ToolVerdict::Failed),
+            "manage_skill {payload} must report ToolVerdict::Failed, got {out:?}"
+        );
+    }
+
+    let mem_tool = memory::MemoryTool::new();
+    for payload in [
+        serde_json::json!({"action": "forget", "id": "missing_mem_id"}),
+        serde_json::json!({"action": "update", "id": "missing_mem_id", "content": "updated"}),
+    ] {
+        let out = mem_tool
+            .execute(payload.clone(), ctx.clone())
+            .await
+            .expect("memory output");
+        assert_eq!(
+            out.verdict,
+            Some(horon_agent_tool_types::ToolVerdict::Failed),
+            "memory {payload} must report ToolVerdict::Failed, got {out:?}"
+        );
+    }
+
+    let inv_out = invalid::InvalidTool::new()
+        .execute(serde_json::json!({"tool": "read", "error": "missing file_path"}), ctx)
+        .await
+        .expect("invalid output");
+    assert_eq!(
+        inv_out.verdict,
+        Some(horon_agent_tool_types::ToolVerdict::Failed),
+        "invalid tool must report ToolVerdict::Failed"
+    );
+}
+
 #[path = "tests/mcp_collision.rs"]
 mod mcp_collision;
 

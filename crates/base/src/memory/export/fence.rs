@@ -165,8 +165,26 @@ pub fn quiesce(layout: &VolumeLayout) -> Result<QuiesceReport> {
 /// Lift the fence so the store accepts writes again.
 ///
 /// Returns whether a fence was in force. Idempotent: lifting a volume that is
-/// not fenced succeeds and reports `false`.
+/// not fenced succeeds and reports `false`. Refuses to lift a fence once a
+/// deletion job or key revocation has closed the volume, because deletion is
+/// irreversible and lifting the fence mid-deletion would let new writes outlive
+/// `write_stop`.
 pub fn resume(layout: &VolumeLayout) -> Result<bool> {
+    if let Some(job) = super::delete::read_job(layout)? {
+        return Err(anyhow!(
+            "cannot lift the write fence while deletion job `{}` is `{}` — volume deletion is irreversible",
+            job.job_id,
+            job.state().as_str()
+        ));
+    }
+    if let Some(record) = super::key::read_key(layout)?
+        && record.is_revoked()
+    {
+        return Err(anyhow!(
+            "cannot lift the write fence: user data key `{}` has been revoked",
+            record.key_id
+        ));
+    }
     let path = layout.fence_path();
     match std::fs::remove_file(&path) {
         Ok(()) => {
@@ -178,6 +196,23 @@ pub fn resume(layout: &VolumeLayout) -> Result<bool> {
     }
 }
 
+/// Error returned when a write is rejected because the memory volume is fenced.
+#[derive(Debug)]
+struct WriteFencedError(String);
+
+impl std::fmt::Display for WriteFencedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for WriteFencedError {}
+
+/// Whether `error` represents a write rejected by a volume write fence.
+pub(crate) fn is_fenced_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<WriteFencedError>())
+}
+
 /// Refuse a write on a fenced store, naming the checkpoint to resume from.
 ///
 /// Every store mutation calls this before it touches a file, so a quiesced
@@ -185,12 +220,11 @@ pub fn resume(layout: &VolumeLayout) -> Result<bool> {
 /// fenced it.
 pub(crate) fn ensure_writable(store_root: &Path) -> Result<()> {
     match read_fence_at(store_root)? {
-        Some(fence) => Err(anyhow!(
+        Some(fence) => Err(anyhow::Error::new(WriteFencedError(format!(
             "the memory volume is quiesced for a snapshot (checkpoint {}, written {}); \
              run `horon volume resume` before writing",
-            fence.token,
-            fence.fenced_at
-        )),
+            fence.token, fence.fenced_at
+        )))),
         None => Ok(()),
     }
 }

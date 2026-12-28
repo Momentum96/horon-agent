@@ -5,6 +5,7 @@ import os
 import pathlib
 import sys
 import tempfile
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -116,6 +117,10 @@ async def test_run_collects_a_full_turn_and_auto_approves_permissions() -> None:
                     "description": "ls",
                 }
             )
+            pending = {"v": 1, "ev": "approval_pending", "session_id": s, "action": "write"}
+            # Another client's turn runs first, and its question is not ours.
+            send({**pending, "request_id": "theirs", "message_pending": True})
+            send({**pending, "request_id": "p2"})
             send({"v": 1, "ev": "text_delta", "session_id": s, "text": "hello "})
             send({"v": 1, "ev": "text_delta", "session_id": s, "text": "world"})
             send({"v": 1, "ev": "tool_done", "session_id": s, "call_id": "c1", "name": "bash", "output": "ok"})
@@ -124,11 +129,14 @@ async def test_run_collects_a_full_turn_and_auto_approves_permissions() -> None:
             send({"v": 1, "ev": "text_delta", "session_id": "other", "text": "IGNORE"})
             send({"v": 1, "ev": "turn_done", "session_id": s})
         if request["req"] == "permission_response":
+            answered.append((request["request_id"], request["decision"]))
             send({"v": 1, "reply_to": request["id"], "ev": "ok"})
 
+    answered: list[tuple[str, str]] = []
     server = await start_mock_harness(on_request=on_request)
     client = await HoronAgentClient.connect(ConnectOptions(socket_path=server.socket_path))
     turn = await client.run("s1", "hi", auto_approve=True)
+    assert answered == [("p1", "allow"), ("p2", "allow")]
     assert turn.text == "hello world"
     assert turn.reasoning == "think"
     assert [(call.call_id, call.name, call.output, call.error) for call in turn.tool_calls] == [
@@ -258,6 +266,67 @@ async def test_send_message_supports_context_only_options_and_waits_for_request_
     await client.send_message("s1", "context", [("image/png", "abc")], no_reply=True)
     assert received["no_reply"] is True
     assert received["images"] == [["image/png", "abc"]]
+    await client.close()
+    await server.close()
+
+
+async def test_run_fails_when_the_connection_closes_before_the_turn_ends() -> None:
+    def on_request(request: dict[str, Any], send) -> None:
+        if request["req"] == "send_message":
+            send({"v": 1, "ev": "message_accepted", "session_id": "s1"})
+            send({"v": 1, "ev": "text_delta", "session_id": "s1", "text": "half an ans"})
+
+    server = await start_mock_harness(on_request=on_request)
+    client = await HoronAgentClient.connect(ConnectOptions(socket_path=server.socket_path))
+    turn = asyncio.create_task(client.run("s1", "hi"))
+    await asyncio.sleep(0.05)
+    await server.close()
+    with pytest.raises(HarnessError) as closed:
+        await turn
+    assert closed.value.code == "disconnected"
+
+
+async def test_run_skips_the_turn_of_another_client_that_ran_first() -> None:
+    def on_request(request: dict[str, Any], send) -> None:
+        if request["req"] == "send_message":
+            for frame in (
+                {"ev": "text_delta", "text": "earlier"},
+                {"ev": "turn_done"},
+                {"ev": "message_accepted"},
+                {"ev": "text_delta", "text": "theirs"},
+                {"ev": "turn_stopped", "reason": "interrupted", "message": "stopped"},
+                {"ev": "turn_done", "message_pending": True},
+                {"ev": "text_delta", "text": "ours"},
+                {"ev": "turn_done"},
+            ):
+                send({"v": 1, "session_id": "s1", **frame})
+
+    server = await start_mock_harness(on_request=on_request)
+    client = await HoronAgentClient.connect(ConnectOptions(socket_path=server.socket_path))
+    turn = await client.run("s1", "hi")
+    assert (turn.text, turn.final_text, turn.stop_reason) == ("ours", "ours", None)
+    await client.close()
+    await server.close()
+
+
+async def test_a_refused_message_fails_its_own_run_only() -> None:
+    sends: list[Callable[[], None]] = []
+
+    def on_request(request: dict[str, Any], send) -> None:
+        if request["content"] == "first":
+            send({"v": 1, "ev": "message_accepted", "session_id": "s1"})
+            sends.append(lambda: send({"v": 1, "ev": "turn_done", "session_id": "s1"}))
+        else:
+            send({"v": 1, "reply_to": request["id"], "ev": "error", "code": "internal", "message": "busy"})
+
+    server = await start_mock_harness(on_request=on_request)
+    client = await HoronAgentClient.connect(ConnectOptions(socket_path=server.socket_path))
+    first = asyncio.create_task(client.run("s1", "first"))
+    await asyncio.sleep(0.05)
+    with pytest.raises(HarnessError, match="busy"):
+        await client.run("s1", "second")
+    sends[0]()
+    assert (await first).stop_reason is None
     await client.close()
     await server.close()
 

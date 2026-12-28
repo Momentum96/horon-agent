@@ -215,14 +215,66 @@ pub struct McpToolDef {
     pub name: String,
     #[serde(default)]
     pub description: Option<String>,
-    #[serde(rename = "inputSchema")]
+    #[serde(rename = "inputSchema", default = "no_arguments")]
     pub input_schema: Value,
+}
+
+/// The schema of a tool whose server names none.
+fn no_arguments() -> Value {
+    serde_json::json!({ "type": "object", "properties": {} })
+}
+
+/// Read the tools that are well formed. One broken entry must not cost the
+/// caller every other tool of the server.
+fn well_formed_tools<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<McpToolDef>, D::Error> {
+    let entries = Vec::<Value>::deserialize(deserializer)?;
+    let mut tools = Vec::with_capacity(entries.len());
+    for entry in entries {
+        match McpToolDef::deserialize(&entry) {
+            Ok(tool) if !tool.name.is_empty() => tools.push(tool),
+            Ok(_) => crate::logging::warn("MCP: skipped a tool without a name"),
+            Err(error) => crate::logging::warn(&format!("MCP: skipped a malformed tool: {error}")),
+        }
+    }
+    Ok(tools)
+}
+
+/// Read a result's blocks. The call has run by then, so a malformed block is
+/// named beside the others instead of hiding what the tool did.
+fn readable_blocks<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<ContentBlock>, D::Error> {
+    Ok(match Value::deserialize(deserializer)? {
+        Value::Null => Vec::new(),
+        Value::String(text) => vec![ContentBlock::Text { text }],
+        Value::Array(blocks) => blocks
+            .iter()
+            .map(|block| ContentBlock::deserialize(block).unwrap_or(ContentBlock::Unsupported))
+            .collect(),
+        block => vec![ContentBlock::deserialize(&block).unwrap_or(ContentBlock::Unsupported)],
+    })
+}
+
+/// One page of a list result. A server may split any of its lists, and names
+/// the next page with `nextCursor`.
+pub trait ListPage: serde::de::DeserializeOwned {
+    type Item;
+    /// The entries of this page and the cursor of the next one.
+    fn into_parts(self) -> (Vec<Self::Item>, Option<String>);
 }
 
 /// tools/list result
 #[derive(Debug, Clone, Deserialize)]
 pub struct ToolsListResult {
+    #[serde(deserialize_with = "well_formed_tools")]
     pub tools: Vec<McpToolDef>,
+    #[serde(rename = "nextCursor", default)]
+    pub next_cursor: Option<String>,
+}
+
+impl ListPage for ToolsListResult {
+    type Item = McpToolDef;
+    fn into_parts(self) -> (Vec<McpToolDef>, Option<String>) {
+        (self.tools, self.next_cursor)
+    }
 }
 
 /// tools/call params
@@ -235,7 +287,11 @@ pub struct ToolCallParams {
 /// tools/call result
 #[derive(Debug, Clone, Deserialize)]
 pub struct ToolCallResult {
+    #[serde(default, deserialize_with = "readable_blocks")]
     pub content: Vec<ContentBlock>,
+    /// The result as JSON, from a tool that declares an `outputSchema`.
+    #[serde(rename = "structuredContent", default)]
+    pub structured_content: Option<Value>,
     #[serde(rename = "isError", default)]
     pub is_error: bool,
 }
@@ -252,8 +308,34 @@ pub enum ContentBlock {
         #[serde(rename = "mimeType")]
         mime_type: String,
     },
+    #[serde(rename = "audio")]
+    Audio {
+        data: String,
+        #[serde(rename = "mimeType")]
+        mime_type: String,
+    },
     #[serde(rename = "resource")]
     Resource { resource: ResourceContent },
+    #[serde(rename = "resource_link")]
+    ResourceLink(ResourceLink),
+    /// A block type a later protocol version added. One such block must not
+    /// cost the caller the rest of the result.
+    #[serde(other)]
+    Unsupported,
+}
+
+/// A resource a tool result points at instead of embedding it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ResourceLink {
+    pub uri: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(rename = "mimeType", default)]
+    pub mime_type: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -282,6 +364,15 @@ pub struct McpResourceDef {
 pub struct ResourcesListResult {
     #[serde(default)]
     pub resources: Vec<McpResourceDef>,
+    #[serde(rename = "nextCursor", default)]
+    pub next_cursor: Option<String>,
+}
+
+impl ListPage for ResourcesListResult {
+    type Item = McpResourceDef;
+    fn into_parts(self) -> (Vec<McpResourceDef>, Option<String>) {
+        (self.resources, self.next_cursor)
+    }
 }
 
 /// resources/read params
@@ -322,6 +413,15 @@ pub struct McpPromptDef {
 pub struct PromptsListResult {
     #[serde(default)]
     pub prompts: Vec<McpPromptDef>,
+    #[serde(rename = "nextCursor", default)]
+    pub next_cursor: Option<String>,
+}
+
+impl ListPage for PromptsListResult {
+    type Item = McpPromptDef;
+    fn into_parts(self) -> (Vec<McpPromptDef>, Option<String>) {
+        (self.prompts, self.next_cursor)
+    }
 }
 
 /// prompts/get params

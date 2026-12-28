@@ -130,6 +130,7 @@ pub(crate) fn refuse_managed(args: &Args, managed: &Managed<'_>) -> Result<()> {
             })
             .context("--prewalk cannot change it")?;
     }
+    refuse_managed_surface(args, managed)?;
     let Some(Command::Run { model_overrides, .. }) = &args.command else {
         return Ok(());
     };
@@ -147,6 +148,68 @@ pub(crate) fn refuse_managed(args: &Args, managed: &Managed<'_>) -> Result<()> {
     }
     if let Some(persona) = model_overrides.persona.as_deref() {
         managed.persona(persona).context("--persona cannot change it")?;
+    }
+    Ok(())
+}
+
+/// [`refuse_managed`] for the flags that choose the tools, language and timezone.
+fn refuse_managed_surface(args: &Args, managed: &Managed<'_>) -> Result<()> {
+    let config = managed.config;
+    let tools = &config.tools;
+    let differs = |flag: Option<&str>, fixed: &[String]| {
+        let named = |list: &str| list.split(',').map(str::trim).map(str::to_string).collect::<Vec<_>>();
+        flag.is_some_and(|flag| named(flag) != fixed)
+    };
+    let profile = args.tool_profile.as_deref().map(str::trim);
+    let mcp_tools = args.mcp_tools.as_deref().and_then(crate::config::McpToolsMode::parse);
+    let threshold = args.mcp_tools_token_threshold;
+    for (flag, key, changes) in [
+        (
+            "--tool-profile",
+            "tools.profile",
+            profile.is_some_and(|profile| profile != tools.profile),
+        ),
+        (
+            "--tools",
+            "tools.enabled",
+            differs(args.tools.as_deref(), &tools.enabled),
+        ),
+        (
+            "--disabled-tools",
+            "tools.disabled",
+            differs(args.disabled_tools.as_deref(), &tools.disabled),
+        ),
+        (
+            "--disable-base-tools",
+            "tools.disable_base_tools",
+            args.disable_base_tools && !tools.disable_base_tools,
+        ),
+        (
+            "--mcp-tools",
+            "tools.mcp_tools",
+            mcp_tools.is_some_and(|mode| mode != tools.mcp_tools),
+        ),
+        (
+            "--mcp-tools-token-threshold",
+            "tools.mcp_tools_token_threshold",
+            threshold.is_some_and(|threshold| threshold != tools.mcp_tools_token_threshold),
+        ),
+        (
+            "--language",
+            "language",
+            args.language
+                .is_some_and(|language| language != config.language_setting()),
+        ),
+        (
+            "--timezone",
+            "timezone",
+            args.timezone
+                .is_some_and(|timezone| timezone != config.timezone_setting()),
+        ),
+    ] {
+        managed
+            .keep(key, changes)
+            .with_context(|| format!("{flag} cannot change it"))?;
     }
     Ok(())
 }
@@ -352,6 +415,65 @@ fn active_profile_name(args: &Args, config: &Config) -> Option<String> {
     .or_else(|| nonempty(config.provider.default_provider.as_deref()))
 }
 
+/// The `set_model` spec that gives a session the launch's own model and
+/// profile, or `None` when the launch names neither.
+///
+/// `--model` and `--provider-profile` configure a daemon only when this launch
+/// starts it, so an adapter that attaches to a running one has to select them
+/// for its session. `session_profile` reads the profile a resumed session runs
+/// on: naming that one again keeps the model the session was using.
+pub(crate) fn session_model_spec(
+    provider: &ProviderChoice,
+    model: Option<&str>,
+    provider_profile: Option<&str>,
+    session_profile: impl FnOnce() -> Result<Option<String>>,
+) -> Result<Option<String>> {
+    let model = nonempty(model);
+    let profile = nonempty(provider_profile).or_else(|| match provider {
+        ProviderChoice::Profile(name) => nonempty(Some(name)),
+        ProviderChoice::Auto | ProviderChoice::OpenaiCompatible => None,
+    });
+    let Some(profile) = profile else {
+        return Ok(model);
+    };
+    // The key of a session whose model was picked from a list has the prefix.
+    let runs_on_profile = |key: String| key.strip_prefix("openai-compatible:").unwrap_or(&key) == profile;
+    if model.is_none() && session_profile()?.is_some_and(runs_on_profile) {
+        return Ok(None);
+    }
+    let model = model
+        .or_else(|| profile_default_model(&profile))
+        .with_context(|| format!("Provider profile '{profile}' names no default_model; pass --model"))?;
+    Ok(Some(profile_model_spec(&profile, &model)))
+}
+
+/// `<profile>:<model>`, which selects `model` on that profile even when the id
+/// has a colon of its own, as in `mistral:7b`.
+pub(crate) fn profile_model_spec(profile: &str, model: &str) -> String {
+    match model.split_once(':') {
+        Some((prefix, _)) if prefix.trim() == profile => model.to_string(),
+        _ => format!("{profile}:{model}"),
+    }
+}
+
+/// The profile a stored session runs on.
+pub(crate) fn stored_session_profile(session_id: Option<&str>) -> Result<Option<String>> {
+    match session_id {
+        Some(id) => Ok(crate::session::Session::load_startup_stub(id)?.provider_key),
+        None => Ok(None),
+    }
+}
+
+/// The model a profile starts with when a launch names none.
+fn profile_default_model(profile: &str) -> Option<String> {
+    if let Some(named) = crate::config::config().providers.get(profile) {
+        return nonempty(named.default_model.as_deref())
+            .or_else(|| named.models.iter().find_map(|model| nonempty(Some(&model.id))));
+    }
+    let builtin = crate::provider_catalog::openai_compatible_profile_by_id(profile)?;
+    crate::provider_catalog::resolve_openai_compatible_profile(builtin).default_model
+}
+
 /// The first key that names a value, ignoring unset and blank variables.
 fn env_nonempty(keys: &[&str]) -> Option<String> {
     for key in keys {
@@ -439,7 +561,7 @@ pub(crate) fn apply_discovery(launch: &LaunchOverrideArgs) -> Result<()> {
             report_skipped("--no-rules", &skipped);
         } else {
             let list = if skipped.is_empty() {
-                "no source was present".to_string()
+                "nothing, because none of its files exist".to_string()
             } else {
                 skipped.join(", ")
             };
@@ -496,7 +618,7 @@ fn existing(sources: &[(&'static str, PathBuf)]) -> Vec<&'static str> {
 
 fn report_skipped(flag: &str, skipped: &[&str]) {
     let list = if skipped.is_empty() {
-        "no source was present".to_string()
+        "nothing, because none of its files exist".to_string()
     } else {
         skipped.join(", ")
     };

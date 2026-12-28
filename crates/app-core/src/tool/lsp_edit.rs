@@ -54,7 +54,7 @@ pub(super) async fn plan(edit: &WorkspaceEdit, base: &Path) -> Result<Vec<Planne
             base.join(path)
         };
         let display = resolved.display().to_string();
-        let before = match tokio::fs::read(&resolved).await {
+        let before = match crate::tool::file_write::read_regular_bytes(&resolved).await {
             Ok(bytes) => String::from_utf8(bytes)
                 .map_err(|_| anyhow!("{display} is not UTF-8 text, so the server's edit cannot be applied"))?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -163,22 +163,42 @@ fn stale_range(display: &str, line: u32, character: u32) -> anyhow::Error {
 ///
 /// Nothing is written unless every file still holds the content the plan was
 /// computed from.
-pub(super) async fn commit(ctx: &crate::tool::ToolContext, plans: &[PlannedFile]) -> Result<String> {
+pub(super) async fn commit(
+    ctx: &crate::tool::ToolContext,
+    primary: Option<&Path>,
+    plans: &[PlannedFile],
+) -> Result<String> {
     let mut body = String::new();
+    let primary_canonical = primary.map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
     for plan in plans {
         crate::tool::path_policy::enforce_path("edit", &plan.path, ctx)?;
+        let plan_canonical = std::fs::canonicalize(&plan.path).unwrap_or_else(|_| plan.path.clone());
+        let is_primary = primary_canonical
+            .as_ref()
+            .is_some_and(|expected| expected == &plan_canonical);
+        if !is_primary
+            && let Some(pattern) = crate::approval_grants::restricted_path_match(&plan.path, ctx.working_dir.as_deref())
+        {
+            return Err(crate::tool::ToolRejected(format!(
+                "{}: refused because this workspace edit touches a [tools] restricted_paths entry ({pattern})",
+                plan.display
+            ))
+            .into());
+        }
         if let Some(refusal) = crate::tool::generated_guard::refusal(&plan.path, &plan.display) {
             bail!(refusal);
         }
     }
     let _locks = crate::tool::file_lock::lock_all(plans.iter().map(|plan| plan.path.clone())).await;
     for plan in plans {
-        let current = tokio::fs::read(&plan.path).await.map_err(|error| {
-            anyhow!(
-                "{} changed since the language server computed the edit: {error}",
-                plan.display
-            )
-        })?;
+        let current = crate::tool::file_write::read_regular_bytes(&plan.path)
+            .await
+            .map_err(|error| {
+                anyhow!(
+                    "{} changed since the language server computed the edit: {error}",
+                    plan.display
+                )
+            })?;
         if current != plan.before.as_bytes() {
             bail!(
                 "{} changed since the language server computed the edit; nothing was written",

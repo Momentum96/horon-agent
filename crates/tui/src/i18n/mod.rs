@@ -5,13 +5,22 @@
 //! `Markdown`, config keys, file names, slash command names, and key chord
 //! spellings) stay untranslated across every language.
 
+pub mod action_catalog;
+pub mod detail_catalog;
 pub mod help_catalog;
+pub mod notice_catalog;
 pub mod screen_catalog;
+pub mod session_catalog;
+pub mod session_format;
 pub mod settings_catalog;
 pub mod ui_catalog;
 
+pub use action_catalog::ActionKey;
+pub use detail_catalog::DetailKey;
 pub use horon_agent_tool_types::{Language, LanguageSetting};
+pub use notice_catalog::NoticeKey;
 pub use screen_catalog::ScreenKey;
+pub use session_catalog::SessionKey;
 pub use ui_catalog::UiKey;
 
 use horon_agent_tool_types::i18n::resolve_with_fallback;
@@ -28,6 +37,87 @@ pub fn ui(lang: Language, key: UiKey) -> &'static str {
 /// `Language::En` when missing.
 pub fn screen(lang: Language, key: ScreenKey) -> &'static str {
     resolve_with_fallback(lang, |candidate| screen_catalog::lookup(candidate, key))
+}
+
+/// Look up a command notice or label in `lang`, falling back to `Language::En`.
+pub fn notice(lang: Language, key: NoticeKey) -> &'static str {
+    resolve_with_fallback(lang, |candidate| notice_catalog::lookup(candidate, key))
+}
+
+/// Look up a picker preview, pin/artifact notice, or refusal in `lang`,
+/// falling back to `Language::En`.
+pub fn detail(lang: Language, key: DetailKey) -> &'static str {
+    resolve_with_fallback(lang, |candidate| detail_catalog::lookup(candidate, key))
+}
+
+/// Look up an action notice, warning, or report label in `lang`, falling back
+/// to `Language::En`.
+pub fn action(lang: Language, key: ActionKey) -> &'static str {
+    resolve_with_fallback(lang, |candidate| action_catalog::lookup(candidate, key))
+}
+
+/// Look up a session-panel, git-refusal, or runtime notice in `lang`, falling
+/// back to `Language::En`.
+pub fn session(lang: Language, key: SessionKey) -> &'static str {
+    resolve_with_fallback(lang, |candidate| session_catalog::lookup(candidate, key))
+}
+
+/// Format a `/stats` token usage report in `lang`.
+pub fn format_stats(lang: Language, report: &horon_agent_sdk::UsageReport) -> String {
+    action_catalog::format_stats(lang, report)
+}
+
+/// Format a `/session` overlay report in `lang`.
+pub fn format_session_info(lang: Language, report: &crate::sdk_bridge::SessionInfoReport) -> String {
+    session_catalog::format_session_info(lang, report)
+}
+
+/// Format a `/mcp` server list or probe report in `lang`.
+pub fn format_mcp_report(lang: Language, report: &crate::sdk_bridge::McpReport) -> String {
+    session_catalog::format_mcp_report(lang, report)
+}
+
+/// Format a `/diff` or `/commit` refusal in `lang`.
+pub(crate) fn format_git_refusal(lang: Language, refusal: &crate::git_review::Refusal) -> String {
+    session_catalog::format_git_refusal(lang, refusal)
+}
+
+/// Format the disconnected-queue notice in `lang`.
+pub fn format_queued_cannot_send(lang: Language, waiting: usize) -> String {
+    session(lang, SessionKey::QueuedCannotSend).replace("{waiting}", &waiting.to_string())
+}
+
+/// Format a finished background-job live notice in `lang`.
+pub fn format_background_job_done(lang: Language, label: &str, summary: &str) -> String {
+    session(lang, SessionKey::BackgroundJobDone)
+        .replace("{label}", label)
+        .replace("{summary}", summary)
+}
+
+/// Localize standard prompt/ask withdrawal reasons while preserving custom text.
+pub fn prompt_reason<'a>(lang: Language, reason: &'a str) -> std::borrow::Cow<'a, str> {
+    session_catalog::localize_prompt_reason(lang, reason)
+}
+
+/// Localize standard disconnect banner sentences while preserving custom text.
+pub fn disconnect_reason(lang: Language, message: &str) -> String {
+    session_catalog::localize_disconnect_reason(lang, message)
+}
+
+/// Localize standard `sdk_bridge::messages::describe` command-failure prefixes
+/// while preserving English text verbatim and passing custom messages through.
+pub fn command_failure<'a>(lang: Language, message: &'a str) -> std::borrow::Cow<'a, str> {
+    action_catalog::localize_command_failure(lang, message)
+}
+
+/// Localize the daemon's standard turn-cancellation sentence, preserving any
+/// custom interruption message unchanged.
+pub fn interrupted(lang: Language, message: &str) -> String {
+    if message == detail(Language::En, DetailKey::TurnInterrupted) {
+        detail(lang, DetailKey::TurnInterrupted).to_string()
+    } else {
+        message.to_string()
+    }
 }
 
 /// Format the display value for the `language` setting row in `/settings`.

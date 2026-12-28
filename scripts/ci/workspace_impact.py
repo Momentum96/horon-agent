@@ -52,12 +52,14 @@ FULL_COMMON_PACKAGES: tuple[str, ...] = (
     "horon-agent-schema-dialect",
     "horon-agent-session-types",
     "horon-agent-logging",
+    "horon-agent-lsp",
     "horon-agent-config-types",
     "horon-agent-extension-sdk",
     "horon-agent-command-risk",
     "horon-agent-dap",
     "horon-agent-grep",
     "horon-agent-browser",
+    "horon-agent-core",
 )
 LINUX_ONLY_PACKAGES: tuple[str, ...] = ("horon-agent-embedding", "horon-agent-platform-linux")
 PACKAGE_EXAMPLE_NAME = "horon-package-example"

@@ -9,7 +9,7 @@ use crate::provider::Provider;
 use crate::session::{Session, SessionStatus};
 use crate::transport::WriteHalf;
 use anyhow::Result;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 type SessionAgents = Arc<RwLock<HashMap<String, Arc<Mutex<Agent>>>>>;
@@ -289,7 +289,7 @@ pub(super) async fn handle_get_model_catalog(
                     provider.service_tier(),
                     provider.reasoning_effort(),
                     "fallback",
-                    crate::agent::active_profile_fallback_models()
+                    crate::agent::profile_fallback_models(provider.as_ref())
                         .into_iter()
                         .flatten()
                         .collect(),
@@ -432,6 +432,13 @@ fn infer_persisted_session_interrupted_by_reload(session_id: &str) -> bool {
     let session = match Session::load_for_remote_startup(session_id).or_else(|_| Session::load_startup_stub(session_id))
     {
         Ok(session) => session,
+        Err(err) if persisted_snapshot_absent(&err) => {
+            crate::logging::debug(&format!(
+                "history_reload_recovery_snapshot: no persisted session {} yet for reload interruption fallback",
+                session_id
+            ));
+            return false;
+        }
         Err(err) => {
             crate::logging::warn(&format!(
                 "history_reload_recovery_snapshot: could not inspect persisted session {} for reload interruption fallback: {}",
@@ -441,6 +448,10 @@ fn infer_persisted_session_interrupted_by_reload(session_id: &str) -> bool {
         }
     };
 
+    let last_message = session.active_context().last().and_then(|message| message.timestamp);
+    if super::reload_recovery::was_stopped(session_id, last_message) {
+        return false;
+    }
     let last_is_user = session
         .active_context()
         .last()
@@ -597,16 +608,43 @@ async fn send_history_from_persisted_session(
 /// right after History. So History never waits long for it.
 /// Model names for the History payload, never waiting for a catalog build.
 ///
-/// Names that are already available ship with History. Otherwise the build
-/// starts in the background (warming the shared routes memo for the follow-up
-/// `GetModelCatalog`) and History ships without names; clients treat an empty
-/// list as "not loaded yet" and fill it from that follow-up.
+/// Names from a warm routes memo ship directly. On a cold daemon, the active
+/// provider's already-loaded switching models plus statically declared models
+/// from configured `[providers.<name>]` profiles ship immediately (filtered to
+/// listable chat names) while the full routes memo warms in the background, so
+/// ACP `configOptions` and pickers see configured multi-profile models on the
+/// very first session without waiting on disk or network I/O.
 fn available_models_for_history(provider: Arc<dyn Provider>) -> Vec<String> {
     if let Some(models) = provider.ready_models_display() {
         return models;
     }
+    let mut seen = std::collections::HashSet::new();
+    let mut immediate = Vec::new();
+    let mut push_model = |model: &str| {
+        let model = model.trim();
+        if !model.is_empty() && crate::provider::is_listable_model_name(model) && seen.insert(model.to_string()) {
+            immediate.push(model.to_string());
+        }
+    };
+    for model in provider.available_models_for_switching() {
+        push_model(&model);
+    }
+    for profile in crate::config::config().providers.values() {
+        let mut declared = false;
+        for model in &profile.models {
+            let text_capable = model.input.is_empty() || model.input.iter().any(|input| input == "text");
+            let id = model.id.trim();
+            if text_capable && !id.is_empty() {
+                declared = true;
+                push_model(id);
+            }
+        }
+        if !declared && let Some(default_model) = profile.default_model.as_deref() {
+            push_model(default_model);
+        }
+    }
     drop(tokio::task::spawn_blocking(move || provider.available_models_display()));
-    Vec::new()
+    immediate
 }
 
 #[expect(
@@ -641,7 +679,7 @@ async fn send_history_with_guard(
         autojudge_enabled,
         available_model_routes,
         skills,
-        tool_names,
+        mcp_servers,
         upstream_provider,
         resolved_credential,
         connection_type,
@@ -666,9 +704,10 @@ async fn send_history_with_guard(
         let image_render_ms = 0;
 
         let tool_names_start = Instant::now();
-        // Only the `mcp__*` names are consumed below (the header's `mcp:`
-        // inventory); avoid materializing every tool definition.
-        let tool_names = agent_guard.visible_mcp_tool_names().await;
+        // Resolve the real MCP server inventory once under the agent lock,
+        // avoiding full tool-definition materialization while preserving
+        // non-ASCII / hyphenated server names via registry identity.
+        let mcp_servers = agent_guard.visible_mcp_server_counts().await;
         let tool_names_ms = tool_names_start.elapsed().as_millis();
 
         // Model-route expansion can be relatively expensive (provider/account routing,
@@ -702,7 +741,7 @@ async fn send_history_with_guard(
             agent_guard.autojudge_enabled(),
             available_model_routes,
             skills,
-            tool_names,
+            mcp_servers,
             agent_guard.last_upstream_provider(),
             agent_guard.active_resolved_credential(),
             agent_guard.last_connection_type(),
@@ -739,19 +778,6 @@ async fn send_history_with_guard(
         }
         None => (Vec::new(), 0),
     };
-
-    let mut mcp_map: BTreeMap<String, usize> = BTreeMap::new();
-    for name in &tool_names {
-        if let Some(rest) = name.strip_prefix("mcp__")
-            && let Some((server, _tool)) = rest.split_once("__")
-        {
-            *mcp_map.entry(server.to_string()).or_default() += 1;
-        }
-    }
-    let mcp_servers: Vec<String> = mcp_map
-        .into_iter()
-        .map(|(name, count)| format!("{name}:{count}"))
-        .collect();
 
     let (all_sessions, current_client_count) = {
         let sessions_snapshot_start = Instant::now();

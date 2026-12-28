@@ -25,6 +25,18 @@ pub(crate) async fn run(
     provider_profile: Option<&str>,
     launch: Launch,
 ) -> Result<()> {
+    crate::server::hosted_tenant::enforce_at_startup()?;
+    let start = (
+        provider.clone(),
+        model.map(str::to_owned),
+        provider_profile.map(str::to_owned),
+    );
+    horon_agent_harness_api_server::register_daemon_starter(Box::new(move || {
+        let (provider, model, provider_profile) = start.clone();
+        Box::pin(async move {
+            super::dispatch::spawn_server(&provider, model.as_deref(), provider_profile.as_deref()).await
+        })
+    }));
     if launch.stdio {
         // The stdio transport pairs the bridge with an in-process socket,
         // which only the Unix adapter provides. Windows clients reach the same

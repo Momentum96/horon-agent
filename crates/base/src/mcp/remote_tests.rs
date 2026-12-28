@@ -28,6 +28,8 @@ struct Plan {
     notification_status: u16,
     protocol_version: String,
     get_content_type: String,
+    /// Split `tools/list` into two pages; the second names itself as the next.
+    paged_tools: bool,
 }
 
 impl Default for Plan {
@@ -43,6 +45,16 @@ impl Default for Plan {
             notification_status: 202,
             protocol_version: "2025-06-18".to_string(),
             get_content_type: "text/event-stream".to_string(),
+            paged_tools: false,
+        }
+    }
+}
+
+impl Plan {
+    fn sse() -> Self {
+        Self {
+            legacy: true,
+            ..Self::default()
         }
     }
 }
@@ -263,6 +275,9 @@ async fn serve(socket: TcpStream, state: Arc<FixtureState>) -> Result<()> {
         state.initialized.store(true, Ordering::SeqCst);
         return response(&mut socket, plan.notification_status, "text/plain", "", "").await;
     }
+    if method == "notifications/cancelled" {
+        return response(&mut socket, 500, "text/plain", "", "").await;
+    }
     if method != "initialize" && !state.initialized.load(Ordering::SeqCst) {
         state.ordering_violation.store(true, Ordering::SeqCst);
     }
@@ -310,10 +325,41 @@ async fn serve(socket: TcpStream, state: Arc<FixtureState>) -> Result<()> {
     }
     let result = match method {
         "initialize" => {
-            json!({"protocolVersion":plan.protocol_version,"capabilities":{"tools":{}},"serverInfo":{"name":"localhost","version":"1"}})
+            json!({"protocolVersion":plan.protocol_version,"capabilities":{"tools":{},"resources":{"listChanged":true},"prompts":{"listChanged":true}},"serverInfo":{"name":"localhost","version":"1"}})
+        }
+        "resources/list" => {
+            let n = state
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.body["method"] == "resources/list")
+                .count();
+            json!({"resources":[{"uri":format!("mem://r{n}"),"name":format!("r{n}")}]})
+        }
+        "prompts/list" => {
+            let n = state
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.body["method"] == "prompts/list")
+                .count();
+            json!({"prompts":[{"name":format!("p{n}")}]})
+        }
+        "tools/list" if plan.paged_tools => {
+            let name = match request.body.pointer("/params/cursor").and_then(Value::as_str) {
+                None => "first",
+                Some("page-2") => "second",
+                Some(other) => panic!("unknown cursor {other}"),
+            };
+            json!({"tools":[{"name":name,"inputSchema":{"type":"object"}}],"nextCursor":"page-2"})
         }
         "tools/list" => {
             json!({"tools":[{"name":"echo","description":"fixture","inputSchema":{"type":"object"}}]})
+        }
+        "tools/call" if tool == "fail" => {
+            json!({"content":[{"type":"text","text":"tool failed"}],"isError":true})
         }
         "tools/call" => {
             json!({"content":[{"type":"text","text":request.body.pointer("/params/arguments").unwrap().to_string()}]})
@@ -428,9 +474,8 @@ async fn legacy_endpoint_cross_origin_and_redirects_never_leak_headers() {
     let attacker_url = format!("http://{}/steal", attacker.local_addr().unwrap());
     for plan in [
         Plan {
-            legacy: true,
             endpoint: Some(attacker_url.clone()),
-            ..Plan::default()
+            ..Plan::sse()
         },
         Plan {
             initialize_status: Some(307),
@@ -455,4 +500,182 @@ async fn legacy_endpoint_cross_origin_and_redirects_never_leak_headers() {
             wait_until(|| fixture.state.active_streams.load(Ordering::SeqCst) == 0).await;
         }
     }
+}
+
+#[tokio::test]
+async fn dynamic_connect_reconnects_after_transport_drop_and_forgets_on_disconnect() {
+    let fixture = Fixture::start(Plan::sse()).await;
+    let manager = crate::mcp::McpManager::with_config(crate::mcp::McpConfig::default());
+    manager.connect("adhoc", &fixture.config("sse")).await.unwrap();
+
+    let first = manager.call_tool("adhoc", "echo", json!({"n": 1})).await.unwrap();
+    assert_eq!(text(first), r#"{"n":1}"#);
+
+    // Drop the SSE stream so the transport closes unexpectedly (simulating a crash).
+    fixture.state.sse_tx.lock().unwrap().take();
+    wait_until(|| fixture.state.active_streams.load(Ordering::SeqCst) == 0).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !manager.connected_servers().await.is_empty() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // The next call must reconnect using the remembered dynamic config and succeed.
+    let second = manager.call_tool("adhoc", "echo", json!({"n": 2})).await.unwrap();
+    assert_eq!(text(second), r#"{"n":2}"#);
+
+    // An intentional disconnect must forget the ad-hoc config and never resurrect it.
+    manager.disconnect("adhoc").await.unwrap();
+    assert!(manager.call_tool("adhoc", "echo", json!({"n": 3})).await.is_err());
+}
+
+#[tokio::test]
+async fn mcp_tool_sets_failed_verdict_only_when_server_reports_is_error() {
+    use horon_agent_tool_core::{Tool, ToolContext, ToolExecutionMode};
+    use horon_agent_tool_types::ToolVerdict;
+    use tokio::sync::RwLock;
+
+    let fixture = Fixture::start(Plan::default()).await;
+    let manager = Arc::new(RwLock::new(crate::mcp::McpManager::with_config(
+        crate::mcp::McpConfig::default(),
+    )));
+    manager
+        .read()
+        .await
+        .connect("srv", &fixture.config("http"))
+        .await
+        .unwrap();
+
+    let ctx = || ToolContext {
+        session_id: "s-mcp-verdict".into(),
+        message_id: "m1".into(),
+        tool_call_id: "tc1".into(),
+        working_dir: None,
+        stdin_request_tx: None,
+        graceful_shutdown_signal: None,
+        execution_mode: ToolExecutionMode::Direct,
+    };
+
+    let fail_tool = crate::mcp::McpTool::new(
+        "srv".into(),
+        crate::mcp::McpToolDef {
+            name: "fail".into(),
+            description: None,
+            input_schema: json!({"type": "object"}),
+        },
+        Arc::clone(&manager),
+    );
+    let failed = fail_tool.execute(json!({}), ctx()).await.unwrap();
+    assert_eq!(failed.verdict, Some(ToolVerdict::Failed));
+    assert_eq!(failed.output, "Error: tool failed");
+
+    let ok_tool = crate::mcp::McpTool::new(
+        "srv".into(),
+        crate::mcp::McpToolDef {
+            name: "echo".into(),
+            description: None,
+            input_schema: json!({"type": "object"}),
+        },
+        Arc::clone(&manager),
+    );
+    let ok = ok_tool.execute(json!({"ok": true}), ctx()).await.unwrap();
+    assert_eq!(ok.verdict, None);
+    assert_eq!(ok.output, r#"{"ok":true}"#);
+}
+
+#[tokio::test]
+async fn a_tool_list_is_read_to_its_last_page() {
+    let fixture = Fixture::start(Plan {
+        paged_tools: true,
+        ..Plan::default()
+    })
+    .await;
+    let mut client = fixture.connect("http").await;
+    let names: Vec<String> = client.tools().into_iter().map(|tool| tool.name).collect();
+    // The cursor that comes back twice ends the list instead of looping.
+    assert_eq!(names, ["first", "second"]);
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_call_nobody_waits_for_is_cancelled_on_the_server() {
+    let fixture = Fixture::start(Plan::default()).await;
+    let mut client = fixture.connect("http").await;
+    let sent = |method: &str| {
+        fixture
+            .requests()
+            .into_iter()
+            .find(|request| request.body["method"] == method)
+            .map(|request| request.body)
+    };
+    let abandoned = tokio::spawn({
+        let handle = client.handle();
+        async move { handle.call_tool("hang", json!({})).await }
+    });
+    wait_until(|| sent("tools/call").is_some()).await;
+    abandoned.abort();
+    wait_until(|| sent("notifications/cancelled").is_some()).await;
+    assert_eq!(
+        sent("notifications/cancelled").unwrap()["params"]["requestId"],
+        sent("tools/call").unwrap()["id"]
+    );
+    // The fixture refuses the notice with HTTP 500, which must not cost the
+    // connection, and an answered call sends none.
+    assert_eq!(text(client.call_tool("echo", json!({})).await.unwrap()), "{}");
+    client.shutdown().await;
+    let notices = fixture
+        .requests()
+        .iter()
+        .filter(|request| request.body["method"] == "notifications/cancelled")
+        .count();
+    assert_eq!(notices, 1);
+}
+
+#[tokio::test]
+async fn remote_list_changed_notifications_invalidate_resource_and_prompt_caches() {
+    let fixture = Fixture::start(Plan::sse()).await;
+    let mut client = fixture.connect("sse").await;
+    let handle = client.handle();
+    let mut notes = handle.take_notifications().expect("notification receiver");
+
+    let r1 = handle.list_resources().await.unwrap();
+    let r1_cached = handle.list_resources().await.unwrap();
+    assert_eq!(r1[0].uri, "mem://r1");
+    assert_eq!(r1_cached[0].uri, "mem://r1");
+
+    let p1 = handle.list_prompts().await.unwrap();
+    let p1_cached = handle.list_prompts().await.unwrap();
+    assert_eq!(p1[0].name, "p1");
+    assert_eq!(p1_cached[0].name, "p1");
+
+    // Push server-initiated list_changed notifications over the SSE channel.
+    let tx = fixture.state.sse_tx.lock().unwrap().clone().expect("SSE channel open");
+    tx.send(json!({"jsonrpc":"2.0","method":"notifications/resources/list_changed"}))
+        .await
+        .unwrap();
+    tx.send(json!({"jsonrpc":"2.0","method":"notifications/prompts/list_changed"}))
+        .await
+        .unwrap();
+
+    // Both notifications arrive after their caches are cleared.
+    let first = tokio::time::timeout(Duration::from_secs(5), notes.recv())
+        .await
+        .expect("first notification")
+        .expect("channel open");
+    let second = tokio::time::timeout(Duration::from_secs(5), notes.recv())
+        .await
+        .expect("second notification")
+        .expect("channel open");
+    assert_eq!(
+        [first.as_str(), second.as_str()],
+        [
+            "notifications/resources/list_changed",
+            "notifications/prompts/list_changed"
+        ]
+    );
+
+    let r2 = handle.list_resources().await.unwrap();
+    let p2 = handle.list_prompts().await.unwrap();
+    assert_eq!(r2[0].uri, "mem://r2");
+    assert_eq!(p2[0].name, "p2");
+    client.shutdown().await;
 }

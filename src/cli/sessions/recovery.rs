@@ -91,17 +91,15 @@ struct Read {
     parent_id: Option<String>,
     title: Option<String>,
     state: RecoveryState,
+    torn_tail_bytes: usize,
 }
 
 fn read_session(paths: &store::SessionPaths, id: &store::SessionId) -> Result<Read> {
-    let graph = store::EventGraph::open(paths, id)?;
-    let view = match graph.replay(None) {
-        Ok(view) => view,
-        Err(error) if error.code == store::StoreErrorCode::ConflictHeads => {
-            graph.replay(Some(&graph.shared_head()?))?
-        }
-        Err(error) => return Err(error.into()),
-    };
+    // A crash can leave half a record at the end of the log. Resuming drops it,
+    // so the preview reads the complete records before it.
+    let scan = store::full_scan(paths, id)?;
+    let graph = store::EventGraph::from_log(paths, id, &scan)?;
+    let view = store::selection::replay(paths, id, &graph)?;
     let state = classify(
         view.messages()
             .iter()
@@ -112,6 +110,7 @@ fn read_session(paths: &store::SessionPaths, id: &store::SessionId) -> Result<Re
         parent_id: metadata.parent_id.clone(),
         title: metadata.custom_title.clone().or_else(|| metadata.title.clone()),
         state,
+        torn_tail_bytes: scan.torn_tail.len(),
     })
 }
 
@@ -202,6 +201,7 @@ pub(super) fn build_report(paths: &store::SessionPaths, id: &store::SessionId) -
         .count();
     let eligible_children = count("eligible", true);
     let child_count = children.len();
+    report["torn_tail_bytes"] = json!(target.torn_tail_bytes);
     report["children"] = Value::Array(children);
     report["unreadable_sessions"] = json!(unreadable);
     report["child_scan_truncated"] = json!(truncated);
@@ -212,6 +212,31 @@ pub(super) fn build_report(paths: &store::SessionPaths, id: &store::SessionId) -
     });
     report["resume_command"] = json!(format!("horon-agent --resume {}", id.as_str()));
     Ok(report)
+}
+
+pub(super) fn format_doctor_row(row: &Value) -> String {
+    let session_id = row["session_id"].as_str().unwrap_or("");
+    let layout = row["layout"].as_str().unwrap_or("");
+    let summary = if let Some(events) = row.get("events").and_then(Value::as_u64) {
+        format!("events={events}")
+    } else if let Some(messages) = row.get("messages").and_then(Value::as_u64) {
+        format!("messages={messages}")
+    } else if row["migration_required"] == json!(true) {
+        "migration_required=true".to_owned()
+    } else {
+        "events=0".to_owned()
+    };
+    match row
+        .get("torn_tail_bytes")
+        .and_then(Value::as_u64)
+        .filter(|&bytes| bytes > 0)
+    {
+        Some(torn) => format!(
+            "{session_id} [{layout}] {summary} torn_tail_bytes={torn} damage={}",
+            row["damage"]
+        ),
+        None => format!("{session_id} [{layout}] {summary} damage={}", row["damage"]),
+    }
 }
 
 pub(super) fn run(home: &Path, session: &str, json_output: bool) -> Result<()> {
@@ -253,6 +278,12 @@ fn print_report(report: &Value) {
         }
     };
     parked(report);
+    if report["torn_tail_bytes"] != json!(0) {
+        println!(
+            "note: the log ends in an incomplete record of {} bytes, left by an interrupted write; resuming removes it",
+            report["torn_tail_bytes"]
+        );
+    }
     let children: &[Value] = report["children"].as_array().map_or(&[], Vec::as_slice);
     if children.is_empty() {
         println!("children: none");
@@ -386,14 +417,18 @@ mod tests {
         )?;
 
         let store_root = home._dir.path().canonicalize()?;
-        let before = snapshot(&store_root);
         let paths = super::super::store_paths(&store_root);
         let id = store::SessionId::parse(root).map_err(|error| anyhow::anyhow!("{}", error.message))?;
+        // A crash while the next record was written.
+        let log = paths.events_log(&id)?;
+        std::fs::write(&log, [std::fs::read(&log)?.as_slice(), b"{\"half"].concat())?;
+        let before = snapshot(&store_root);
         let report = build_report(&paths, &id)?;
         let after = snapshot(&store_root);
         assert_eq!(before, after, "the preview must not write anything");
 
         assert_eq!(report["state"], "complete");
+        assert_eq!(report["torn_tail_bytes"], 6);
         let children = report["children"].as_array().expect("children");
         let by_id = |id: &str| {
             children
@@ -410,5 +445,47 @@ mod tests {
         assert_eq!(report["summary"]["eligible_sessions"], 1);
         assert_eq!(report["summary"]["parked_sessions"], 1);
         Ok(())
+    }
+
+    #[test]
+    fn doctor_row_reports_torn_tail_and_snapshot_counts() {
+        assert_eq!(
+            format_doctor_row(&json!({
+                "session_id": "ses_clean",
+                "layout": "canonical",
+                "events": 4,
+                "torn_tail_bytes": 0,
+                "damage": Value::Null,
+            })),
+            "ses_clean [canonical] events=4 damage=null"
+        );
+        assert_eq!(
+            format_doctor_row(&json!({
+                "session_id": "ses_torn",
+                "layout": "canonical",
+                "events": 4,
+                "torn_tail_bytes": 17,
+                "damage": Value::Null,
+            })),
+            "ses_torn [canonical] events=4 torn_tail_bytes=17 damage=null"
+        );
+        assert_eq!(
+            format_doctor_row(&json!({
+                "session_id": "ses_snapshot",
+                "layout": "snapshot",
+                "messages": 6,
+                "damage": Value::Null,
+            })),
+            "ses_snapshot [snapshot] messages=6 damage=null"
+        );
+        assert_eq!(
+            format_doctor_row(&json!({
+                "session_id": "ses_migrate",
+                "layout": "snapshot",
+                "migration_required": true,
+                "damage": Value::Null,
+            })),
+            "ses_migrate [snapshot] migration_required=true damage=null"
+        );
     }
 }

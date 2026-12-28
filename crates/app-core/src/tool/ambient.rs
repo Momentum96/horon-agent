@@ -1,3 +1,4 @@
+use super::approval_subject::ApprovalSubject;
 use super::{Tool, ToolContext, ToolOutput};
 use crate::ambient::{
     AmbientCycleResult, AmbientManager, AmbientState, BlockedApproval, BlockedApprovalStore, CycleStatus, Priority,
@@ -380,15 +381,17 @@ impl Tool for ScheduleAmbientTool {
         nudge_schedule_runner();
 
         let when = if let Some(ts) = wake_at {
-            timezone::format_scheduled_time(ts, Some(&ctx.session_id))
+            format!("at {}", timezone::format_scheduled_time(ts, Some(&ctx.session_id)))
         } else if let Some(mins) = params.wake_in_minutes {
             format!("in {}", crate::ambient::format_minutes_human(mins))
         } else {
             "in 30m (default)".to_string()
         };
 
-        Ok(ToolOutput::new(format!("Scheduled ambient task {} for {}", id, when))
-            .with_title(format!("scheduled: {}", params.context)))
+        Ok(
+            ToolOutput::new(format!("Scheduled ambient task {} to run {}", id, when))
+                .with_title(format!("scheduled: {}", params.context)),
+        )
     }
 }
 
@@ -826,7 +829,13 @@ async fn execute_request_permission(
         ));
     }
 
-    emit_approval_pending(&ctx.session_id, &request_id, &params.action, expires_at);
+    emit_approval_pending(
+        &ctx.session_id,
+        &request_id,
+        &params.action,
+        expires_at,
+        ApprovalSubject::described(&ctx, &params.description),
+    );
 
     let outcome = wait_for_decision(&system, store.as_ref(), &request_id, std::process::id(), settings).await;
     let now = Timestamp::now();
@@ -1061,11 +1070,19 @@ fn timeout_default_text(approved: bool, timeout: Duration) -> String {
 /// `pub(crate)` because the tool approval gate in `tool::mod` queues requests on
 /// the same system and needs the same event: without it the request exists but a
 /// plain `serve` session has no way to show it.
-pub(crate) fn emit_approval_pending(session_id: &str, request_id: &str, action: &str, expires_at: Timestamp) {
+pub(crate) fn emit_approval_pending(
+    session_id: &str,
+    request_id: &str,
+    action: &str,
+    expires_at: Timestamp,
+    subject: ApprovalSubject,
+) {
     let event = ServerEvent::ApprovalPending {
         request_id: request_id.to_string(),
         action: action.to_string(),
         expires_at: Some(expires_at.to_rfc3339()),
+        tool_call_id: subject.tool_call_id,
+        summary: subject.summary,
     };
     report_emit(
         session_id,

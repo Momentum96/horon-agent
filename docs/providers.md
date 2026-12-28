@@ -9,7 +9,7 @@ horon provider add my-gw --type openai-compatible --base-url https://llm.example
 horon provider current --json     # "ready": true when local setup resolves
 ```
 
-Choose a profile name that is not a built-in provider ID or alias; the profile name and the `--type` value are separate. `provider current` checks whether the local configuration can initialize a provider. A successful report is not a connectivity, credential, or model-access test.
+The first profile also becomes `[provider] default_provider`; pass `--set-default` to make a later one the default. Choose a profile name that is not a built-in provider ID or alias; the profile name and the `--type` value are separate. A `[providers.<name>]` written by hand under a built-in ID replaces that built-in for launches, resumes and `/model`. A model id may contain a colon or an `@`, as in `mistral:7b`; with `--provider-profile`, or when the profile lists it, it is that profile's own model. `provider current` checks whether the local configuration can initialize a provider. A successful report is not a connectivity, credential, or model-access test.
 
 Or write it in `<home>/config.toml`:
 
@@ -93,7 +93,7 @@ effort = "xhigh"
 - A preset may also set the session targets: `roles = { swarm = "...", review = "..." }` (`swarm`, `review`, `judge`, `memory`, `ambient`).
 - A preset value wins over `[subagents.<name>]` and the rest of the [subagent order](swarm.md#subagent-model-and-effort); what it leaves out follows that order.
 - In `run` and `repl`, a model named for the launch (`--model`) wins over the preset for the main session, as does `run --thinking` for its effort. `horon --model-preset` applies the preset as `/modelpreset apply` does.
-- `save`, `delete` and `default` rewrite `config.toml` without its comments.
+- `save`, `delete` and `default` change only their own keys in `config.toml`.
 - Models must be in the active provider profile. An invalid preset changes nothing; a default preset that does not fit is skipped with a logged warning.
 
 ## Model roles
@@ -110,9 +110,32 @@ image = "my-image-model"    # registers generate_image
 
 `--role <name>=<model>` is a global launch flag (`horon --role plan=<model>` or `horon run --role plan=<model>`) that overrides one role for that launch.
 
+## When a provider fails
+
+After its own retries and the profile's `fallback_models`, a prompt the active profile cannot serve (rate limit, quota, credential, 5xx, overloaded, no connection) can go to another `[providers.<name>]` profile. The session then stays there; `/model <profile>:<model>` moves it back.
+
+| `[provider]` key | Default | Effect |
+| --- | --- | --- |
+| `cross_provider_failover` | `countdown` | A client that shows questions, such as `horon-tui`, counts down 3 seconds before it resends, and `esc` refuses; any other attached client gets the error. `manual` never resends |
+| `same_provider_account_failover` | `true` | A profile with the same endpoint and another credential comes first; `false` leaves it out |
+| `autonomous_failover` | `false` | `true` lets `horon run`, subagents and turns without a client switch without asking |
+| `autonomous_failover_max_attempts` | `3` | Unattended switches per prompt; `0` allows none |
+
+`horon provider failover` lists the profiles in the order they are tried and why others are skipped. A refused request or an unknown model never switches.
+
 ## Effort
 
 Effort maps per wire: `reasoning_effort` (Chat Completions), `reasoning.effort` (Responses), `output_config.effort` or `thinking.budget_tokens` (Anthropic), `generationConfig.thinkingConfig` (Gemini). In the TUI, `shift+tab` cycles the session's effort and the status line shows the chosen level at once. Words such as "think hard" in a prompt raise effort for that turn when `[features] effort_keywords` is on.
+
+Anthropic thinking blocks are signed over the system prompt, the tools and the messages before them. When a compaction, an edited `AGENTS.md`, a new skill or another persona changed those, a current model refuses the blocks; the request is sent once more without them and they stay out from then on. The model loses that earlier reasoning, not the conversation.
+
+On Chat Completions, DeepSeek and Kimi models get the `reasoning_content` of their earlier answers back, because a thinking conversation that uses tools is refused without it. Other models get it once their endpoint asks for it, and an endpoint that refuses the field stops getting it.
+
+A `<think>…</think>` block at the start of a Chat Completions answer, as a local server without a reasoning parser sends it, counts as reasoning and not as part of the answer.
+
+A request that is longer than the model takes is recognized by the words of the common hosted and local servers. The older messages make room and the turn goes on. When the refusal states a smaller window than the one assumed, as a local server with its own context size does, the session keeps to that window from then on. Set `context_window` to have it from the start.
+
+When a server answers that the model takes no images, the request goes again with a note in the place of each image, and so do later requests to that model. The conversation keeps the images for a model that can read them. A model with `input = ["text"]` gets the note from the start.
 
 ## Through magpie
 

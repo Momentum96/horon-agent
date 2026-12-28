@@ -59,11 +59,16 @@ impl CodemodeTool {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CodemodeInput {
     #[serde(alias = "script", alias = "source", alias = "js")]
     code: String,
     #[serde(default = "default_timeout")]
     timeout: u64,
+    #[serde(default, rename = "intent")]
+    _intent: Option<String>,
+    #[serde(default, rename = "accept_large_output")]
+    _accept_large_output: Option<bool>,
 }
 
 fn default_timeout() -> u64 {
@@ -78,6 +83,16 @@ impl CodemodeInput {
         );
         Ok(Duration::from_secs(self.timeout))
     }
+}
+
+tokio::task_local! {
+    static SCRIPT_CALL: ();
+}
+
+/// Whether a script made this call. Its output goes to the script, which may
+/// drop it without the model ever seeing it.
+pub(super) fn owns_subcall() -> bool {
+    SCRIPT_CALL.try_with(|()| ()).is_ok()
 }
 
 struct RegistryHost {
@@ -101,7 +116,7 @@ impl Host for RegistryHost {
                 Value::Object(map) => Value::Object(map),
                 other => return Err(format!("arguments must be an object, got {other}")),
             };
-            match registry.execute(&name, args, sub_ctx).await {
+            match SCRIPT_CALL.scope((), registry.execute(&name, args, sub_ctx)).await {
                 // "Failures throw an Error": a call the tool itself judged
                 // failed, or a command that exited non-zero, is a failure the
                 // script must see, not a string that reads like success.
@@ -153,7 +168,7 @@ fn store_path(session_id: &str) -> Option<PathBuf> {
 
 fn load_store(session_id: &str) -> Map<String, Value> {
     store_path(session_id)
-        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|path| crate::restricted_paths::read_regular_file(&path).ok())
         .and_then(|text| serde_json::from_str::<Map<String, Value>>(&text).ok())
         .unwrap_or_default()
 }
@@ -313,7 +328,26 @@ impl Tool for CodemodeTool {
             timeout,
             ..Limits::default()
         };
-        let out = horon_agent_codemode::run(params.code, host, tools, store, limits).await;
+        let cancelled = async {
+            match ctx.graceful_shutdown_signal.as_ref() {
+                Some(signal) => signal.notified().await,
+                None => std::future::pending().await,
+            }
+        };
+        let run_future = horon_agent_codemode::run(params.code, host, tools, store, limits);
+        let out = tokio::select! {
+            biased;
+            _ = cancelled => {
+                crate::logging::info(&format!(
+                    "[tool:codemode] session={} cancelled via shutdown signal",
+                    ctx.session_id
+                ));
+                return Ok(ToolOutput::new("codemode cancelled.\n")
+                    .with_title("codemode: cancelled")
+                    .with_verdict(ToolVerdict::Interrupted));
+            }
+            out = run_future => out,
+        };
         if out.store_dirty {
             save_store(&ctx.session_id, &out.store);
         }
@@ -328,8 +362,10 @@ impl Tool for CodemodeTool {
 
         let report = render_report(&out);
         if out.error.is_some() && out.tool_calls == 0 && out.logs.is_empty() {
-            // Nothing happened: surface as a tool error so the model retries.
-            anyhow::bail!("{report}");
+            // Nothing happened: surface as a tool error without doubling the `Error:` / `error:` prefix.
+            let body = report.strip_prefix("error: ").unwrap_or(&report);
+            let body = body.strip_prefix("Error: ").unwrap_or(body);
+            anyhow::bail!("{body}");
         }
         let output = ToolOutput::new(report).with_title(format!(
             "codemode: {} call{}",

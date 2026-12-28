@@ -133,6 +133,7 @@ impl MigrationLog {
 
 /// Record one completed import in `memory/migration.json`.
 pub(crate) fn record_import(root: &Path, record: MigrationRecord) -> Result<()> {
+    super::export::fence::ensure_writable(root)?;
     let mut log = MigrationLog::load(root)?;
     log.sources.insert(record.source.clone(), record);
     log.save(root)
@@ -215,6 +216,7 @@ pub(crate) fn import_file_with(
     }
 
     let graph = parse_graph(path, &bytes)?;
+    super::export::fence::ensure_writable(root)?;
     let mut report = ImportReport::default();
     let mut ids: Vec<String> = graph.memories.keys().cloned().collect();
     ids.sort();
@@ -239,9 +241,22 @@ pub(crate) fn import_file_with(
         before_write(report.imported)?;
         match wiki.write_page(&page) {
             Ok(_) => report.imported += 1,
-            Err(error) => report.refused.push(format!("{id}: {error}")),
+            Err(error) => {
+                // A concurrent quiesce / write fence halts the whole store and
+                // must abort migration rather than misclassifying healthy
+                // entries as refused or recording the source hash as migrated.
+                if super::export::fence::is_fenced_error(&error) {
+                    return Err(error);
+                }
+                super::export::fence::ensure_writable(root)?;
+                report.refused.push(format!("{id}: {error}"));
+            }
         }
     }
+
+    // Confirm the volume is still writable before returning a completion record,
+    // so a concurrent fence landing before trailing skipped entries still aborts.
+    super::export::fence::ensure_writable(root)?;
 
     let record = MigrationRecord {
         source: key,
@@ -318,7 +333,7 @@ fn is_project_source(path: &Path) -> bool {
     // A test-mode memory file and the hash-named project files are the two
     // shapes the old store wrote. `test_notes.json`, a consolidation state and
     // the migration record are not memory graphs.
-    if name.starts_with('.') || name == RECORD_FILE {
+    if name.starts_with('.') || name == RECORD_FILE || name == "test_global.json" {
         return false;
     }
     !name.contains("consolidation") && !name.contains("notes")

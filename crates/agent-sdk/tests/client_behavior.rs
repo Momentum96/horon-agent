@@ -11,7 +11,7 @@
 use horon_agent_harness_api::{
     API_VERSION_MAJOR, ApiEvent, ApiRequest, ClientFrame, ServerFrame, SessionInfo, read_frame, write_frame,
 };
-use horon_agent_sdk::{ConnectOptions, HoronAgentClient, Transport};
+use horon_agent_sdk::{ConnectOptions, HoronAgentClient, PermissionDecision, RunOptions, Transport};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
@@ -100,6 +100,41 @@ fn push(event: ApiEvent, writer: &mut dyn Write) {
         event,
     };
     write_frame(&mut { writer }, &out).expect("push");
+}
+
+/// A bridge that is on its way out takes the connection and drops it unread.
+/// The client that may start the runtime reaches the next bridge instead.
+#[test]
+fn a_connection_to_a_leaving_bridge_is_made_again() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let socket = dir.path().join("api.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
+    std::thread::spawn(move || {
+        let mut hellos = 0;
+        for stream in listener.incoming() {
+            let mut stream = stream.expect("accept");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            // A probe connects and leaves without a frame.
+            let Ok(frame) = read_frame::<_, ClientFrame>(&mut reader) else {
+                continue;
+            };
+            hellos += 1;
+            if hellos > 1 {
+                let event = ApiEvent::HelloOk {
+                    version: API_VERSION_MAJOR,
+                    server: "next-bridge".to_string(),
+                    capabilities: vec![],
+                };
+                reply(&frame, event, &mut stream);
+            }
+        }
+    });
+    let client = HoronAgentClient::connect(ConnectOptions {
+        socket_path: Some(socket),
+        ensure_runtime: true,
+        ..Default::default()
+    });
+    assert_eq!(client.expect("the next bridge").server, "next-bridge");
 }
 
 /// A thread that waits for more than the stream parks instead of blocking on it,
@@ -221,6 +256,91 @@ fn a_control_frame_survives_an_overflowing_ordinary_flood() {
     assert_eq!(error.kind, horon_agent_sdk::ErrorKind::EventBufferOverflow);
 }
 
+/// A message sent during another client's turn is answered by the turn after it.
+#[test]
+fn run_skips_the_turn_of_another_client_that_ran_first() {
+    let client = fake_harness(|frame, writer| {
+        let ApiRequest::SendMessage { session_id, .. } = &frame.request else {
+            return;
+        };
+        let session_id = || session_id.clone();
+        for (text, message_pending) in [("earlier", false), ("theirs", true), ("ours", false)] {
+            if text == "theirs" {
+                push(
+                    ApiEvent::MessageAccepted {
+                        session_id: session_id(),
+                    },
+                    writer,
+                );
+            }
+            push(
+                ApiEvent::TextDelta {
+                    session_id: session_id(),
+                    text: text.to_string(),
+                    message_id: None,
+                },
+                writer,
+            );
+            push(
+                ApiEvent::TurnDone {
+                    session_id: session_id(),
+                    pending_soft_interrupts: None,
+                    message_pending,
+                },
+                writer,
+            );
+        }
+    });
+    let turn = client.run("s1", "hi", Default::default()).expect("the last turn");
+    assert_eq!(turn.text, "ours");
+}
+
+/// A refusal answers the message it names, so the turn that is already running
+/// neither fails nor loses its end.
+#[test]
+fn a_refused_message_fails_its_own_run_only() {
+    let client = fake_harness(|frame, writer| match &frame.request {
+        ApiRequest::SendMessage {
+            session_id, content, ..
+        } if content == "first" => push(
+            ApiEvent::MessageAccepted {
+                session_id: session_id.clone(),
+            },
+            writer,
+        ),
+        ApiRequest::SendMessage { .. } => reply(
+            frame,
+            ApiEvent::Error {
+                code: horon_agent_harness_api::ErrorCode::Internal,
+                message: "busy".to_string(),
+                details: None,
+            },
+            writer,
+        ),
+        ApiRequest::Ping => {
+            push(
+                ApiEvent::TurnDone {
+                    session_id: "s1".to_string(),
+                    pending_soft_interrupts: None,
+                    message_pending: false,
+                },
+                writer,
+            );
+            reply(frame, ApiEvent::Pong, writer);
+        }
+        _ => {}
+    });
+    let first = {
+        let client = client.clone();
+        std::thread::spawn(move || client.run("s1", "first", Default::default()))
+    };
+    std::thread::sleep(Duration::from_millis(50));
+    let refused = client.run("s1", "second", Default::default()).unwrap_err();
+    assert!(refused.to_string().contains("busy"), "{refused}");
+    client.ping().expect("ping");
+    first.join().unwrap().expect("the first turn still ends");
+}
+
 /// `run` collects one turn: text, reasoning, tool calls, usage. The turn ends
 /// on `turn_done` rather than on the stream closing.
 #[test]
@@ -277,6 +397,7 @@ fn run_collects_one_turn() {
                 ApiEvent::TurnDone {
                     session_id: s,
                     pending_soft_interrupts: None,
+                    message_pending: false,
                 },
                 writer,
             );
@@ -297,4 +418,63 @@ fn run_collects_one_turn() {
     assert_eq!(usage.output, 5);
     assert_eq!(usage.cache_read_input, Some(2));
     assert_eq!(usage.cache_creation_input, Some(3));
+}
+
+/// The daemon asks with `approval_pending`, so that is what `auto_approve` has
+/// to answer. The turn ends only once the answer arrived.
+#[test]
+fn auto_approve_answers_a_parked_approval() {
+    let client = fake_harness(|frame, writer| match &frame.request {
+        ApiRequest::SendMessage { session_id, .. } => {
+            let session_id = session_id.clone();
+            push(
+                ApiEvent::MessageAccepted {
+                    session_id: session_id.clone(),
+                },
+                writer,
+            );
+            let ask = |request_id: &str, message_pending: bool| ApiEvent::ApprovalPending {
+                session_id: session_id.clone(),
+                request_id: request_id.to_string(),
+                action: "bash".to_string(),
+                expires_at: None,
+                tool_call_id: None,
+                summary: None,
+                message_pending,
+            };
+            // Another client's turn runs first, and its question is not ours.
+            push(ask("theirs", true), writer);
+            push(ask("req_1", false), writer);
+        }
+        ApiRequest::PermissionResponse {
+            session_id,
+            request_id,
+            decision,
+        } => {
+            assert_eq!((request_id.as_str(), *decision), ("req_1", PermissionDecision::Allow));
+            reply(frame, ApiEvent::Ok, writer);
+            push(
+                ApiEvent::TurnDone {
+                    session_id: session_id.clone(),
+                    pending_soft_interrupts: None,
+                    message_pending: false,
+                },
+                writer,
+            );
+        }
+        _ => {}
+    });
+    let options = RunOptions {
+        auto_approve: true,
+        ..Default::default()
+    };
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let turn = client.run("s1", "hi", options);
+        assert!(done.send(turn).is_ok(), "the test waits for the turn");
+    });
+    finished
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the parked approval must be answered")
+        .expect("the turn must complete");
 }

@@ -5,6 +5,7 @@ mod available_models_dedup;
 mod await_members_state;
 mod background_tasks;
 pub(crate) mod background_work;
+mod child_reports;
 mod client_actions;
 mod client_api;
 mod client_ask;
@@ -21,6 +22,7 @@ mod client_lifecycle_logging;
 mod client_lifecycle_tool_move;
 mod client_lightweight_control;
 mod client_memory_mode;
+mod client_rewind;
 mod client_session;
 mod client_session_delete;
 mod client_state;
@@ -31,6 +33,7 @@ mod comm_graph;
 mod comm_plan;
 mod comm_session;
 mod comm_sync;
+mod comm_target;
 mod comm_worktree;
 mod configured_name;
 mod effective_settings;
@@ -63,12 +66,14 @@ pub mod hosted_tenant;
 mod idle_hibernation;
 pub(crate) mod irc;
 mod lifecycle;
+mod live_response;
 mod live_turn;
 /// The package command listing and dispatch the daemon's runtime-command path
 /// reaches through its `RuntimeCommand` dispatch; integration tests drive the
 /// same code with the agent a turn would hand it.
 pub mod package_commands;
 pub mod package_control;
+mod peers;
 mod provider_control;
 pub(crate) mod reload;
 pub(crate) mod reload_recovery;
@@ -93,9 +98,9 @@ mod util;
 pub(super) use self::await_members_state::AwaitMembersRuntime;
 use self::background_tasks::{
     dispatch_background_output, dispatch_background_task_completion, dispatch_background_task_progress,
-    dispatch_background_task_stalled, dispatch_swarm_await_completion, dispatch_swarm_batch_progress,
-    dispatch_swarm_output_tail, dispatch_swarm_runtime_status, dispatch_swarm_todo_progress,
-    dispatch_swarm_tool_activity, dispatch_ui_activity,
+    dispatch_background_task_stalled, dispatch_monitor_wake, dispatch_swarm_await_completion,
+    dispatch_swarm_batch_progress, dispatch_swarm_output_tail, dispatch_swarm_runtime_status,
+    dispatch_swarm_todo_progress, dispatch_swarm_tool_activity, dispatch_ui_activity,
 };
 use self::debug::ClientConnectionInfo;
 use self::debug_jobs::DebugJob;
@@ -588,16 +593,18 @@ pub(crate) use self::state::register_session_event_sink;
 pub(crate) use self::state::{EmitOutcome, emit_session_event, unregister_session_event_sink};
 pub use self::state::{FileAccess, SessionControlHandle, SwarmEvent, SwarmEventType, SwarmMember, SwarmState};
 use self::state::{
-    SessionInterruptQueues, fanout_live_client_event, fanout_session_event, queue_soft_interrupt_for_session,
-    register_background_tool_signal, register_session_event_sender, register_session_interrupt_queue,
-    remove_background_tool_signal, remove_session_interrupt_queue, rename_background_tool_signal,
-    rename_session_interrupt_queue, session_event_fanout_sender, unregister_session_event_sender,
+    SessionInterruptQueues, fanout_live_client_event, fanout_session_event, queue_accepted_input_for_session,
+    queue_soft_interrupt_for_session, register_background_tool_signal, register_session_event_sender,
+    register_session_interrupt_queue, remove_background_tool_signal, remove_session_interrupt_queue,
+    rename_background_tool_signal, rename_session_interrupt_queue, session_event_fanout_sender,
+    unregister_session_event_sender,
 };
 pub use crate::plan::{SwarmTaskProgress, VersionedPlan};
 
 pub use self::await_members_state::pending_await_members_for_session;
+pub(crate) use self::reload_state::reload_requested;
 #[cfg(test)]
-pub(crate) use self::reload_state::subscribe_reload_signal_for_tests;
+pub(crate) use self::reload_state::{IN_A_RELOAD, subscribe_reload_signal_for_tests};
 pub use self::reload_state::{
     ReloadAck, ReloadPhase, ReloadSignal, ReloadState, ReloadWaitStatus, acknowledge_reload_signal,
     await_reload_handoff, clear_reload_marker, inspect_reload_wait_status, recent_reload_state, reload_marker_active,
@@ -629,10 +636,10 @@ use self::file_activity::file_activity_scope_label;
 mod file_touch_service;
 pub(crate) use self::file_touch_service::FileTouchService;
 
-// The unattended turn loops perform a server-side failover through this executor.
+// The turn loops perform a server-side failover through this executor.
 // `provider_control` is private to `server`, so callers outside it reach the
-// executor only through this re-export (`agent::turn_failover`).
-pub(crate) use self::provider_control::apply_autonomous_failover;
+// executor only through this re-export (`agent::provider_switch`).
+pub(crate) use self::provider_control::apply_failover;
 
 #[cfg(test)]
 mod socket_tests;
@@ -1894,6 +1901,13 @@ impl Server {
         event_counter: Arc<std::sync::atomic::AtomicU64>,
         swarm_event_tx: broadcast::Sender<SwarmEvent>,
     ) {
+        let swarm = live_turn::LiveTurnSwarmContext::new(
+            &swarm_members,
+            &swarms_by_id,
+            &event_history,
+            &event_counter,
+            &swarm_event_tx,
+        );
         let mut receiver = Bus::global().subscribe();
         let mut last_cleanup = Instant::now();
         const TOUCH_EXPIRY: Duration = Duration::from_secs(30 * 60); // 30 min
@@ -2122,46 +2136,19 @@ impl Server {
                     }
                 }
                 Ok(BusEvent::BackgroundTaskCompleted(task)) => {
-                    dispatch_background_task_completion(
-                        &task,
-                        &sessions,
-                        &soft_interrupt_queues,
-                        &swarm_members,
-                        &swarms_by_id,
-                        &event_history,
-                        &event_counter,
-                        &swarm_event_tx,
-                    )
-                    .await;
+                    dispatch_background_task_completion(&task, &sessions, &soft_interrupt_queues, &swarm).await;
                 }
                 Ok(BusEvent::BackgroundTaskProgress(task)) => {
                     dispatch_background_task_progress(&task, &swarm_members).await;
                 }
                 Ok(BusEvent::BackgroundTaskStalled(task)) => {
-                    dispatch_background_task_stalled(
-                        &task,
-                        &sessions,
-                        &soft_interrupt_queues,
-                        &swarm_members,
-                        &swarms_by_id,
-                        &event_history,
-                        &event_counter,
-                        &swarm_event_tx,
-                    )
-                    .await;
+                    dispatch_background_task_stalled(&task, &sessions, &soft_interrupt_queues, &swarm).await;
                 }
                 Ok(BusEvent::SwarmAwaitCompleted(event)) => {
-                    dispatch_swarm_await_completion(
-                        &event,
-                        &sessions,
-                        &soft_interrupt_queues,
-                        &swarm_members,
-                        &swarms_by_id,
-                        &event_history,
-                        &event_counter,
-                        &swarm_event_tx,
-                    )
-                    .await;
+                    dispatch_swarm_await_completion(&event, &sessions, &soft_interrupt_queues, &swarm).await;
+                }
+                Ok(BusEvent::MonitorWake { session_id, message }) => {
+                    dispatch_monitor_wake(&session_id, message, &sessions, &soft_interrupt_queues, &swarm).await;
                 }
                 Ok(BusEvent::UiActivity(activity)) => {
                     dispatch_ui_activity(&activity, &swarm_members).await;

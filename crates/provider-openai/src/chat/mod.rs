@@ -6,8 +6,11 @@
 //! [`horon_agent_message_types::StreamEvent`] vocabulary ([`stream`]), and one
 //! narrow transport adds the credential and error classification ([`transport`]).
 
+mod error_body;
+mod learned_window;
 mod model_list;
 mod prompt_cache;
+mod reasoning_replay;
 pub mod request;
 pub mod schema_recovery;
 pub mod stream;
@@ -15,6 +18,9 @@ pub mod transport;
 
 mod session_uuid;
 mod stream_timeout;
+mod text_only;
+mod think_tags;
+mod thinking_replay;
 mod wire_tools;
 
 #[cfg(test)]
@@ -33,7 +39,7 @@ use crate::wire::anthropic::{
     AnthropicCachePolicy, AnthropicCacheRetention, AnthropicParser, EXTENDED_CACHE_TTL_BETA, apply_cache_breakpoints,
     build_messages_request, supports_long_cache_retention,
 };
-use crate::wire::gemini::{GeminiParser, build_generate_content_request};
+use crate::wire::gemini::{self, GeminiParser, build_generate_content_request};
 use crate::wire::responses::{ResponsesParser, build_responses_request};
 use crate::wire::sse::WireSseStream;
 use crate::wire::turns;
@@ -74,9 +80,6 @@ const OFFICIAL_OPENAI_HOST: &str = "api.openai.com";
 /// Prefix of the identity stamped on Anthropic native thinking blocks.
 const ANTHROPIC_NATIVE_PREFIX: &str = "anthropic-compatible";
 
-/// Effort levels the Gemini `generateContent` wire exposes.
-const GEMINI_SELECTABLE_EFFORTS: &[&str] = &["minimal", "low", "medium", "high", "xhigh"];
-
 /// Resolves the `prompt_cache_retention` value for a model id.
 ///
 /// The model-support policy lives in base, so the runtime asks once per request
@@ -86,13 +89,15 @@ pub type PromptCacheRetentionResolver = Arc<dyn Fn(&str) -> Option<String> + Sen
 
 pub use prompt_cache::{PromptCacheMode, PromptCacheOptions, PromptCacheOptionsResolver};
 
-/// What this endpoint learned to withhold after a prompt-cache rejection.
+/// What this endpoint learned to withhold after it refused a request.
 #[derive(Debug, Default)]
-struct AnthropicCacheState {
+struct AnthropicState {
     /// The endpoint refused a `ttl`; keep breakpoints but drop the option.
     drop_options: AtomicBool,
     /// The endpoint refused `cache_control`; send no breakpoints.
     drop_breakpoints: AtomicBool,
+    /// Thinking blocks the endpoint refused to take back.
+    retired_thinking: thinking_replay::RetiredThinking,
 }
 
 /// A provider that talks Chat Completions to any OpenAI-compatible endpoint.
@@ -122,7 +127,10 @@ pub struct OpenAiCompatibleProvider {
     anthropic_cache_retention: AnthropicCacheRetention,
     /// Rejections shared by a profile's forks, so one refused request is not
     /// replayed by every later turn.
-    anthropic_cache_state: Arc<AnthropicCacheState>,
+    anthropic_state: Arc<AnthropicState>,
+    reasoning_replay: Arc<reasoning_replay::ReasoningReplay>,
+    learned_windows: Arc<learned_window::LearnedWindows>,
+    text_only_models: Arc<text_only::TextOnlyModels>,
 
     profile_id: Option<String>,
     display_name: String,
@@ -191,7 +199,10 @@ impl OpenAiCompatibleProvider {
             prompt_cache_retention: None,
             prompt_cache_options: None,
             anthropic_cache_retention: AnthropicCacheRetention::Short,
-            anthropic_cache_state: Arc::default(),
+            anthropic_state: Arc::default(),
+            reasoning_replay: Arc::default(),
+            learned_windows: Arc::default(),
+            text_only_models: Arc::default(),
 
             profile_id: None,
             display_name,
@@ -305,6 +316,12 @@ impl OpenAiCompatibleProvider {
     /// Context limits are scoped to the profile, even for identical model IDs.
     pub fn with_model_context_windows(mut self, windows: BTreeMap<String, usize>) -> Self {
         self.model_context_windows = windows;
+        self
+    }
+
+    /// Models whose profile entry declares no image input.
+    pub fn with_text_only_models(mut self, models: impl IntoIterator<Item = String>) -> Self {
+        self.text_only_models = Arc::new(models.into_iter().collect());
         self
     }
 
@@ -423,11 +440,21 @@ impl OpenAiCompatibleProvider {
         // exactly the bytes it sent before receipts existed.
         let session_id = context.and_then(|c| c.session_id.as_deref());
         let model = self.model();
+        let messages = &*self.text_only_models.readable(&model, messages);
         let wire_tools = self.wire_tools(tools, &model);
         let mut tools_text: Option<&serde_json::value::RawValue> = None;
         let mut body = match self.wire {
             WireProtocol::ChatCompletions => {
-                build_chat_completions_request_reporting(&model, messages, &[], system, reasoning.as_deref(), None)
+                let replay = self.reasoning_replay.wanted(&model);
+                build_chat_completions_request_reporting(
+                    &model,
+                    messages,
+                    &[],
+                    system,
+                    reasoning.as_deref(),
+                    replay,
+                    None,
+                )
             }
             WireProtocol::Responses => {
                 build_responses_request(&model, messages, &[], system, reasoning.as_deref(), None)
@@ -437,7 +464,7 @@ impl OpenAiCompatibleProvider {
             // read the normalized history instead of the stored one.
             WireProtocol::AnthropicMessages => build_messages_request(
                 &model,
-                &turns::normalize(messages),
+                &turns::normalize(&self.anthropic_state.retired_thinking.without_retired(messages)),
                 &[],
                 system,
                 reasoning.as_deref(),
@@ -602,12 +629,14 @@ impl OpenAiCompatibleProvider {
             }
 
             let error_body = horon_agent_provider_core::http_error_body(response, self.wire.error_context()).await;
+            self.learned_windows
+                .learn(&error_body, &self.model(), Provider::context_window(self));
             if policy.enabled
                 && status.as_u16() == 400
                 && cache_attempts < 2
                 && error_body.to_ascii_lowercase().contains("cache_control")
             {
-                let state = &self.anthropic_cache_state;
+                let state = &self.anthropic_state;
                 if extended_ttl {
                     state.drop_options.store(true, Ordering::Release);
                     cache_attempts += 1;
@@ -624,6 +653,34 @@ impl OpenAiCompatibleProvider {
                     )));
                     continue;
                 }
+            }
+            if self.wire == WireProtocol::ChatCompletions
+                && self.reasoning_replay.learn(status.as_u16(), &error_body, &self.model())
+            {
+                horon_agent_logging::warn(&self.sanitize(format!(
+                    "{label} provider at {endpoint} answered about reasoning_content; retrying the other way"
+                )));
+                continue;
+            }
+            if self.wire == WireProtocol::AnthropicMessages
+                && self
+                    .anthropic_state
+                    .retired_thinking
+                    .retire(status.as_u16(), &error_body, messages)
+            {
+                horon_agent_logging::warn(&self.sanitize(format!(
+                    "{label} provider at {endpoint} refused earlier thinking blocks; retrying without them"
+                )));
+                continue;
+            }
+            if self
+                .text_only_models
+                .learn(status.as_u16(), &error_body, &self.model(), messages)
+            {
+                horon_agent_logging::warn(&self.sanitize(format!(
+                    "{label} provider at {endpoint} takes no images for this model; retrying with a note in their place"
+                )));
+                continue;
             }
             let hint = match schema_recovery::classify_for(status.as_u16(), &error_body, &body, self.wire.dialect()) {
                 schema_recovery::SchemaRecovery::Retry { description }
@@ -721,10 +778,11 @@ impl OpenAiCompatibleProvider {
         send_with_initial_response_timeout(request, INITIAL_RESPONSE_TIMEOUT)
             .await
             .map_err(|error| {
+                // The whole chain: the outer error only says a request failed.
                 anyhow::anyhow!(self.sanitize(transport_error_message_labeled(
                     self.wire.label(),
                     endpoint,
-                    &error.to_string()
+                    &format!("{error:#}")
                 )))
             })
     }
@@ -862,9 +920,9 @@ impl Provider for OpenAiCompatibleProvider {
 
     fn context_window(&self) -> usize {
         let model = self.model.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.model_context_windows
-            .get(model.as_str())
-            .copied()
+        self.learned_windows
+            .get(&model)
+            .or_else(|| self.model_context_windows.get(model.as_str()).copied())
             .or_else(|| horon_agent_provider_core::context_limit_for_model_with_provider(&model, Some(self.name())))
             .unwrap_or(horon_agent_provider_core::DEFAULT_CONTEXT_LIMIT)
     }
@@ -960,14 +1018,14 @@ impl Provider for OpenAiCompatibleProvider {
     /// The two OpenAI wires take the shared OpenAI ladder. Anthropic's ladder is
     /// derived from what the model's caps allow, so a model with no reasoning
     /// control reports none instead of offering levels its request would refuse.
-    /// Gemini has its own five-level scale.
+    /// Gemini has its own scale, and not every model takes both ends of it.
     fn available_efforts(&self) -> Vec<&'static str> {
         match self.wire {
             WireProtocol::ChatCompletions | WireProtocol::Responses => {
                 horon_agent_provider_core::OPENAI_SELECTABLE_EFFORTS.to_vec()
             }
             WireProtocol::AnthropicMessages => anthropic_efforts(&self.model()),
-            WireProtocol::GeminiGenerateContent => GEMINI_SELECTABLE_EFFORTS.to_vec(),
+            WireProtocol::GeminiGenerateContent => gemini::efforts(&self.model()),
         }
     }
 
@@ -1002,7 +1060,7 @@ impl Provider for OpenAiCompatibleProvider {
     }
 
     fn supports_image_input(&self) -> bool {
-        true
+        !self.text_only_models.contains(&self.model())
     }
 
     fn fork(&self) -> Arc<dyn Provider> {
@@ -1031,7 +1089,10 @@ impl OpenAiCompatibleProvider {
             anthropic_cache_retention: self.anthropic_cache_retention,
             // A rejection is a fact about the endpoint, not this adapter, so a
             // fork inherits what the parent already learned.
-            anthropic_cache_state: Arc::clone(&self.anthropic_cache_state),
+            anthropic_state: Arc::clone(&self.anthropic_state),
+            reasoning_replay: Arc::clone(&self.reasoning_replay),
+            learned_windows: Arc::clone(&self.learned_windows),
+            text_only_models: Arc::clone(&self.text_only_models),
 
             profile_id: self.profile_id.clone(),
             display_name: self.display_name.clone(),

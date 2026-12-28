@@ -1,7 +1,8 @@
 use super::tool_markup_recovery::{text_tool_attempt, unparsed_markup_notice, unparsed_markup_reminder};
 use super::*;
 
-/// A tool call that failed schema validation, kept so the correction and
+/// A tool call that never reached a tool: its arguments failed schema
+/// validation, or the session refused its name. Kept so the correction and
 /// terminal error can repeat exactly what the model did wrong.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MalformedToolCallInfo {
@@ -9,9 +10,41 @@ pub(crate) struct MalformedToolCallInfo {
     pub(crate) name: String,
     /// The validation error that was returned to the model as the tool result.
     pub(crate) error: String,
+    /// The arguments were well formed; the session does not allow this tool
+    /// right now (unknown, disallowed or disabled name, or plan mode). The
+    /// error result already says so, so no schema correction follows it.
+    pub(crate) refused: bool,
+}
+
+impl MalformedToolCallInfo {
+    pub(crate) fn malformed(name: &str, error: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            error: error.to_string(),
+            refused: false,
+        }
+    }
+
+    pub(crate) fn refused(name: &str, error: &str) -> Self {
+        Self {
+            refused: true,
+            ..Self::malformed(name, error)
+        }
+    }
 }
 
 impl Agent {
+    /// The error result of a call this session does not allow, or `None` when
+    /// the call may run. An unknown, disallowed or plan-mode-refused name costs
+    /// the model one result, so it can pick another tool instead of losing the
+    /// turn; [`Self::handle_malformed_tool_round`] bounds repeats.
+    pub(crate) fn refuse_tool_call(&mut self, name: &str) -> Option<String> {
+        let message = format!("Error: {}", self.validate_tool_allowed(name).err()?);
+        logging::warn(&message);
+        self.note_a2ui_round_failure();
+        Some(message)
+    }
+
     /// Cap on native-call retries after a tool attempt arrived as text.
     pub(crate) const MAX_UNPARSED_TOOL_MARKUP_NUDGES: u32 = 2;
 
@@ -70,6 +103,12 @@ impl Agent {
         // Anthropic pauses long server-tool turns (web search) with
         // `pause_turn`; resending the conversation resumes them.
         Self::is_pause_turn_stop_reason(&reason)
+            // Gemini reached the output limit of one request; DeepSeek ran out of
+            // capacity or was interrupted; Z.ai lost its connection.
+            || matches!(
+                reason.as_str(),
+                "continuation" | "insufficient_system_resource" | "aborted" | "network_error"
+            )
             || reason.contains("incomplete")
             || reason.contains("max_output_tokens")
             || reason.contains("max_tokens")
@@ -91,8 +130,11 @@ impl Agent {
             return false;
         };
         let reason = reason.trim().to_ascii_lowercase();
-        matches!(reason.as_str(), "refusal" | "content_filter" | "safety")
-            || reason.contains("guardrail")
+        matches!(
+            reason.as_str(),
+            // The last three are Gemini's reasons beside `safety`.
+            "refusal" | "content_filter" | "safety" | "prohibited_content" | "blocklist" | "spii"
+        ) || reason.contains("guardrail")
             || reason.contains("policy_violation")
     }
 
@@ -197,11 +239,8 @@ impl Agent {
     /// Stable opening of the continuation injected by
     /// [`Self::maybe_continue_empty_post_tool_response`].
     ///
-    /// `messages_end_with_tool_result` treats any User-role text opening with
-    /// `<system-reminder>` as evidence that tool results are in play. Without
-    /// excluding this one specifically, the injected continuation keeps that
-    /// signal true on the following turn by itself, so each whitespace-only
-    /// response appends another one and spends another API call.
+    /// Kept as a named constant so transcript renderers and logs share one
+    /// exact prefix for the synthetic continuation prompt.
     pub(crate) const EMPTY_POST_TOOL_CONTINUATION_PREFIX: &str =
         "<system-reminder>The previous provider response was empty after tool results.";
 
@@ -224,8 +263,9 @@ impl Agent {
             return Ok(false);
         }
         // A paused server-tool turn is resumed by the incomplete-response path,
-        // which must not see an injected user message first.
-        if stop_reason.is_some_and(Self::is_pause_turn_stop_reason) {
+        // which must not see an injected user message first, and a call that got
+        // lost is asked for again rather than a final answer.
+        if stop_reason.is_some_and(Self::is_pause_turn_stop_reason) || Self::is_stranded_tool_use_stop(stop_reason) {
             return Ok(false);
         }
         if self.turn_state.empty_post_tool_continuations() >= Self::MAX_EMPTY_POST_TOOL_CONTINUATION_ATTEMPTS {
@@ -313,6 +353,27 @@ impl Agent {
         Ok(true)
     }
 
+    /// The notice for an answer that the provider cut short and that no further
+    /// continuation completes, recorded in the transcript. Without it, half an
+    /// answer reads as a finished one.
+    pub(crate) fn cut_off_notice(&mut self, stop_reason: Option<&str>, text: &str) -> Result<Option<String>> {
+        let reason = stop_reason.map_or("", str::trim);
+        // Gemini's reasons for dropping the rest of an answer.
+        let dropped = ["recitation", "language", "other"]
+            .iter()
+            .any(|word| reason.eq_ignore_ascii_case(word));
+        let cut =
+            dropped || Self::should_continue_after_stop_reason(reason) && !Self::is_pause_turn_stop_reason(reason);
+        if !cut || text.trim().is_empty() || self.is_graceful_shutdown() {
+            return Ok(None);
+        }
+        let notice = format!("The provider ended this answer early (stop_reason: {reason}), so it may be incomplete.");
+        logging::warn(&notice);
+        self.record_turn_recovery_notice(&notice);
+        self.save_session()?;
+        Ok(Some(notice))
+    }
+
     /// True when the provider said it stopped to call a tool but no tool call
     /// survived parsing.
     ///
@@ -324,33 +385,39 @@ impl Agent {
     /// incomplete response and ask for a continuation instead.
     pub(crate) fn is_stranded_tool_use_stop(stop_reason: Option<&str>) -> bool {
         stop_reason
-            .map(str::trim)
-            .map(|reason| reason.eq_ignore_ascii_case("tool_use"))
-            .unwrap_or(false)
+            .map(|reason| reason.trim().to_ascii_lowercase())
+            .is_some_and(|reason| {
+                // Gemini's words for a call it could not read, also inside the
+                // reason a gateway words itself.
+                reason == "tool_use"
+                    || reason.contains("malformed_function_call")
+                    || reason.contains("unexpected_tool_call")
+            })
     }
 
     pub(crate) fn maybe_continue_stranded_tool_use(&mut self, stop_reason: Option<&str>) -> Result<bool> {
-        if !Self::is_stranded_tool_use_stop(stop_reason) {
+        let Some(stop_reason) = stop_reason.filter(|reason| Self::is_stranded_tool_use_stop(Some(reason))) else {
             return Ok(false);
-        }
+        };
         if self.turn_state.incomplete_continuations() >= Self::MAX_INCOMPLETE_CONTINUATION_ATTEMPTS {
             logging::warn(&format!(
-                "Provider reported stop_reason='tool_use' with no parsed tool call after {} continuation attempts; ending turn",
+                "Provider reported stop_reason='{stop_reason}' with no parsed tool call after {} continuation attempts; ending turn",
                 self.turn_state.incomplete_continuations()
             ));
             return Ok(false);
         }
         let attempts = self.turn_state.record_incomplete_continuation();
         logging::warn(&format!(
-            "Provider reported stop_reason='tool_use' but no tool call was parsed; requesting continuation (attempt {}/{})",
+            "Provider reported stop_reason='{stop_reason}' but no tool call was parsed; requesting continuation (attempt {}/{})",
             attempts,
             Self::MAX_INCOMPLETE_CONTINUATION_ATTEMPTS
         ));
         self.add_message(
             Role::User,
             vec![ContentBlock::Text {
-                text: "[System reminder: your previous response ended with stop_reason \"tool_use\" but no tool call arrived. Nothing was executed. Re-issue the tool call you intended, do not repeat completed work, and continue the task.]"
-                    .to_string(),
+                text: format!(
+                    "[System reminder: your previous response ended with stop_reason \"{stop_reason}\" but no tool call arrived. Nothing was executed. Re-issue the tool call you intended, do not repeat completed work, and continue the task.]"
+                ),
                 cache_control: None,
             }],
         );
@@ -398,9 +465,9 @@ impl Agent {
     /// `Agent::MALFORMED_TOOL_CALL_ERROR_PREFIX` instead of hardcoding it.
     pub const MALFORMED_TOOL_CALL_ERROR_PREFIX: &str = "Invalid tool calls:";
 
-    /// Bounded recovery for tool rounds in which every call failed schema
-    /// validation. Shared by the blocking and streaming mpsc turn loops so
-    /// the behavior cannot drift.
+    /// Bounded recovery for tool rounds in which no call reached a tool: each
+    /// one failed schema validation or was refused by name. Shared by the
+    /// blocking and streaming mpsc turn loops so the behavior cannot drift.
     ///
     /// Semantics:
     /// - A round with at least one valid (executable) tool call resets the
@@ -456,6 +523,13 @@ impl Agent {
             ));
         }
 
+        // A refused call was well formed and its result carries the reason, so
+        // only the calls with broken arguments need the schema reminder.
+        let malformed: Vec<MalformedToolCallInfo> = invalid.iter().filter(|call| !call.refused).cloned().collect();
+        if malformed.is_empty() {
+            return Ok(());
+        }
+
         // The first correction did not help; reset provider session state
         // once per streak so the next request resends full context.
         if consecutive_rounds == 2 && self.provider_session_id.is_some() {
@@ -465,7 +539,7 @@ impl Agent {
 
         logging::warn(&format!(
             "Tool round had {} malformed call(s) (validation-only round {}/{}); injecting schema-guided correction",
-            invalid.len(),
+            malformed.len(),
             consecutive_rounds,
             Self::MAX_MALFORMED_TOOL_CALL_ROUNDS
         ));
@@ -475,7 +549,7 @@ impl Agent {
                 // User-role system reminder so transcript renderers hide the
                 // synthetic recovery instruction, matching the empty-response
                 // recovery message style.
-                text: Self::malformed_tool_call_correction(invalid, tools),
+                text: Self::malformed_tool_call_correction(&malformed, tools),
                 cache_control: None,
             }],
         );
@@ -525,7 +599,7 @@ impl Agent {
         last_error: &str,
     ) -> String {
         format!(
-            "{prefix} model '{model}' repeatedly emitted malformed tool calls (null or non-object arguments) for {rounds} consecutive rounds (last error: {last_error}). Nothing was executed in those rounds and the turn was stopped to avoid endless retries. Re-send your message to try again, or switch models with /model.",
+            "{prefix} model '{model}' repeatedly emitted tool calls that could not run (null or non-object arguments, or a tool this session does not allow) for {rounds} consecutive rounds (last error: {last_error}). Nothing was executed in those rounds and the turn was stopped to avoid endless retries. Re-send your message to try again, or switch models with /model.",
             prefix = Self::MALFORMED_TOOL_CALL_ERROR_PREFIX,
             model = model,
             rounds = consecutive_rounds,
@@ -823,6 +897,68 @@ mod malformed_tool_call_recovery_tests {
             assert_eq!(correction_reminders(&agent).len(), 4, "streaming={streaming}");
             assert_eq!(null_tool_use_count(&agent), 4, "streaming={streaming}");
             assert_eq!(error_tool_result_count(&agent), 4, "streaming={streaming}");
+        }
+    }
+
+    /// Gemini drops a call it cannot read and only says so in the stop reason.
+    #[tokio::test]
+    async fn a_call_the_provider_lost_is_asked_for_again() {
+        let _sandbox = crate::auth::test_sandbox::AuthTestSandbox::new().unwrap();
+        for streaming in [false, true] {
+            let lost = vec![StreamEvent::MessageEnd {
+                stop_reason: Some("malformed_function_call".to_string()),
+            }];
+            let (mut agent, _session_ids, exec_log) =
+                scripted_agent(vec![lost, valid_round("v1", true, None), final_text_round()]).await;
+            run_scripted_turn(&mut agent, streaming).await.expect("turn completes");
+            assert_eq!(
+                *exec_log.lock().unwrap(),
+                vec![json!({"value": true})],
+                "streaming={streaming}"
+            );
+        }
+    }
+
+    /// Half an answer used to read as a finished one.
+    #[tokio::test]
+    async fn an_answer_the_provider_cut_short_is_continued_or_marked() {
+        let _sandbox = crate::auth::test_sandbox::AuthTestSandbox::new().unwrap();
+        let cut = |reason: &str| {
+            vec![
+                StreamEvent::TextDelta("half".to_string()),
+                StreamEvent::MessageEnd {
+                    stop_reason: Some(reason.to_string()),
+                },
+            ]
+        };
+        for streaming in [false, true] {
+            // DeepSeek ran out of capacity: the model goes on. Gemini dropped the rest: it cannot.
+            for (reason, marked) in [("insufficient_system_resource", false), ("RECITATION", true)] {
+                let (mut agent, _session_ids, _exec_log) = scripted_agent(vec![cut(reason), final_text_round()]).await;
+                run_scripted_turn(&mut agent, streaming).await.expect("turn completes");
+                let texts: Vec<_> = agent
+                    .session
+                    .active_context()
+                    .iter()
+                    .flat_map(|message| &message.content)
+                    .filter_map(|block| match block {
+                        ContentBlock::Text { text, .. } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    texts
+                        .iter()
+                        .any(|text| text.contains("ended this answer early (stop_reason: RECITATION)")),
+                    marked,
+                    "{reason}, streaming={streaming}: {texts:?}"
+                );
+                assert_eq!(
+                    texts.iter().any(|text| text.contains("ended before completion")),
+                    !marked,
+                    "{reason}, streaming={streaming}: {texts:?}"
+                );
+            }
         }
     }
 }

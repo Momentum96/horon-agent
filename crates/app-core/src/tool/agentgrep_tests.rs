@@ -63,3 +63,166 @@ async fn grep_context_merges_overlaps_and_preserves_paths_only() {
         .unwrap();
     assert_eq!(paths.output, "sample.txt");
 }
+
+/// A path in a result has to work in the next call, which starts from the
+/// workspace whatever folder was searched.
+#[tokio::test]
+async fn a_search_below_the_workspace_names_files_from_the_workspace() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(temp.path().join("a/src")).unwrap();
+    fs::write(temp.path().join("a/src/lib.rs"), "fn needle_here() {}\n").unwrap();
+    let query = "needle_here";
+    let searches = [
+        json!({"query": query, "path": "a"}),
+        json!({"query": query, "path": "a", "before": 1}),
+        json!({"query": query, "path": "a/src/lib.rs", "paths_only": true}),
+        json!({"mode": "find", "query": "lib", "path": "a/src"}),
+        json!({"mode": "outline", "path": "a", "file": "src/lib.rs"}),
+        json!({"mode": "outline", "path": "a", "file": "a/src/lib.rs"}),
+        json!({"mode": "outline", "path": "a/src/lib.rs"}),
+        json!({"mode": "trace", "terms": ["subject:needle_here", "relation:defined"], "path": "a"}),
+        json!({"mode": "locate", "query": "needle here", "path": "a"}),
+    ];
+    for search in searches {
+        let output = AgentGrepTool::new()
+            .execute(search.clone(), test_ctx(temp.path()))
+            .await
+            .unwrap_or_else(|error| panic!("{search}: {error}"))
+            .output;
+        assert!(output.contains("a/src/lib.rs"), "{search}: {output}");
+        assert!(!output.contains("a/a/"), "{search}: {output}");
+    }
+
+    let ast = super::super::ast_tools::AstGrepTool::new()
+        .execute(json!({"pattern": "fn $F() {}", "path": "a"}), test_ctx(temp.path()))
+        .await
+        .unwrap();
+    assert!(ast.output.starts_with("a/src/lib.rs:1-1"), "{}", ast.output);
+}
+
+#[tokio::test]
+async fn zero_max_files_and_max_regions_clamp_to_at_least_one() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(temp.path().join("src")).unwrap();
+    fs::write(temp.path().join("src/demo.rs"), "pub fn korean_clamp_target() {}\n").unwrap();
+
+    for search in [
+        json!({"query": "korean_clamp_target", "max_regions": 0}),
+        json!({"mode": "find", "query": "demo", "max_files": 0}),
+        json!({"mode": "locate", "query": "korean clamp target", "max_files": 0}),
+    ] {
+        let output = AgentGrepTool::new()
+            .execute(search.clone(), test_ctx(temp.path()))
+            .await
+            .unwrap_or_else(|error| panic!("{search}: {error}"))
+            .output;
+        assert!(output.contains("src/demo.rs"), "{search}: {output}");
+    }
+}
+
+#[tokio::test]
+async fn ast_edit_handles_korean_paths_and_rejects_duplicate_paths_and_fifos() {
+    let temp = tempfile::tempdir().unwrap();
+    let kr_file = temp.path().join("한글모듈.rs");
+    fs::write(&kr_file, "fn 인사() { let msg = old_call(\"안녕\"); }\n").unwrap();
+
+    // Duplicate spellings of the same file must be rejected before mutating disk.
+    let dup = super::super::ast_tools::AstEditTool::new()
+        .execute(
+            json!({
+                "ops": [{"pattern": "old_call($A)", "rewrite": "new_call($A)"}],
+                "paths": ["한글모듈.rs", "./한글모듈.rs"],
+                "expected_replacements": 2
+            }),
+            test_ctx(temp.path()),
+        )
+        .await
+        .expect_err("duplicate paths must fail");
+    assert!(dup.to_string().contains("Duplicate path"), "{dup}");
+    assert!(fs::read_to_string(&kr_file).unwrap().contains("old_call"));
+
+    // Clean Korean rewrite works when path is listed once.
+    let edited = super::super::ast_tools::AstEditTool::new()
+        .execute(
+            json!({
+                "ops": [{"pattern": "old_call($A)", "rewrite": "new_call($A)"}],
+                "paths": ["한글모듈.rs"],
+                "expected_replacements": 1
+            }),
+            test_ctx(temp.path()),
+        )
+        .await
+        .expect("korean ast_edit");
+    assert!(edited.output.contains("1 replacement"), "{}", edited.output);
+    assert_eq!(
+        fs::read_to_string(&kr_file).unwrap(),
+        "fn 인사() { let msg = new_call(\"안녕\"); }\n"
+    );
+
+    // FIFO must be rejected immediately without blocking.
+    let fifo = temp.path().join("trap.rs");
+    if std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .is_ok_and(|s| s.success() && fifo.exists())
+    {
+        let err = super::super::ast_tools::AstEditTool::new()
+            .execute(
+                json!({
+                    "ops": [{"pattern": "old_call($A)", "rewrite": "new_call($A)"}],
+                    "paths": ["trap.rs"]
+                }),
+                test_ctx(temp.path()),
+            )
+            .await
+            .expect_err("FIFO must be refused");
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("not a regular file"),
+            "{err}"
+        );
+
+        // ast_grep must also refuse FIFOs instead of silently reporting 0 files scanned.
+        let grep_err = super::super::ast_tools::AstGrepTool::new()
+            .execute(
+                json!({
+                    "pattern": "new_call($A)",
+                    "path": "trap.rs"
+                }),
+                test_ctx(temp.path()),
+            )
+            .await
+            .expect_err("ast_grep FIFO must be refused");
+        assert!(
+            grep_err.to_string().to_ascii_lowercase().contains("not a regular file")
+                || grep_err.to_string().to_ascii_lowercase().contains("named pipe"),
+            "{grep_err}"
+        );
+    }
+
+    // ast_grep deduplicates aliased Korean paths and reports 0 scanned for unsupported single files.
+    let dedup = super::super::ast_tools::AstGrepTool::new()
+        .execute(
+            json!({
+                "pattern": "new_call($A)",
+                "paths": ["한글모듈.rs", "./한글모듈.rs"]
+            }),
+            test_ctx(temp.path()),
+        )
+        .await
+        .expect("ast_grep dedup");
+    assert_eq!(dedup.output.lines().count(), 1, "{}", dedup.output);
+
+    let txt = temp.path().join("메모.txt");
+    fs::write(&txt, "new_call(\"안녕\")\n").unwrap();
+    let unsupported = super::super::ast_tools::AstGrepTool::new()
+        .execute(
+            json!({
+                "pattern": "new_call($A)",
+                "path": "메모.txt"
+            }),
+            test_ctx(temp.path()),
+        )
+        .await
+        .expect("ast_grep unsupported");
+    assert!(unsupported.output.contains("(0 file(s)"), "{}", unsupported.output);
+}

@@ -22,6 +22,8 @@
 
 - `before`/`after` (up to 20) show context lines; `paths_only: true` lists files only.
 - Inside a git repository it honors `.gitignore`; outside one it walks everything, including `node_modules`. Pass `path` and `glob` to narrow it.
+- `type` takes a type name of ripgrep (`python`, `yaml`, `make`), an extension (`tsx`), or several with commas.
+- UTF-16 files with a byte order mark are searched too.
 - `path` or `file` with one file searches that file alone, even an ignored one. A `glob` follows ripgrep's `-g`: `*.log` also finds ignored logs, and `!dist/` leaves out the folder.
 - Paths in the result use `/` on every system.
 - Each output line is capped at 240 bytes (`[line cut]` marks a cut line); the whole result is capped at 48 KiB, with the rest in an `artifact://` address.
@@ -47,13 +49,19 @@ Once a server runs, it also checks every file the model changes below its root. 
 
 ## `web_search`
 
-- Engines: `duckduckgo`, `bing`, `searxng`, `custom` (`[websearch] custom`, an HTTP JSON endpoint). With no `engine` the configured order is tried.
+- Engines: `duckduckgo`, `bing`, `searxng`, `custom` (`[websearch] custom`, an HTTP JSON endpoint). With no `engine` the configured order is tried. Each gets 30 seconds.
 - `num_results` defaults to 8, at most 20. `bing_market` (or `HORON_AGENT_BING_MARKET`) picks the Bing market.
-- A zero-result answer names the engines tried; try another engine before concluding nothing exists.
+- An answer without results names the engines tried and what went wrong; try another engine before concluding nothing exists. Results that come from a fallback engine say so.
+- Titles are cut at 200 characters and snippets at 600. Read the page itself with `webfetch`.
 
 ## `webfetch`
 
 Downloads up to 5 MB and returns at most 40,000 bytes of text, with the full body in an `artifact://` address. Loopback and private addresses are refused.
+
+- `format`: `markdown` (default) keeps headings, lists, tables, code blocks and links, `text` drops the marks, `html` is the page as sent. Menus, side notes and form controls are left out of the first two.
+- JSON and other text comes back unchanged. Pages in other encodings, such as EUC-KR, are converted.
+- A picture, PDF or other binary file is refused: save it with `bash` and open it with `read`.
+- Scripts don't run. A page that is drawn by one needs `browser`.
 
 ## `browser`
 
@@ -63,7 +71,7 @@ Opens pages in a real browser and shows them as text: Chrome, Chromium, Edge or 
 | --- | --- |
 | `open` (`url`, `size` such as `390x844`, `visible`) | A web address, `localhost:3000` or `file:///path`. The answer is the page's text, with a mark such as `[e12]` on everything that can be used |
 | `click`, `type` (`text`, `submit`, `keep`), `press` (`key`), `select` (`text`), `scroll` (`to`) | Act on `target`, a mark or a CSS selector. The answer shows only the lines that changed |
-| `look` (`target`) | The page again, or one part of it |
+| `look` (`target`) | The page again, or one part of it. A text over 600 characters is cut in the page and whole in its part |
 | `wait` (`text` or `target`, `gone`) | Until something is there, or no longer is |
 | `evaluate` (`script`) | JavaScript in the page; the last value is the answer |
 | `screenshot` (`target`, `full_page`) | A picture, for layout and colours |
@@ -72,11 +80,17 @@ Opens pages in a real browser and shows them as text: Chrome, Chromium, Edge or 
 
 - Clicks and keys are real input events. A click on something that is covered, disabled or hidden says so instead of doing nothing.
 - An action waits until the page has been still for a moment, at most `timeout_secs` (default 15, up to 120). Errors of the page are shown with the action that caused them.
+- A file that an address or a click would download is named and not saved.
+- A page whose scripts never end answers nothing; `open` puts a new page in its place.
 - `visible: true` opens a window, so that you can sign in or take part; the session goes on in it.
 - `confirm` and `prompt` dialogs are dismissed unless `accept_dialogs` is set.
 - Everything except `look`, `wait`, `screenshot` and `messages` asks for approval like `bash`. With `[sandbox]` on the tool is refused, because a browser cannot be confined to the workspace.
 - The browser ends with the session, and after the idle window of `[server] idle_hibernation_secs`.
 - `[browser] path` or `HORON_AGENT_BROWSER` names another program of the Chromium family; `[browser] enabled = false` removes the tool.
+
+## `conversation_search`
+
+Finds the messages of this conversation that hold the `query` as it is written, in their order. When none does, it finds those that hold most of its words, best first, and says so. Compacted messages are included.
 
 ## `session_search`
 

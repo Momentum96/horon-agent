@@ -7,22 +7,22 @@
 | Mode | Asks before |
 | --- | --- |
 | `yolo` (default), `off` | Nothing ordinary; the independent guards below still apply |
-| `write` | Running a process (including `eval`, `debug` and `browser`), accessing the network, or writing or appending to a named file. A write effect alone with no path, such as `todo`, does not prompt. |
-| `all` | Every call that is not read-only |
+| `write` | Running a process (including `eval`, `debug`, `browser`, a `monitor` command, and `mcp` `connect` or `reload`), accessing the network, or writing or appending to a named file. A write effect alone with no path, such as `todo`, does not prompt. |
+| `all`, or a name this version does not know | Every call that is not read-only |
 
-In the terminal client a parked call shows a prompt: `y` once, `a` always (for calls like it), `n` deny. `[tools] bash_patterns` rules are checked before the mode; the first match wins. Scoped workspace-tool, file and folder approval grants persist for `[tools] approval_grant_ttl_days` (default `7`) and can be managed with `horon approvals grants list` and `horon approvals grants revoke`. `[tools] restricted_paths` and `[tools] dual_confirm_classes` add explicit protected paths and dual-confirmation classes. An unattended session that stops for approval is answered with `horon approvals resolve` ([sessions.md](sessions.md)).
+In the terminal client a parked call shows a prompt: `y` once, `a` always (for calls like it), `n` deny. `[tools] bash_patterns` rules are checked before the mode; the first match wins. They judge the command of `bash`, of a `monitor` and of an ad hoc `mcp` `connect` alike. Scoped workspace-tool, file and folder approval grants persist for `[tools] approval_grant_ttl_days` (default `7`) and can be managed with `horon approvals grants list` and `horon approvals grants revoke`. `[tools] restricted_paths` and `[tools] dual_confirm_classes` add explicit protected paths (globs such as `"**/.env"` or `"~/.ssh/**"`) and dual-confirmation classes. An unattended session that stops for approval is answered with `horon approvals resolve` ([sessions.md](sessions.md)). The answer releases that one call, or keeps refusing it, the next time the session asks for it: nothing runs by itself, so continue the run with `horon --resume <id> run "<message>"`.
 
 An administrator can fix the mode and the sandbox for a whole machine ([configuration.md](configuration.md#settings-an-administrator-fixes)).
 
 ## Plan mode
 
-`alt+m` or `/plan on` makes the session read-only while it drafts a plan. Only read-only calls run; writes, shells and network effects are refused with `plan_mode`. Once the plan is approved, effects are allowed again.
+With `[tools] plan_mode = true` (off by default), `alt+m` or `/plan on` makes the session read-only while it drafts a plan. Only read-only calls run, web searches and fetches among them; writes and process launches are refused with `plan_mode`. Once the plan is approved, effects are allowed again.
 
 ## Guards that always apply
 
 | Guard | What it refuses |
 | --- | --- |
-| Destructive-command gate (`bash`) | Commands with a broad blast radius ask for a reasoned confirmation that a blind retry cannot satisfy; `/`, `$HOME`, credential stores and device nodes are never deleted. Every command in a chain is checked, including one after `&` or behind `VAR=value`. A variable the command sets once, unconditionally, to a literal path (`D=$HORON_AGENT_SCRATCH_DIR/run; rm -rf "$D"`) is judged by that path; any other variable target still asks |
+| Destructive-command gate (`bash`) | Commands with a broad blast radius ask for a reasoned confirmation that a blind retry cannot satisfy; `/`, `$HOME`, credential stores and device nodes are never deleted. Every command in a chain is checked, including one after `&` or behind `VAR=value`. A variable the command sets once, unconditionally, to a literal path (`D=$HORON_AGENT_SCRATCH_DIR/run; rm -rf "$D"`) is judged by that path, a `for` variable by each literal word of its list, and a path from a plain `mktemp` as a temporary file; any other variable target still asks |
 | Protected delete paths | `apply_patch`, `edit` with `delete: true` and other deletes of protected paths |
 | Workspace containment (hosted only) | In a hosted process, file writes outside the workspace and `--add-dir` roots, including through `..` or symlinks; a process serving its own operator writes outside the workspace |
 | Generated files | Writes to files marked generated (`[tools] block_auto_generated`) |
@@ -59,8 +59,9 @@ Use `ask` only when the choice cannot be made from the repository, the conversat
 
 ## Secrets
 
-- Transcripts and exports redact recognizable credentials.
-- `[tools] secrets_mode`: `off` (default) sends text unchanged; `obfuscate` replaces detected credentials with stable placeholders `«SECRET:<label>:<base>»` toward the provider and restores them for tools; `block` refuses calls that would send a credential outward.
+- A session is stored as it was said: a credential in a message, a tool call or a command's output stays readable in `<home>/sessions/<id>/events.jsonl` (file mode `0600`). `secrets_mode = "obfuscate"` or `"block"` masks tool results before they are stored; `horon session delete <id> --yes` removes the session.
+- `horon export` (Markdown, `--html`, `--json`) redacts recognizable credentials. `horon session export` copies the original events unredacted, so treat its folder like the session itself.
+- `[tools] secrets_mode`: `off` (default) sends text unchanged; `obfuscate` replaces detected credentials with stable placeholders `«SECRET:<label>:<base>»` toward the provider and restores them for tools; `block`, or a name this version does not know, refuses calls that would send a credential outward.
 - Never write keys into memory or skills.
 
 ## Workspace trust

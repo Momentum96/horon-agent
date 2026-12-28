@@ -24,6 +24,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
+use crate::theme::depth::{self, ColorDepth};
 use crate::theme::{Symbols, Theme};
 
 /// Columns of image inside one thumbnail card, the inside of omp's 12×4 card.
@@ -45,6 +46,8 @@ const PASTE_MAX_CHARS: usize = 1000;
 const MAX_SIDE: u32 = 2000;
 /// The largest encoded image sent as it was pasted; a larger one is re-encoded.
 const MAX_BYTES: usize = 3_500_000;
+/// Largest raw image file read from disk before decoding (50 MiB).
+const MAX_IMAGE_FILE_BYTES: u64 = 50 * 1024 * 1024;
 /// Extensions a pasted path is read as an image for.
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg"];
 
@@ -169,7 +172,14 @@ fn scaled_side(side: u32, fit: f64, cap: u32) -> u32 {
 
 /// The band a frame drew, with what it was drawn from: the anchors in order,
 /// the width, the glyph preset and the theme the chips are coloured by.
-type DrawnBand = (Vec<char>, u16, Symbols, Box<Theme>, Vec<Line<'static>>);
+type DrawnBand = (
+    Vec<char>,
+    u16,
+    Symbols,
+    horon_agent_tool_types::Language,
+    Box<Theme>,
+    Vec<Line<'static>>,
+);
 
 #[derive(Debug, Default)]
 struct RenderCache {
@@ -362,14 +372,17 @@ impl Attachments {
         width: u16,
         symbols: Symbols,
         theme: &Theme,
+        language: horon_agent_tool_types::Language,
     ) -> Vec<Line<'static>> {
         if self.band_rows(numbers, width) == 0 {
             return Vec::new();
         }
-        if let Some((order, cached_width, cached_symbols, cached_theme, lines)) = self.cache.band.borrow().as_ref()
+        if let Some((order, cached_width, cached_symbols, cached_lang, cached_theme, lines)) =
+            self.cache.band.borrow().as_ref()
             && order.as_slice() == numbers.order()
             && *cached_width == width
             && *cached_symbols == symbols
+            && *cached_lang == language
             && **cached_theme == *theme
         {
             return lines.clone();
@@ -381,7 +394,7 @@ impl Attachments {
             if drawn == fits {
                 break;
             }
-            let Some(card) = self.card(numbers, *anchor, &symbols, theme) else {
+            let Some(card) = self.card(numbers, *anchor, &symbols, theme, language) else {
                 continue;
             };
             for (row, spans) in rows[1..].iter_mut().zip(card) {
@@ -397,6 +410,7 @@ impl Attachments {
             numbers.order().to_vec(),
             width,
             symbols,
+            language,
             Box::new(theme.clone()),
             built.clone(),
         ));
@@ -410,6 +424,7 @@ impl Attachments {
         anchor: char,
         symbols: &Symbols,
         theme: &Theme,
+        language: horon_agent_tool_types::Language,
     ) -> Option<Vec<Vec<Span<'static>>>> {
         let (kind, number) = numbers.number(anchor)?;
         let (_, id) = crate::anchor::decode(anchor)?;
@@ -419,11 +434,14 @@ impl Attachments {
         let (interior, caption) = match kind {
             crate::anchor::Kind::Image => {
                 let image = self.store.get(&id)?;
-                (picture_rows(image), format!("{}x{}", image.width, image.height))
+                (
+                    picture_rows(image, theme.depth),
+                    format!("{}x{}", image.width, image.height),
+                )
             }
             crate::anchor::Kind::Text => {
                 let pasted = self.texts.get(&id)?;
-                (text_rows(pasted), text_caption(pasted))
+                (text_rows(pasted), text_caption(pasted, language))
             }
         };
         let mut rows = Vec::with_capacity(THUMB_ROWS as usize + 2);
@@ -459,8 +477,8 @@ enum Resolved<'a> {
 }
 
 /// The picture of an image card: `THUMB_ROWS` rows of `THUMB_COLS` cells, two
-/// pixels a cell, centred.
-fn picture_rows(image: &Image) -> Vec<Vec<Span<'static>>> {
+/// pixels a cell, centred, adapted to the terminal's active colour depth.
+fn picture_rows(image: &Image, color_depth: ColorDepth) -> Vec<Vec<Span<'static>>> {
     let left = (THUMB_COLS - image.cols) / 2;
     let top = (THUMB_ROWS * 2 - image.pixel_rows) / 4;
     (0..THUMB_ROWS)
@@ -471,6 +489,11 @@ fn picture_rows(image: &Image) -> Vec<Vec<Span<'static>>> {
                     let y = (row.wrapping_sub(top)).wrapping_mul(2);
                     let upper = image.pixel(x, y);
                     let lower = image.pixel(x, y.wrapping_add(1));
+                    if color_depth == ColorDepth::None {
+                        return monochrome_cell(upper, lower);
+                    }
+                    let upper = upper.map(|color| adapt_pixel(color, color_depth));
+                    let lower = lower.map(|color| adapt_pixel(color, color_depth));
                     match (upper, lower) {
                         (Some(upper), Some(lower)) => Span::styled("▀", Style::default().fg(upper).bg(lower)),
                         (Some(upper), None) => Span::styled("▀", Style::default().fg(upper)),
@@ -481,6 +504,36 @@ fn picture_rows(image: &Image) -> Vec<Vec<Span<'static>>> {
                 .collect()
         })
         .collect()
+}
+
+/// Bring one RGB thumbnail pixel down to `color_depth` so `256` and `16`
+/// modes never emit 24-bit colour escapes.
+fn adapt_pixel(color: Color, color_depth: ColorDepth) -> Color {
+    match color_depth {
+        ColorDepth::TrueColor => color,
+        ColorDepth::Ansi256 => depth::nearest_256(color),
+        ColorDepth::Ansi16 => depth::nearest_16(color),
+        ColorDepth::None => Color::Reset,
+    }
+}
+
+/// Plain-ASCII luminance cell used when colour output is disabled (`none` /
+/// `NO_COLOR` / `TERM=dumb`), emitting zero colour attributes.
+fn monochrome_cell(upper: Option<Color>, lower: Option<Color>) -> Span<'static> {
+    const RAMP: [&str; 10] = [" ", ".", ":", "-", "=", "+", "*", "#", "%", "@"];
+    let luma = |color: Color| -> u32 {
+        match color {
+            Color::Rgb(r, g, b) => (u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114) / 1000,
+            _ => 0,
+        }
+    };
+    let average = match (upper, lower) {
+        (Some(u), Some(l)) => (luma(u) + luma(l)) / 2,
+        (Some(c), None) | (None, Some(c)) => luma(c),
+        (None, None) => return Span::raw(" "),
+    };
+    let index = ((average * (RAMP.len() as u32 - 1) + 127) / 255) as usize;
+    Span::raw(RAMP[index.min(RAMP.len() - 1)])
 }
 
 /// The inside of a text card: the paste's first lines, dimmed, each cut or
@@ -499,12 +552,13 @@ fn text_rows(pasted: &str) -> Vec<Vec<Span<'static>>> {
 }
 
 /// A text card's caption: how many lines it has, or how long its one line is.
-fn text_caption(pasted: &str) -> String {
+fn text_caption(pasted: &str, language: horon_agent_tool_types::Language) -> String {
     let lines = pasted.split('\n').count();
     if lines > 1 {
-        format!("+{lines} lines")
+        crate::i18n::notice(language, crate::i18n::NoticeKey::PasteMoreLines).replace("{n}", &lines.to_string())
     } else {
-        format!("{} chars", pasted.chars().count())
+        crate::i18n::notice(language, crate::i18n::NoticeKey::PasteChars)
+            .replace("{n}", &pasted.chars().count().to_string())
     }
 }
 
@@ -578,17 +632,27 @@ fn path_segments(text: &str) -> Option<Vec<String>> {
     Some(segments)
 }
 
-/// The file one pasted path names: quotes, a `file://` scheme, `%20` and the
-/// backslashes a shell-escaped drop adds come off. Only a backslash before a
-/// character a shell would read specially is an escape; any other one is a
-/// Windows path separator and stays.
+/// The file one pasted path names: quotes, a `file://` (or `file://localhost`)
+/// scheme, percent-encoded UTF-8 bytes from file URIs, and the backslashes a
+/// shell-escaped drop adds come off. Only a backslash before a character a shell
+/// would read specially is an escape; any other one is a Windows path separator
+/// and stays.
 fn pasted_path(text: &str) -> PathBuf {
     let unquoted = text
         .strip_prefix('\'')
         .and_then(|inner| inner.strip_suffix('\''))
         .or_else(|| text.strip_prefix('"').and_then(|inner| inner.strip_suffix('"')))
         .unwrap_or(text);
-    let unquoted = unquoted.strip_prefix("file://").unwrap_or(unquoted);
+    if let Some(uri_rest) = unquoted.strip_prefix("file://") {
+        let uri_path = uri_rest
+            .strip_prefix("localhost")
+            .filter(|after| after.starts_with('/'))
+            .unwrap_or(uri_rest);
+        let path = percent_decode_utf8(uri_path);
+        // `file:///C:/…` names the drive after the slash that opens every path.
+        let has_drive = path.as_bytes().get(2) == Some(&b':') && std::path::MAIN_SEPARATOR == '\\';
+        return PathBuf::from(path.strip_prefix('/').filter(|_| has_drive).unwrap_or(&path));
+    }
     let mut path = String::with_capacity(unquoted.len());
     let mut characters = unquoted.chars().peekable();
     while let Some(character) = characters.next() {
@@ -605,6 +669,53 @@ fn pasted_path(text: &str) -> PathBuf {
     PathBuf::from(path.replace("%20", " "))
 }
 
+/// Decode valid `%XX` UTF-8 byte sequences in a `file://` URI path, leaving
+/// stray `%` or non-UTF-8 runs unchanged.
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut pending = Vec::new();
+    let mut i = 0;
+    let flush = |pending: &mut Vec<u8>, out: &mut String| {
+        if !pending.is_empty() {
+            match std::str::from_utf8(pending) {
+                Ok(text) => out.push_str(text),
+                Err(_) => {
+                    for &byte in pending.iter() {
+                        out.push_str(&format!("%{byte:02X}"));
+                    }
+                }
+            }
+            pending.clear();
+        }
+    };
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            pending.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        flush(&mut pending, &mut out);
+        let ch = input[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    flush(&mut pending, &mut out);
+    out
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// Whether `path` is an existing file with an image extension the client reads.
 fn is_image_file(path: &Path) -> bool {
     path.extension()
@@ -618,13 +729,14 @@ fn is_image_file(path: &Path) -> bool {
 fn rule(corners: [&'static str; 2], line: &str, label: &str, edge: Style) -> Vec<Span<'static>> {
     let [open, close] = corners;
     let inner = CARD_WIDTH - 2;
-    let label_cells = label.width() + 2;
+    let clipped = crate::input::clip_cells(label, (inner.saturating_sub(2)) as u16);
+    let label_cells = clipped.width() + 2;
     let fill = inner.saturating_sub(label_cells);
     let before = fill / 2;
     let after = fill - before;
     vec![
         Span::styled(format!("{open}{}", line.repeat(before)), edge),
-        Span::styled(format!(" {label} "), edge.add_modifier(Modifier::BOLD)),
+        Span::styled(format!(" {clipped} "), edge.add_modifier(Modifier::BOLD)),
         Span::styled(format!("{}{close}", line.repeat(after)), edge),
     ]
 }
@@ -633,8 +745,21 @@ fn rule(corners: [&'static str; 2], line: &str, label: &str, edge: Style) -> Vec
 /// is left out, so `\\server\share` and `C:\dir` keep every separator.
 const SHELL_ESCAPED: &str = " '\"()[]{}&;$!*?#~=%<>|`,";
 
-/// Read an image file for the draft.
+/// Read an image file for the draft, refusing non-regular files (such as FIFOs)
+/// and oversized files before loading bytes into memory.
 pub fn read_image_file(path: &Path) -> Result<Image, ImageError> {
+    let meta = std::fs::metadata(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("cannot read {}: not a regular file", path.display()).into());
+    }
+    if meta.len() > MAX_IMAGE_FILE_BYTES {
+        return Err(format!(
+            "cannot read {}: image file exceeds {} MiB limit",
+            path.display(),
+            MAX_IMAGE_FILE_BYTES / (1024 * 1024)
+        )
+        .into());
+    }
     let bytes = std::fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
     Image::from_bytes(bytes)
 }

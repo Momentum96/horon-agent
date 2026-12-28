@@ -2,6 +2,7 @@
 
 #[path = "provider_control_auth_env.rs"]
 mod provider_control_auth_env;
+use super::peers::Peers;
 use provider_control_auth_env::{activate_auth_profile, auth_change_saved_credentials};
 
 use crate::agent::Agent;
@@ -188,10 +189,12 @@ fn spawn_deferred_agent_mutation<F>(
     });
 }
 
+/// The provider and agent of the session a client is attached to.
+type AttachedSession<'a> = (&'a Arc<dyn Provider>, &'a Arc<Mutex<Agent>>);
+
 async fn auth_refresh_targets(
     provider_template: &Arc<dyn Provider>,
-    current_provider: &Arc<dyn Provider>,
-    current_agent: &Arc<Mutex<Agent>>,
+    current: Option<AttachedSession<'_>>,
     sessions: &SessionAgents,
 ) -> AuthRefreshTargets {
     fn push_unique(handles: &mut Vec<Arc<dyn Provider>>, provider: Arc<dyn Provider>) {
@@ -204,7 +207,9 @@ async fn auth_refresh_targets(
     let mut session_handles = Vec::new();
     let mut deferred_agents = Vec::new();
     push_unique(&mut handles, Arc::clone(provider_template));
-    push_unique(&mut handles, Arc::clone(current_provider));
+    if let Some((provider, _)) = current {
+        push_unique(&mut handles, Arc::clone(provider));
+    }
 
     let agents: Vec<Arc<Mutex<Agent>>> = {
         let sessions_guard = sessions.read().await;
@@ -214,7 +219,7 @@ async fn auth_refresh_targets(
     for agent in agents {
         // The requesting session's provider is already included explicitly,
         // even when that agent is busy and its lock cannot be inspected here.
-        if Arc::ptr_eq(&agent, current_agent) {
+        if current.is_some_and(|(_, current)| Arc::ptr_eq(&agent, current)) {
             continue;
         }
         let Ok(agent_guard) = agent.try_lock() else {
@@ -474,6 +479,7 @@ fn send_model_changed_result(
     fallback_model: String,
     agent: &Agent,
     client_event_tx: &mpsc::UnboundedSender<ServerEvent>,
+    peers: &Peers,
 ) {
     match result {
         Ok((updated, provider_name, resolved_credential, reasoning_effort)) => {
@@ -485,15 +491,17 @@ fn send_model_changed_result(
                     ("provider", provider_name.clone()),
                 ],
             );
-            let _ = client_event_tx.send(ServerEvent::ModelChanged {
+            let changed = |id| ServerEvent::ModelChanged {
                 id,
-                model: updated,
-                provider_name: Some(provider_name),
+                model: updated.clone(),
+                provider_name: Some(provider_name.clone()),
                 context_window: Some(agent.provider_context_window() as u64),
                 error: None,
                 resolved_credential,
-                reasoning_effort,
-            });
+                reasoning_effort: reasoning_effort.clone(),
+            };
+            let _ = client_event_tx.send(changed(id));
+            peers.tell(&changed(0));
         }
         Err(error) => {
             crate::logging::event_error(
@@ -517,7 +525,13 @@ fn send_model_changed_result(
     }
 }
 
-fn apply_set_model(id: u64, model: String, agent: &mut Agent, client_event_tx: &mpsc::UnboundedSender<ServerEvent>) {
+fn apply_set_model(
+    id: u64,
+    model: String,
+    agent: &mut Agent,
+    client_event_tx: &mpsc::UnboundedSender<ServerEvent>,
+    peers: &Peers,
+) {
     crate::logging::event_info(
         "server_set_model_request",
         vec![
@@ -546,13 +560,13 @@ fn apply_set_model(id: u64, model: String, agent: &mut Agent, client_event_tx: &
             )
         })
     };
-    send_model_changed_result(id, result, current, agent, client_event_tx);
+    send_model_changed_result(id, result, current, agent, client_event_tx, peers);
 }
 
 /// Apply a route the caller already validated and drop the provider session so
 /// the next turn resends its context on the new route.
 ///
-/// The server-side autonomous failover executor is the only caller, so the
+/// The server-side failover executor is the only caller, so the
 /// switch itself cannot drift from the eligibility rule that guards it.
 fn apply_validated_route(agent: &mut Agent, selection: &RouteSelection) -> anyhow::Result<()> {
     let result = agent.set_route_selection(selection);
@@ -570,7 +584,7 @@ fn apply_validated_route(agent: &mut Agent, selection: &RouteSelection) -> anyho
 /// (`openai-oauth@label:model`, `copilot:model`, ...) and accepted only when
 /// that selection renders back to exactly the same spec, so a stale or unknown
 /// route is refused instead of being applied approximately.
-fn autonomous_failover_selection(target_route: &str, agent: &Agent) -> Option<RouteSelection> {
+fn failover_selection(target_route: &str, agent: &Agent) -> Option<RouteSelection> {
     // The catalog names the specs that carry no prefix of their own
     // (`gemini-2.5-pro`, `model@Provider` for OpenRouter) and keeps the exact
     // runtime identity of every route it still lists.
@@ -605,26 +619,26 @@ fn autonomous_failover_selection(target_route: &str, agent: &Agent) -> Option<Ro
     (selection.routed_model_spec() == target_route).then_some(selection)
 }
 
-/// Apply a provider failover the server decided on its own (GAP-3).
+/// Move the session to the route a failover prompt names.
 ///
-/// An unattended run has no client to approve the interactive countdown, so the
-/// turn loop calls this when a provider error carries a [`ProviderFailoverPrompt`].
-/// `provider.autonomous_failover` gates this here as well as at the call site, so
-/// a disabled setting refuses the switch even if the caller forgets to check it.
-/// The prompt must name the exact pool-approved route; one without it predates
-/// route-carrying failover and still requires a human's consent, and an unknown
-/// or no-longer-eligible route is refused with `Err` rather than approximated.
-/// Every failure is an error (never a panic), so the caller falls back to its
-/// normal error path.
-///
-/// Source-account eligibility is not re-checked here: only
-/// `MultiProvider::cross_provider_pool_prompt` produces one of these prompts,
-/// and it already refuses a source account that is out of the auto-switch pool.
-pub(crate) async fn apply_autonomous_failover(
+/// `attended` says that a client watched the countdown pass. Without one the
+/// switch needs `provider.autonomous_failover`, and
+/// `provider.cross_provider_failover = "manual"` refuses it either way. Both are
+/// read here as well as at the call site, so a setting changed meanwhile, or a
+/// caller that forgot to look, still cannot send a prompt on. The prompt must
+/// name the exact route: one without it, or with a route this session cannot
+/// apply, is refused with `Err` rather than approximated, and the caller falls
+/// back to its normal error path.
+pub(crate) async fn apply_failover(
     prompt: &ProviderFailoverPrompt,
     agent: &mut Agent,
+    attended: bool,
 ) -> anyhow::Result<()> {
-    if !crate::config::Config::load().provider.autonomous_failover {
+    let config = crate::config::Config::load();
+    if config.provider.cross_provider_failover == crate::config::CrossProviderFailoverMode::Manual {
+        anyhow::bail!("Provider failover is off: provider.cross_provider_failover is manual.");
+    }
+    if !attended && !config.provider.autonomous_failover {
         anyhow::bail!("Autonomous failover is disabled; enable provider.autonomous_failover for unattended runs.");
     }
 
@@ -639,18 +653,26 @@ pub(crate) async fn apply_autonomous_failover(
         );
     };
 
-    let Some(selection) = autonomous_failover_selection(target_route, agent) else {
-        anyhow::bail!("Autonomous failover target '{target_route}' is not a route this session can apply.");
-    };
-
     let previous_model = agent.provider_model();
-    apply_validated_route(agent, &selection)?;
+    if config.providers.contains_key(&prompt.to_provider) {
+        // A `[providers.<name>]` target takes the path `/model <name>:<model>`
+        // takes, so the session records it the same way and resumes on it.
+        crate::config::Managed::current().model(target_route, None)?;
+        agent.set_model(target_route)?;
+        agent.reset_provider_session();
+    } else {
+        let Some(selection) = failover_selection(target_route, agent) else {
+            anyhow::bail!("Failover target '{target_route}' is not a route this session can apply.");
+        };
+        apply_validated_route(agent, &selection)?;
+    }
     crate::logging::event_info(
-        "server_autonomous_failover_applied",
+        "server_failover_applied",
         vec![
             ("target_route", target_route.to_string()),
             ("from_model", previous_model),
             ("to_model", agent.provider_model()),
+            ("attended", attended.to_string()),
             ("provider_session", "reset".to_string()),
         ],
     );
@@ -662,9 +684,10 @@ pub(super) async fn handle_set_model(
     model: String,
     agent: &Arc<Mutex<Agent>>,
     client_event_tx: &mpsc::UnboundedSender<ServerEvent>,
+    peers: Peers,
 ) {
     if let Ok(mut agent_guard) = agent.try_lock() {
-        apply_set_model(id, model, &mut agent_guard, client_event_tx);
+        apply_set_model(id, model, &mut agent_guard, client_event_tx, &peers);
     } else {
         spawn_deferred_agent_mutation(
             "set_model",
@@ -672,7 +695,7 @@ pub(super) async fn handle_set_model(
             Arc::clone(agent),
             client_event_tx.clone(),
             move |agent_guard, client_event_tx| {
-                apply_set_model(id, model, agent_guard, client_event_tx);
+                apply_set_model(id, model, agent_guard, client_event_tx, &peers);
             },
         );
     }
@@ -695,21 +718,31 @@ pub(super) async fn handle_set_reasoning_effort(
     effort: String,
     agent: &Arc<Mutex<Agent>>,
     client_event_tx: &mpsc::UnboundedSender<ServerEvent>,
+    peers: Peers,
 ) {
     let result = if let Ok(mut agent_guard) = agent.try_lock() {
         choose_reasoning_effort(&mut agent_guard, &effort)
     } else {
-        spawn_deferred_reasoning_effort_change(id, effort, Arc::clone(agent), client_event_tx.clone());
+        spawn_deferred_reasoning_effort_change(id, effort, Arc::clone(agent), client_event_tx.clone(), peers);
         return;
     };
 
-    send_reasoning_effort_result(id, result, client_event_tx);
+    send_reasoning_effort_result(id, result, client_event_tx, &peers);
 }
 
 /// A client's choice of effort, which the administrator may have fixed.
 fn choose_reasoning_effort(agent: &mut Agent, effort: &str) -> anyhow::Result<Option<String>> {
     let profile = crate::judge::active_profile_name();
     crate::config::Managed::current().effort(effort, profile.as_deref())?;
+    // An unknown name would go out with every request of the session. The ladder
+    // is the widest one, since a client offers its rungs on every wire.
+    let ladder = horon_agent_provider_core::OPENAI_SELECTABLE_EFFORTS;
+    let wanted = effort.trim();
+    anyhow::ensure!(
+        wanted.is_empty() || ladder.contains(&wanted),
+        "unknown reasoning effort {wanted:?}; use {}",
+        ladder.join(", ")
+    );
     agent.set_reasoning_effort(effort)
 }
 
@@ -717,14 +750,17 @@ fn send_reasoning_effort_result(
     id: u64,
     result: anyhow::Result<Option<String>>,
     client_event_tx: &mpsc::UnboundedSender<ServerEvent>,
+    peers: &Peers,
 ) {
     match result {
         Ok(effort) => {
-            let _ = client_event_tx.send(ServerEvent::ReasoningEffortChanged {
+            let changed = |id| ServerEvent::ReasoningEffortChanged {
                 id,
-                effort,
+                effort: effort.clone(),
                 error: None,
-            });
+            };
+            let _ = client_event_tx.send(changed(id));
+            peers.tell(&changed(0));
         }
         Err(e) => {
             let _ = client_event_tx.send(ServerEvent::ReasoningEffortChanged {
@@ -741,6 +777,7 @@ fn spawn_deferred_reasoning_effort_change(
     effort: String,
     agent: Arc<Mutex<Agent>>,
     client_event_tx: mpsc::UnboundedSender<ServerEvent>,
+    peers: Peers,
 ) {
     let queued_at = log_provider_control_deferred("set_reasoning_effort", id);
     tokio::spawn(async move {
@@ -753,7 +790,7 @@ fn spawn_deferred_reasoning_effort_change(
             effort,
             result.is_ok()
         ));
-        send_reasoning_effort_result(id, result, &client_event_tx);
+        send_reasoning_effort_result(id, result, &client_event_tx, &peers);
         log_provider_control_completed("set_reasoning_effort", id, queued_at);
     });
 }
@@ -805,7 +842,7 @@ pub(super) async fn handle_notify_auth_changed(
         "",
         Some("Auth: refreshing providers..."),
     )));
-    let targets = auth_refresh_targets(provider_template, provider, agent, sessions).await;
+    let targets = auth_refresh_targets(provider_template, Some((provider, agent)), sessions).await;
     let client_event_tx_clone = client_event_tx.clone();
     let agent_clone = agent.clone();
     tokio::spawn(async move {
@@ -976,6 +1013,36 @@ pub(super) async fn handle_notify_auth_changed(
         finish_auth_refresh(&session_id, auth_refresh_generation);
     });
     let _ = client_event_tx.send(ServerEvent::Done { id });
+}
+
+/// A credential change reported by a client that is attached to no session.
+/// Every live session picks the credential up and keeps its provider and model.
+pub(super) async fn handle_notify_auth_changed_unattached(
+    id: u64,
+    provider_hint: Option<String>,
+    auth: Option<AuthChanged>,
+    provider_template: &Arc<dyn Provider>,
+    sessions: &SessionAgents,
+    client_event_tx: &mpsc::UnboundedSender<ServerEvent>,
+) {
+    crate::auth::AuthStatus::invalidate_cache();
+    let saved_credentials_changed = auth_change_saved_credentials(auth.as_ref());
+    if let Some(provider_id) = auth_provider_id(provider_hint, auth) {
+        activate_auth_profile(&provider_id, saved_credentials_changed);
+        crate::provider::clear_provider_unavailable_for_account(&provider_id);
+    }
+    let targets = auth_refresh_targets(provider_template, None, sessions).await;
+    for provider in targets.providers {
+        provider.on_auth_changed();
+    }
+    for provider in targets.session_providers {
+        provider.on_auth_changed_preserve_current_provider();
+    }
+    spawn_deferred_auth_refreshes(targets.deferred_agents);
+    crate::bus::Bus::global().publish_models_updated();
+    if client_event_tx.send(ServerEvent::Done { id }).is_err() {
+        crate::logging::info("The client that reported a credential change is gone");
+    }
 }
 
 #[cfg(test)]

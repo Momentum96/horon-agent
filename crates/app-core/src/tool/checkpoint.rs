@@ -155,6 +155,17 @@ impl Default for CheckpointTool {
     }
 }
 
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckpointInput {
+    #[serde(default)]
+    #[allow(dead_code)]
+    intent: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    accept_large_output: Option<bool>,
+}
+
 #[async_trait]
 impl Tool for CheckpointTool {
     fn name(&self) -> &str {
@@ -177,7 +188,8 @@ impl Tool for CheckpointTool {
         })
     }
 
-    async fn execute(&self, _input: Value, ctx: ToolContext) -> Result<ToolOutput> {
+    async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolOutput> {
+        let _: CheckpointInput = serde_json::from_value(input)?;
         if let Some(pending) = pending_request(&ctx.session_id) {
             let what = match pending {
                 Pending::Checkpoint => "a checkpoint",
@@ -220,12 +232,19 @@ impl Default for RewindTool {
 }
 
 #[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RewindInput {
     #[serde(default)]
     report: String,
     /// Check the rewind and say what it would fold, without queuing it.
     #[serde(default, deserialize_with = "super::serde_coerce::bool_from_string_or_bool")]
     dry_run: bool,
+    #[serde(default)]
+    #[allow(dead_code)]
+    intent: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    accept_large_output: Option<bool>,
 }
 
 #[async_trait]
@@ -269,11 +288,19 @@ impl Tool for RewindTool {
                  stays in context."
             );
         }
-        if let Some(Pending::Checkpoint) = pending_request(&ctx.session_id) {
-            anyhow::bail!(
-                "This turn queued a checkpoint that is not recorded yet. Nothing after it exists to \
-                 rewind away, so call `rewind` in a later turn."
-            );
+        if !params.dry_run
+            && let Some(pending) = pending_request(&ctx.session_id)
+        {
+            match pending {
+                Pending::Checkpoint => anyhow::bail!(
+                    "This turn queued a checkpoint that is not recorded yet. Nothing after it exists to \
+                     rewind away, so call `rewind` in a later turn."
+                ),
+                Pending::Rewind { .. } => anyhow::bail!(
+                    "This turn already queued a rewind. Only one checkpoint or rewind applies per turn, \
+                     and the current one is applied when the turn ends."
+                ),
+            }
         }
         let session = Session::load(&ctx.session_id).map_err(|error| {
             anyhow::anyhow!("No readable stored history for this session yet, so no checkpoint is active: {error}")

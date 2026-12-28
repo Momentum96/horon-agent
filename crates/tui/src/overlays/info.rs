@@ -44,6 +44,7 @@ struct WrappedCache {
     width: u16,
     muted: ratatui::style::Color,
     text: ratatui::style::Color,
+    ascii: bool,
     rows: Vec<Line<'static>>,
 }
 
@@ -109,7 +110,7 @@ impl InfoOverlay {
                     Some(text) => {
                         self.selection = None;
                         Outcome::Copy {
-                            label: "the selection",
+                            label: crate::i18n::screen(self.lang, crate::i18n::ScreenKey::CopyLabelSelection),
                             text,
                         }
                     }
@@ -118,7 +119,7 @@ impl InfoOverlay {
             }
             KeyCode::Char('c') => {
                 return Outcome::Copy {
-                    label: "the session report",
+                    label: crate::i18n::screen(self.lang, crate::i18n::ScreenKey::CopyLabelSessionReport),
                     text: self.text.clone(),
                 };
             }
@@ -203,21 +204,27 @@ impl InfoOverlay {
         self.rows.saturating_sub(self.height)
     }
 
-    /// Rebuild cached wrapped lines only when the width or theme colors change.
-    fn ensure_wrapped(&mut self, width: u16, theme: &Theme) {
+    /// Rebuild cached wrapped lines only when the width, theme colors, or ASCII symbol mode change.
+    fn ensure_wrapped(&mut self, width: u16, theme: &Theme, symbols: &crate::theme::Symbols) {
         let width = width.max(1);
+        let ascii = symbols.separator.is_ascii();
         if !self.cache.rows.is_empty()
             && self.cache.width == width
             && self.cache.muted == theme.core.muted
             && self.cache.text == theme.core.text
+            && self.cache.ascii == ascii
         {
             return;
+        }
+        if self.cache.width != width {
+            self.selection = None;
         }
         let muted = Style::default().fg(theme.core.muted);
         let text = Style::default().fg(theme.core.text);
         let wrap_width = usize::from(width);
+        let adapted = crate::look::adapt_chrome(&self.text, symbols);
         let mut rows = Vec::new();
-        for line in self.text.lines() {
+        for line in adapted.lines() {
             let styled = match line.split_once(": ") {
                 Some((key, value)) if !key.is_empty() && !key.contains("  ") => Line::from(vec![
                     Span::styled(format!("{key}: "), muted),
@@ -232,6 +239,7 @@ impl InfoOverlay {
             width,
             muted: theme.core.muted,
             text: theme.core.text,
+            ascii,
             rows,
         };
     }
@@ -261,11 +269,13 @@ pub fn draw(
         height: panel.height.saturating_sub(2),
     };
     if body.width < 4 || body.height < 1 {
+        overlay.geometry = Geometry::default();
+        overlay.selection = None;
         frame::draw(frame, panel, &overlay.title, "", theme, &symbols);
         return;
     }
 
-    overlay.ensure_wrapped(body.width, theme);
+    overlay.ensure_wrapped(body.width, theme, &symbols);
     overlay.rows = overlay.cache.rows.len();
     overlay.height = usize::from(body.height);
     overlay.top = overlay.top.min(overlay.limit());
@@ -355,5 +365,24 @@ mod tests {
         let mut overlay = InfoOverlay::new("Session", text);
         let rows = render(&mut overlay, 80, 10, SymbolPreset::Ascii);
         assert!(rows[9].starts_with("+- 1-8 of 30 | "), "{:?}", rows[9]);
+    }
+
+    #[test]
+    fn resizing_info_overlay_clears_stale_selection_and_tiny_pane_resets_geometry() {
+        let mut overlay = InfoOverlay::new("Session", "summary: 한글 긴 보고서 내용입니다 alpha beta gamma delta");
+        let _ = render(&mut overlay, 80, 10, SymbolPreset::Unicode);
+        overlay.press(2, 1);
+        overlay.drag(20, 1);
+        overlay.release();
+        assert!(overlay.selected_text().is_some());
+
+        // Changing width invalidates wrapped coordinates and must clear stale selection.
+        let _ = render(&mut overlay, 30, 10, SymbolPreset::Unicode);
+        assert!(overlay.selected_text().is_none());
+
+        // Shrinking below minimum body size must clear geometry so clicks do not hit stale coordinates.
+        let _ = render(&mut overlay, 6, 4, SymbolPreset::Unicode);
+        assert_eq!(overlay.geometry.width, 0);
+        assert_eq!(overlay.geometry.rows, 0);
     }
 }

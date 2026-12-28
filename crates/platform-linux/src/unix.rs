@@ -24,16 +24,65 @@ fn desired_nofile_soft_limit(current: u64, hard: u64, minimum: u64) -> Option<u6
 /// a signal. Only `ESRCH` means the process is gone; `EPERM` still proves it
 /// exists. A number no process can have, as a damaged pid file may hold, would
 /// ask about a whole group as a negative one, so it is answered here.
+///
+/// A process that ended and waits for its parent to collect it still answers the
+/// signal. It runs nothing and never will, so it counts as gone. A container
+/// whose first process collects nothing keeps such entries for good.
 pub(crate) fn is_process_running(pid: u32) -> bool {
     let Ok(pid) = i32::try_from(pid) else {
         return false;
     };
     let result = unsafe { libc::kill(pid, 0) };
     if result == 0 {
-        return true;
+        return !has_ended(pid);
     }
     let err = io::Error::last_os_error();
     !matches!(err.raw_os_error(), Some(code) if code == libc::ESRCH)
+}
+
+/// Whether the OS reports the process as ended and waiting to be reaped.
+///
+/// On Darwin, `kill(pid, 0)` still succeeds for an unreaped zombie while
+/// `proc_pidinfo(PROC_PIDTBSDINFO)` fails with `ESRCH` (another user's live
+/// process fails with `EPERM`, so it still counts as running).
+#[cfg(target_os = "macos")]
+fn has_ended(pid: i32) -> bool {
+    const SZOMB: u32 = 5; // <sys/proc.h>
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    let expected = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: `info` is writable for `expected` bytes, matching `PROC_PIDTBSDINFO`.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast::<libc::c_void>(),
+            expected,
+        )
+    };
+    if written <= 0 {
+        return io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+    }
+    if written < expected {
+        return false;
+    }
+    // SAFETY: `proc_pidinfo` reported that it wrote the full `proc_bsdinfo` struct.
+    let info = unsafe { info.assume_init() };
+    info.pbi_status == SZOMB
+}
+
+/// Whether `/proc` shows the process as ended and not yet collected. A system
+/// without `/proc` answers no.
+#[cfg(not(target_os = "macos"))]
+fn has_ended(pid: i32) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    // `pid (name) state …`, and the name may hold spaces and parentheses.
+    let mut fields = stat.rsplit_once(") ").map_or("", |(_, rest)| rest).split(' ');
+    // A first thread that ended before the others shows the same state, but the
+    // process runs on in them.
+    matches!(fields.next(), Some("Z" | "X")) && fields.nth(16).is_none_or(|threads| matches!(threads, "0" | "1"))
 }
 
 /// Send a signal to an entire detached process group/session led by `pid`.
@@ -60,14 +109,79 @@ pub(crate) fn signal_process(pid: u32, signal: i32) -> io::Result<()> {
     Err(io::Error::last_os_error())
 }
 
+#[cfg(target_os = "macos")]
+fn group_members_ended(group: i32) -> bool {
+    const PROC_PGRP_ONLY: u32 = 2; // <sys/proc_info.h>
+    let Ok(pgid) = u32::try_from(group) else {
+        return true;
+    };
+    let width = std::mem::size_of::<libc::pid_t>();
+    let mut capacity = 64usize;
+    loop {
+        let bytes = capacity * width;
+        let mut members = vec![0 as libc::pid_t; capacity];
+        // SAFETY: `members` holds `capacity` aligned `pid_t` values (`bytes` bytes).
+        let written = unsafe {
+            libc::proc_listpids(
+                PROC_PGRP_ONLY,
+                pgid,
+                members.as_mut_ptr().cast::<libc::c_void>(),
+                bytes as libc::c_int,
+            )
+        };
+        if written < 0 {
+            return false;
+        }
+        let written = written as usize;
+        if written < bytes || capacity >= 1 << 16 {
+            members.truncate(written / width);
+            return !members.into_iter().filter(|id| *id > 0).any(|id| !has_ended(id));
+        }
+        capacity *= 2;
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn group_members_ended(group: i32) -> bool {
+    // Linux also counts members that ended and wait to be collected.
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    !entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str().map(str::parse::<i32>))
+        .any(|member| member.is_ok_and(|id| unsafe { libc::getpgid(id) } == group && !has_ended(id)))
+}
+
+/// Whether nothing of the group led by `pid` runs any more. The leader is often
+/// a shell that ends at once while a child of it ignores the signal.
+fn group_has_ended(pid: u32) -> bool {
+    let Ok(group) = i32::try_from(pid) else {
+        return true;
+    };
+    if is_process_running(pid) {
+        return false;
+    }
+    if unsafe { libc::kill(-group, 0) } != 0 {
+        let err = io::Error::last_os_error().raw_os_error();
+        if err == Some(libc::ESRCH) {
+            return true;
+        }
+        if err != Some(libc::EPERM) {
+            return false;
+        }
+    }
+    group_members_ended(group)
+}
+
 /// Stop a process group gracefully: send SIGTERM to the group led by `pid`,
-/// wait up to `grace` for the leader to exit, then SIGKILL the group.
+/// wait up to `grace` for all of it to exit, then SIGKILL the group.
 ///
 /// `pid` must be a process-group leader (spawned with `setpgid`/`setsid`), which
 /// is how `bash` children are started. Returns whether the group is gone when
 /// this returns.
 pub(crate) fn terminate_process_group(pid: u32, grace: Duration) -> bool {
-    stop_until_gone(pid, grace, signal_detached_process_group)
+    stop_until_gone(pid, grace, signal_detached_process_group, group_has_ended)
 }
 
 /// Stop `pid` itself: SIGTERM, wait up to `grace`, then SIGKILL.
@@ -77,39 +191,42 @@ pub(crate) fn terminate_process_group(pid: u32, grace: Duration) -> bool {
 /// signal says so. This stops that one process and reaches no child, so it is
 /// the fallback for a caller that already learned the group is not there.
 pub(crate) fn terminate_process(pid: u32, grace: Duration) -> bool {
-    stop_until_gone(pid, grace, signal_process)
+    stop_until_gone(pid, grace, signal_process, |pid| !is_process_running(pid))
 }
 
 /// Send SIGTERM through `signal`, wait up to `grace`, then send SIGKILL. The
 /// group and single-process forms differ only in that call, so the escalation
 /// and the polling live here once.
-fn stop_until_gone(pid: u32, grace: Duration, signal: fn(u32, i32) -> io::Result<()>) -> bool {
-    if !is_process_running(pid) {
+fn stop_until_gone(pid: u32, grace: Duration, signal: fn(u32, i32) -> io::Result<()>, gone: fn(u32) -> bool) -> bool {
+    if gone(pid) {
         return true;
     }
     // Best effort: the poll below decides whether the target actually exits.
     drop(signal(pid, libc::SIGTERM));
-    let deadline = Instant::now() + grace;
+    let deadline = Instant::now().checked_add(grace);
     loop {
-        if !is_process_running(pid) {
+        if gone(pid) {
             return true;
         }
         let now = Instant::now();
-        if now >= deadline {
+        if deadline.is_some_and(|deadline| now >= deadline) {
             break;
         }
-        std::thread::sleep(Duration::from_millis(50).min(deadline - now));
+        let step = deadline.map_or(Duration::from_millis(50), |deadline| {
+            Duration::from_millis(50).min(deadline.saturating_duration_since(now))
+        });
+        std::thread::sleep(step);
     }
     drop(signal(pid, libc::SIGKILL));
     // SIGKILL is immediate for the kernel, but the process entry lingers
     // until it is reaped. Poll briefly instead of claiming success blindly.
     for _ in 0..50 {
-        if !is_process_running(pid) {
+        if gone(pid) {
             return true;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    !is_process_running(pid)
+    gone(pid)
 }
 
 /// Best-effort non-blocking reap for a child process owned by the current process.
@@ -967,175 +1084,5 @@ pub(crate) fn spawn_with_ready_pipe(cmd: &mut Command, ready_env_var: &str) -> i
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn desired_nofile_soft_limit_only_raises_when_possible() {
-        assert_eq!(desired_nofile_soft_limit(1024, 524_288, 8192), Some(8192));
-        assert_eq!(desired_nofile_soft_limit(8192, 524_288, 8192), None);
-        assert_eq!(desired_nofile_soft_limit(1024, 4096, 8192), Some(4096));
-    }
-
-    #[test]
-    fn spawn_detached_creates_new_session() {
-        let parent_sid = unsafe { libc::getsid(0) };
-        assert!(parent_sid > 0, "the test process should belong to a session");
-
-        // The child must outlive the check: `getsid(pid)` answers only while the
-        // process exists. `trap '' HUP` keeps this heredoc-free `sh` alive for the
-        // check without making it depend on the terminal it just left.
-        let mut cmd = std::process::Command::new("sh");
-        cmd.arg("-c")
-            .arg("trap '' HUP; sleep 5")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-
-        let mut child = spawn_detached(&mut cmd).expect("spawn detached child");
-
-        // `spawn_detached` calls `setsid()` in the pre-exec hook, so the child is
-        // its own session leader: its session id equals its pid, and never the
-        // parent's session.
-        let child_sid = Instant::now();
-        let mut observed = unsafe { libc::getsid(child.id() as libc::pid_t) };
-        while observed == -1 && child_sid.elapsed() < Duration::from_secs(1) {
-            std::thread::sleep(Duration::from_millis(5));
-            observed = unsafe { libc::getsid(child.id() as libc::pid_t) };
-        }
-        let _ = child.kill();
-        // The kill above makes the exit status deliberate; the spawn itself already
-        // succeeded, which is what this test asserts.
-        let _ = child.wait();
-
-        assert_eq!(
-            observed,
-            child.id() as i32,
-            "detached child should lead its own session"
-        );
-        assert_ne!(observed, parent_sid, "detached child should not share parent session");
-    }
-
-    #[test]
-    fn is_process_running_false_for_reaped_pid() {
-        // `wait()` reaps the child, so the pid no longer names any process and
-        // `kill(pid, 0)` answers ESRCH. The pid is not reused while the
-        // assertion runs, because nothing on this host allocates pids that fast.
-        let mut child = std::process::Command::new("sh")
-            .arg("-c")
-            .arg("exit 0")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("spawn a short-lived child");
-        let pid = child.id();
-        child.wait().expect("reap the child");
-
-        assert!(!is_process_running(pid), "a reaped pid must not be reported as running");
-    }
-
-    #[test]
-    fn a_pid_no_process_can_have_is_not_running() {
-        for pid in [u32::MAX, 1 << 31] {
-            assert!(!is_process_running(pid), "{pid} was reported as running");
-        }
-    }
-
-    #[test]
-    fn graceful_stop_reaches_a_live_process_group() {
-        // A child in its own session is the shape `request_graceful_stop` and
-        // `force_stop_process_group` address: the group id is the leader pid.
-        let mut cmd = std::process::Command::new("sh");
-        cmd.arg("-c")
-            .arg("trap '' TERM; sleep 30")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        let mut child = spawn_detached(&mut cmd).expect("spawn detached child");
-        let pid = child.id();
-
-        assert_eq!(
-            request_graceful_stop(pid).expect("SIGTERM reaches the group"),
-            StopRequest::Signaled
-        );
-        // The trap ignores SIGTERM, so the process is still there and the force
-        // path has something to end.
-        force_stop_process_group(pid).expect("SIGKILL reaches the group");
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while is_process_running(pid) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let _ = child.wait();
-        assert!(!is_process_running(pid), "a forced stop must leave no process behind");
-    }
-
-    #[test]
-    fn ready_pipe_reports_eof_when_the_child_dies_first() {
-        use std::io::Read as _;
-
-        let mut cmd = std::process::Command::new("sh");
-        cmd.arg("-c").arg("exit 3");
-        let mut spawned = spawn_with_ready_pipe(&mut cmd, "HORON_AGENT_TEST_READY_FD").expect("spawn with pipe");
-        assert!(spawned.ready.is_some(), "unix hands the child a descriptor");
-
-        let mut ready = spawned.ready.take().expect("read end");
-        let mut byte = [0u8; 1];
-        assert_eq!(
-            ready.read(&mut byte).expect("read readiness"),
-            0,
-            "child died without signalling"
-        );
-        let status = spawned.child.wait().expect("reap the child");
-        assert_eq!(status.code(), Some(3));
-    }
-
-    #[test]
-    fn cloexec_pipe_marks_both_ends_close_on_exec() {
-        let fds = cloexec_pipe().expect("create a close-on-exec pipe");
-        for fd in fds {
-            // Safety: the descriptor is open and owned by this call.
-            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-            assert!(flags >= 0, "descriptor {fd} should be open");
-            assert_eq!(
-                flags & libc::FD_CLOEXEC,
-                libc::FD_CLOEXEC,
-                "descriptor {fd} must be close-on-exec so a concurrent sibling spawn cannot inherit it"
-            );
-        }
-        // Safety: both descriptors belong to this test and are not used again.
-        unsafe {
-            libc::close(fds[0]);
-            libc::close(fds[1]);
-        }
-    }
-
-    #[test]
-    fn ready_pipe_delivers_the_child_signal() {
-        use std::io::Read as _;
-
-        // The child addresses the descriptor through `/dev/fd` rather than
-        // through `>&$FD`: `sh` here is `dash` on Debian and Ubuntu, whose
-        // `>&N` redirection is a syntax error for any number at or above ten,
-        // and the number `pipe` returns depends on how many descriptors this
-        // process happens to hold. Production's own consumer parses the number
-        // and wraps it, so the number is not part of the contract; sending the
-        // byte is.
-        let mut cmd = std::process::Command::new("sh");
-        cmd.arg("-c")
-            .arg("printf %s \"$HORON_AGENT_TEST_READY_FD\"; printf x > /dev/fd/$HORON_AGENT_TEST_READY_FD");
-        cmd.stdout(std::process::Stdio::piped());
-        let mut spawned = spawn_with_ready_pipe(&mut cmd, "HORON_AGENT_TEST_READY_FD").expect("spawn with pipe");
-
-        let mut ready = spawned.ready.take().expect("read end");
-        let mut byte = [0u8; 1];
-        assert_eq!(ready.read(&mut byte).expect("read readiness"), 1);
-        assert_eq!(&byte, b"x");
-
-        let output = spawned.child.wait_with_output().expect("read the child's report");
-        let reported = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let fd: libc::c_int = reported.parse().expect("the child should receive a descriptor number");
-        assert!(
-            fd > 2,
-            "the readiness descriptor must not be a standard stream, got {fd}"
-        );
-    }
-}
+#[path = "unix_tests.rs"]
+mod tests;

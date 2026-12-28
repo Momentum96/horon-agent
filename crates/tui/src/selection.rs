@@ -13,10 +13,10 @@
 //! the pane scrolls it and keeps extending the range, and the copy reads rows
 //! that have scrolled off screen as well as those on it.
 
-use ratatui::buffer::Buffer;
+use ratatui::buffer::{Buffer, CellWidth};
 use ratatui::style::Modifier;
 use ratatui::text::Line;
-use unicode_width::UnicodeWidthChar;
+use unicode_segmentation::UnicodeSegmentation;
 
 /// One end of a selection: a column, and a conversation row counted from the
 /// last one (0 is the newest row).
@@ -210,6 +210,10 @@ impl Selection {
         if start > end {
             return;
         }
+        let right = geometry.left.saturating_add(geometry.width).min(area.right());
+        if right <= geometry.left {
+            return;
+        }
         for distance in start..=end {
             let Some(row) = geometry.screen_row(distance) else {
                 continue;
@@ -220,8 +224,20 @@ impl Selection {
             if row >= area.bottom() {
                 continue;
             }
-            let from = from.saturating_add(geometry.left);
-            let to = to.saturating_add(geometry.left).min(area.right().saturating_sub(1));
+            let mut from = from.saturating_add(geometry.left);
+            if from >= right {
+                continue;
+            }
+            let mut to = to.saturating_add(geometry.left).min(right.saturating_sub(1));
+            if from > to {
+                continue;
+            }
+            if from > geometry.left && buffer[(from - 1, row)].symbol().cell_width() == 2 {
+                from -= 1;
+            }
+            if to + 1 < right && buffer[(to, row)].symbol().cell_width() == 2 {
+                to += 1;
+            }
             for column in from..=to {
                 buffer[(column, row)].modifier.insert(Modifier::REVERSED);
             }
@@ -234,33 +250,47 @@ impl Selection {
     /// the pane would draw them; there may be fewer when the range reaches the
     /// first row of the conversation. A row that starts with one of the `decor`
     /// glyphs (a card's rail) loses it and the blank after it: the rail marks
-    /// the card on screen and is not part of what the card says.
+    /// the card on screen and is not part of what the card says. Rows one line
+    /// was wrapped to are that line again.
     pub fn text(&self, rows: &[Line<'static>], width: u16, decor: &[&str]) -> String {
         let (first, last) = self.ordered();
         let mut out = String::with_capacity(rows.len().saturating_mul(32));
         let mut any = false;
+        let mut blanks = String::new();
         for (index, row) in rows.iter().enumerate() {
             let distance = last.distance + (rows.len() - 1 - index);
             let Some((from, to)) = Self::columns_between(first, last, distance, width) else {
                 continue;
             };
-            if any {
+            let joined = any && crate::wrap::continues(row);
+            if joined {
+                out.push_str(&blanks);
+            } else if any {
                 out.push('\n');
             }
             any = true;
-            push_sliced_columns(&mut out, row, from, to, decor);
+            blanks = push_sliced_columns(&mut out, row, from, to, decor, joined);
         }
         out
     }
 }
 
-/// Append the characters of `row` in columns `from..=to`, padding trimmed.
+/// Append the characters of `row` in columns `from..=to`, padding trimmed, and
+/// answer the blanks the text itself ended in. A `joined` row also loses the
+/// indent that keeps it under the row before.
 ///
 /// A first span that is one of the `decor` glyphs, and the blank span after
 /// it, still take their columns (the range is in screen columns) but add no
 /// characters. A row that also ends in that glyph is a table row, whose left
 /// border is text (the ascii rail and table border are both `|`), and keeps it.
-fn push_sliced_columns(out: &mut String, row: &Line<'static>, from: u16, to: u16, decor: &[&str]) {
+fn push_sliced_columns(
+    out: &mut String,
+    row: &Line<'static>,
+    from: u16,
+    to: u16,
+    decor: &[&str],
+    joined: bool,
+) -> String {
     let row_start = out.len();
     let from = usize::from(from);
     let to = usize::from(to);
@@ -277,20 +307,37 @@ fn push_sliced_columns(out: &mut String, row: &Line<'static>, from: u16, to: u16
         _ if railed => 1,
         _ => 0,
     };
-    'spans: for (index, span) in row.spans.iter().enumerate() {
-        for character in span.content.chars() {
-            let width = UnicodeWidthChar::width(character).unwrap_or(0);
+    let mut last_included = false;
+    // The last span of a railed row is the padding of its face.
+    let text = row.spans.len() - usize::from(railed && row.spans.len() > skipped);
+    let indented = joined && skipped + 1 < text && row.spans[skipped].content.chars().all(|c| c == ' ');
+    let skipped = skipped + usize::from(indented);
+    'spans: for (index, span) in row.spans[..text].iter().enumerate() {
+        for grapheme in span.content.graphemes(true) {
+            let width = crate::wrap::drawn_width(grapheme);
+            if width == 0 {
+                // Zero-width marks (standalone combining accents, variation
+                // selectors, ZWJ) belong to the preceding grapheme: keep them
+                // when that grapheme was selected, and drop control characters.
+                if last_included && !grapheme.chars().all(char::is_control) {
+                    out.push_str(grapheme);
+                }
+                continue;
+            }
             if column > to {
                 break 'spans;
             }
-            if column >= from && index >= skipped {
-                out.push(character);
+            let overlaps = column + width > from;
+            let included = overlaps && index >= skipped;
+            if included {
+                out.push_str(grapheme);
             }
+            last_included = included;
             column += width;
         }
     }
     let trimmed_len = out[row_start..].trim_end().len();
-    out.truncate(row_start + trimmed_len);
+    out.split_off(row_start + trimmed_len)
 }
 
 impl crate::app::App {
@@ -325,7 +372,8 @@ impl crate::app::App {
         let rows = crate::pane::rows_ending_at(self, width, newest, count);
         let decor = [self.symbols.rail, self.symbols.rail_thin];
         let text = selection.text(&rows, width, &decor);
-        self.request_copy("the selection", text);
+        let label = crate::i18n::screen(self.language, crate::i18n::ScreenKey::CopyLabelSelection);
+        self.request_copy(label, text);
         true
     }
 }
@@ -335,5 +383,109 @@ pub(crate) fn paint(frame: &mut ratatui::Frame<'_>, app: &mut crate::app::App) {
     let geometry = app.pane;
     if let Some(selection) = app.selection.as_mut() {
         selection.paint(frame.buffer_mut(), &geometry);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::layout::Rect;
+
+    #[test]
+    fn painting_selection_after_narrow_resize_or_inside_overlay_stays_in_bounds() {
+        // Selection made on a 100-column screen, then painted after resizing to 30 columns.
+        let mut selection = Selection::start(Point {
+            column: 60,
+            distance: 0,
+        });
+        selection.extend(
+            Point {
+                column: 80,
+                distance: 0,
+            },
+            None,
+        );
+        selection.finish();
+
+        let mut narrow = Buffer::empty(Rect::new(0, 0, 30, 5));
+        let narrow_geometry = Geometry {
+            top: 0,
+            rows: 5,
+            width: 30,
+            offset: 0,
+            left: 0,
+        };
+        selection.paint(&mut narrow, &narrow_geometry);
+
+        // Selection inside a narrower overlay must never bleed past `left + width`.
+        let mut wide = Buffer::empty(Rect::new(0, 0, 40, 5));
+        let mut overlay_sel = Selection::start(Point { column: 0, distance: 0 });
+        overlay_sel.extend(
+            Point {
+                column: 25,
+                distance: 0,
+            },
+            None,
+        );
+        overlay_sel.finish();
+        let overlay_geometry = Geometry {
+            top: 1,
+            rows: 3,
+            width: 10,
+            offset: 0,
+            left: 5,
+        };
+        overlay_sel.paint(&mut wide, &overlay_geometry);
+        assert!(wide[(5, 3)].modifier.contains(Modifier::REVERSED));
+        assert!(wide[(14, 3)].modifier.contains(Modifier::REVERSED));
+        assert!(
+            !wide[(15, 3)].modifier.contains(Modifier::REVERSED),
+            "selection bled past overlay right edge"
+        );
+    }
+
+    #[test]
+    fn grapheme_width_selection_after_variation_selector_emoji_matches_rendered_columns() {
+        // "❤️ " occupies 2 + 1 = 3 cells in ratatui; "한국어" starts at col 3 (cols 3..=8).
+        let row = Line::from("❤️ 한국어 끝");
+        let mut sel = Selection::start(Point { column: 3, distance: 0 });
+        sel.extend(Point { column: 8, distance: 0 }, None);
+        sel.finish();
+        assert_eq!(sel.text(&[row], 20, &[]), "한국어");
+    }
+
+    #[test]
+    fn a_line_wrapped_to_several_rows_is_copied_as_one_line() {
+        use crate::wrap::{Indented, Sides, wrap_rows};
+        use ratatui::style::Style;
+        let url = "https://example.com/a/very/long/path?with=a&query=string";
+        let said = format!("한국어 문장이 길어서 여러 줄로 나뉘고 {url} 뒤에도  이어집니다");
+        let rail = Sides::rail("▌", Style::default(), Style::default());
+        let boxed = Sides::boxed("│", Style::default());
+        let copied = |lines: Vec<Indented>, width: u16| {
+            let rows = wrap_rows(lines, width);
+            let mut sel = Selection::start(Point {
+                column: 0,
+                distance: rows.len() - 1,
+            });
+            sel.extend(
+                Point {
+                    column: width - 1,
+                    distance: 0,
+                },
+                None,
+            );
+            sel.text(&rows, width, &["▌"])
+        };
+        for width in 12..60 {
+            let lines = vec![
+                Indented::new(Line::from(said.clone()), 2),
+                Indented::plain(Line::from("next line")),
+                Indented::boxed(Line::from(said.clone()), 0, rail),
+            ];
+            assert_eq!(copied(lines, width), format!("{said}\nnext line\n{said}"), "{width}");
+        }
+        let in_a_box = copied(vec![Indented::boxed(Line::from("one two three"), 0, boxed)], 12);
+        assert_eq!(in_a_box.lines().count(), 3, "{in_a_box}");
     }
 }

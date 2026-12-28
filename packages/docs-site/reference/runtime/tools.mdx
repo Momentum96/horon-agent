@@ -38,7 +38,7 @@ memory = "essential"
 - `acp`, `minimal`/`lite`, `none`, an explicit `[tools] enabled` list and an allow-list passed to `new_with_session` send allowed tools eagerly without an index. An SDK `enabled` list turns off listing in `core`. In `full`, non-core tools stay deferred (`apply_builtin_load_tiers` in `crates/app-core/src/agent/turn_execution.rs`).
 - `mcp_search` and `mcp_call` are sent eagerly by default (`config.rs` `ALWAYS_EAGER_TOOLS`). They are the path that discovers MCP schemas, so the provider-native deferred route still sends them eagerly. On providers without native deferred loading, a listing `core` session that has no active MCP server configured when it locks its first tool list does not send the two tools eagerly; they go into the index and are called through `toolbox`. With at least one server they are sent eagerly as before. This decision also never changes mid-session. A session pinned to a native provider has neither tool in its frozen index, so switching to a non-native provider later leaves both tools eager (so as not to advertise a name the index does not carry). The closing sentence of `mcp list`, of connection results, and of new-MCP-tool announcements that trims the rest past 32 items points at `toolbox` only in sessions where the two tools are in the index, and otherwise announces a direct call (`turn_execution.rs` `freeze_mcp_surface`, `mcp_surface_listed`). With `mcp_tools = "eager"` per-server definitions are shipped and this rule does not apply.
 - `toolbox` is always `essential`. An explicit `discoverable` entry is promoted to `essential`, and an `off` entry removes the tool (`config.rs` `ToolLoadTiers::tier`).
-- With no profile specified, ordinary sessions use the `core` listing rules. `horon acp` uses `[acp] tool_profile`, which defaults to `acp`.
+- With no profile specified, ordinary sessions use the `core` listing rules. `horon acp` uses `[acp] tool_profile`, which defaults to `acp`. `--tool-profile` refuses a name nobody defined; in the configuration or the environment it is logged and replaced by that default, so a typo never opens every tool.
 - A session fixes its tiers once at start. Reloading configuration never moves a tool between the eager and deferred sets mid-session.
 
 `irc` is the agent-to-agent bus. `[tools] irc = true`, the default, joins it to the `core` profile's list, and a `full` session without an allow-list sees it as it always did. `acp`, `minimal`, `none` and an explicit `enabled` list stay exactly as written, so they reach `irc` only by naming it. `[tools] irc = false` takes it out of the `core` list, and the registration that stays under `full` refuses to run. Mailbox behaviour and configuration are in [`irc.mdx`](/reference/runtime/irc).
@@ -201,19 +201,19 @@ The findings are structural: a plan that lists no files, a listed path that is a
 
 ### Approval tiers
 
-`[tools] approval_mode` defaults to `"yolo"` (`crates/base/src/config.rs:1021`). It auto-approves ordinary calls. Explicit `"off"` keeps its equivalent policy. To require prompts, set `approval_mode = "write"` or `approval_mode = "all"` under `[tools]` in `$HORON_HOME/config.toml` and reload the daemon configuration.
+`[tools] approval_mode` defaults to `"yolo"` (`crates/base/src/config.rs`). It auto-approves ordinary calls. Explicit `"off"` keeps its equivalent policy, and a name nobody defined is read as `"all"`. To require prompts, set `approval_mode = "write"` or `approval_mode = "all"` under `[tools]` in `$HORON_HOME/config.toml` and reload the daemon configuration.
 
-`evaluate` decides (`crates/app-core/src/approval.rs:232`). Order matters.
+`evaluate` decides (`crates/app-core/src/approval.rs:252`). Order matters.
 
 1. A danger class in `dual_confirm_classes` requires approval regardless of mode. That is exactly why a class goes into this list: so no mode can auto-approve it.
 2. A path matching `[tools] restricted_paths` requires approval in every mode and takes precedence over a bash-pattern allow. A scoped grant cannot cover that path.
-3. A `[[tools.bash_patterns]]` verdict decides next: `allow` auto-approves, `prompt` and `deny` ask. A dual-confirm class and a restricted path above already outranked it.
+3. A `[[tools.bash_patterns]]` verdict decides next: `allow` auto-approves, `prompt` and `deny` ask. The rules read the command a call starts: `bash`, a command `monitor`, and an `mcp` `connect` that names its command (`crates/app-core/src/approval.rs:184` `started_command`). A dual-confirm class and a restricted path above already outranked it.
 4. `yolo` and `off` auto-approve the remaining calls without writing ordinary approval audit records.
-5. A read-only call is never asked in any mode (`crates/app-core/src/approval.rs:45`).
-6. `write` mode asks before a call that runs a process, reaches the network, or mutates a file it names. A tool with a write effect that names no path (the todo list, `ask`, `undo`, `monitor`, `checkpoint`, context notes) runs without asking, because there is no file for the user to approve.
+5. A read-only call is never asked in any mode (`crates/app-core/src/approval.rs:47`).
+6. `write` mode asks before a call that runs a process, reaches the network, or mutates a file it names. A tool with a write effect that names no path (the todo list, `ask`, `undo`, a file `monitor`, `checkpoint`, context notes) runs without asking, because there is no file for the user to approve. A command `monitor`, any `monitor` `rearm`, and `mcp` `connect` and `reload` declare the process effect, so they ask like `bash`.
 7. `all` mode asks before every call that is not read-only.
 
-Danger classes are not reclassified; the existing command risk classifier's verdict is used as is (`crates/app-core/src/approval.rs:182`). The only class with a name is `destructive-shell` (`crates/app-core/src/approval.rs:22`), because shell commands are the only thing whose footprint needs weighing.
+Danger classes are not reclassified; the existing command risk classifier's verdict is used as is (`crates/app-core/src/approval.rs:205`). The only class with a name is `destructive-shell` (`crates/app-core/src/approval.rs:24`), because started commands are the only thing whose footprint needs weighing.
 
 `dual_confirm_classes` defaults to an empty array (`crates/base/src/config.rs:1033`, `crates/base/src/config/default_file.rs:349`). Empty leaves every decision to the mode.
 
@@ -237,13 +237,13 @@ A grant is consulted only after `evaluate` said "ask" for a reason a grant can a
 
 The request carries its capability in `context.grant_capability` (`append` or `write`) so the writer that stores the grant needs only the queued request, never the registry. The paths come from the request snapshot the daemon built, never from the client, so a client cannot widen what its answer covers.
 
-`[tools] restricted_paths` is a list of globs matched against the path the model wrote, the path resolved against the working directory, and the canonical path. A pattern with no separator also matches the file name, so `secrets.env` covers `/srv/app/secrets.env`. A pattern that cannot be parsed restricts every path, because an unreadable restriction must not become no restriction. `bash` names no paths here; `[[tools.bash_patterns]]` is its equivalent.
+`[tools] restricted_paths` is a list of globs matched against the path the model wrote, the path resolved against the working directory, and the canonical path. A pattern with no separator also matches the file name, so `secrets.env` covers `/srv/app/secrets.env`. A pattern that starts with `~/` covers the home directory, however the call spells the path. A pattern that cannot be parsed restricts every path, because an unreadable restriction must not become no restriction. `bash` names no paths here; `[[tools.bash_patterns]]` is its equivalent.
 
 In ACP, the two scoped options (`allow-path`, `allow-folder`) are offered only on a v2 session and only when the call names one path. A v1 session offers the four options it always has.
 
 ### Audit records
 
-Auto-approval writes an audit record. It creates no new file or queue and uses the existing log event `TOOL_APPROVAL` (`crates/app-core/src/approval.rs:335`). The fields are tool name, mode, reason, and call id (`crates/app-core/src/approval.rs:336-341`).
+Auto-approval writes an audit record. It creates no new file or queue and uses the existing log event `TOOL_APPROVAL` (`crates/app-core/src/approval.rs:355`). The fields are tool name, mode, reason, and call id (`crates/app-core/src/approval.rs:356-361`).
 
 `off` mode writes no audit line, because logs must match the era before approval tiers existed. Read-only calls are not audited either. That is why `off` returns before the read-only branch.
 
@@ -305,7 +305,7 @@ The journal never touches files itself. It returns the bytes to restore, and the
 
 ### apply_patch preflight
 
-`apply_patch` accepts its Codex envelope and plain unified diffs (`---`/`+++`), which route to the same applier (`crates/app-core/src/tool/patch.rs`). The unified path reads and validates every file in the request before the first write.
+`apply_patch` accepts its Codex envelope and plain unified diffs (`---`/`+++`), which route to the same applier (`crates/app-core/src/tool/patch.rs`). The unified path reads and validates every file in the request before the first write. Of a git diff it also reads quoted names and files without hunks (`crates/app-core/src/tool/patch/git_headers.rs`); a change it cannot make, such as a rename, fails the request.
 
 - Hunk headers are parsed as `@@ -start[,count] +start[,count] @@`, and the declared counts must match the supplied lines. The declared new range must match the hunk's position, so an insertion is counted in later `+start` values.
 - Only `--- ` and `+++ ` lines are file headers. A body line whose content starts with `--` stays inside the hunk because parsing follows the declared counts.
@@ -322,7 +322,11 @@ The Codex envelope (`*** Begin Patch`) is preflighted the same way (`crates/app-
 
 - Every update is computed and every delete checked before the first write, against the content earlier hunks of the same patch leave behind, so a file updated twice sees its first update. One hunk that does not apply fails the whole patch with `✗ <path>`, `No files changed: the patch failed preflight.` and the `failed` verdict.
 - A file keeps its own line endings and its final newline or the lack of one: a uniformly CRLF file is matched and rewritten with CRLF, and in a file with mixed endings the lines the patch did not change keep their exact bytes while added lines use LF. An empty file gains a final newline with its first lines.
+- Context and removed lines must equal the file's lines, indentation and trailing spaces included; only the carriage return a patch line cannot carry is ignored (`seek_sequence`). A match with other whitespace would write the patch's context over lines it did not change. The `@@ <line>` anchor only says where the search starts and is never written, so its indentation may differ.
+- A patch line that belongs to no hunk is refused instead of being dropped with the hunks after it. In an `Add File` body every line starts with `+`, blank ones too. `Add File` on an existing path replaces the file, and the result says `replaced the existing file` and shows the difference.
 - A write that fails after the preflight passed (an I/O error) leaves the files listed before it written and carries the `failed` verdict.
+
+`read` leaves a UTF-8 byte order mark out of line 1 (except under `:raw`), so an anchor or a context line names visible text. `edit` and both patch forms match without the mark and put it back (`crates/app-core/src/tool/file_write.rs` `split_byte_order_mark`). A unified diff that carries the mark itself is matched with it, so a patch can still remove it.
 
 ### hashline anchors
 
@@ -657,7 +661,7 @@ The path-denial policy (`path_policy`) treats `skill://` and `rule://` (alongsid
 
 `{"action": "install", "name": "<endorsed name>"}` installs an endorsed catalog entry from the fixed repository its source names; the model never supplies a command. `{"action": "install", "source": "<git URL or path>", "ref": "<branch, tag, or commit>"}` installs any other skill, and `name` beside `source` chooses one skill inside a repository that holds several. The clone is shallow, lands in a staging directory beside the target, and moves into place with one rename only after its `SKILL.md` parsed and its name validated, so a refused install writes nothing. The name comes from the frontmatter, a description is taken from it as well, and `install-lock.json` in the managed directory records the name, source, requested ref, and resolved commit of every install. The installer lives in `crates/base/src/skill_install.rs`.
 
-From the command line, `horon skills list [--json]` shows each skill with its path and, for an installed one, the source and commit recorded in the install lock. `horon skills install <source> [--ref REF] [--name NAME] --approve` runs the same installer as `manage_skill install`. Without `--approve` nothing is written. It also needs `[tools] managed_skills = true`.
+From the command line, `horon skills list [--json]` shows each skill with its path and, for an installed one, the source and commit recorded in the install lock. `horon skills install <source> [--ref REF] [--name NAME] --approve` runs the same installer as `manage_skill install`. A local folder that is not a git repository is copied and recorded as `local-copy`; `--ref` takes a branch, a tag or a commit. Without `--approve` nothing is written. It also needs `[tools] managed_skills = true`.
 
 A source is accepted only as an `https://`, `ssh://` or `file://` URL, a `user@host:path` remote, or an existing local directory. A leading `-`, a `transport::address` remote such as `ext::`, and unencrypted `http://` or `git://` are refused before any directory is created, so a refused source leaves no partial skill. The clone lands in a staging directory and one rename moves the finished skill into place. No install script runs, and an existing skill is never overwritten. Registry search and publication are not part of this command.
 
@@ -722,8 +726,8 @@ database is opened read-only. Both readers sit in front of the plain-file path i
 - A member path that is absolute or contains `..` is refused before the member
   is looked up, and the refusal names the path. A member is read only when it is
   a regular file, so a directory entry or a symlink member is refused.
-- One member body is capped at 8 MiB. Past that the error says to use a line
-  selector or an extraction tool rather than returning nothing.
+- One member body is capped at 8 MiB, because the whole member is read before a
+  selector picks its lines. Past that the error says to extract it with `bash`.
 - Detection is by extension **and** magic bytes, so a text file named `notes.zip`
   still reads as a file. A plain file whose name contains `:` also wins when it
   exists, so `read a:b.txt` reads the file.
@@ -731,12 +735,18 @@ database is opened read-only. Both readers sit in front of the plain-file path i
 ### `read <database>`
 
 - `read app.db` lists the user tables with their row counts (`.sqlite`,
-  `.sqlite3`, `.db`, `.db3`). `sqlite_%` catalog tables are left out.
-- `read app.db:users` returns the table's `CREATE TABLE` statement, its declared
+  `.sqlite3`, `.db`, `.db3`), and its views. `sqlite_` catalog tables are left
+  out. A table that cannot be counted, such as a virtual table whose module is
+  missing, is listed with the reason.
+- `read app.db:users` returns the table's or view's `CREATE` statement, its declared
   columns (type, primary key, not null, default), and a page of rows.
 - `?limit=` and `?offset=` page the rows (`app.db:users?limit=20&offset=40`), and
   the result names the next page when more rows remain. `limit=0` and a
   non-numeric value fall back to the default page size of 50.
+- One line range (`app.db:users:5-6`, `app.db:users:-20`) or the `limit`, `offset`,
+  `start_line` and `end_line` parameters pick rows the same way. Naming the rows
+  in two ways, `:raw`, and several ranges are refused (`read_sqlite.rs`
+  `requested_rows`).
 - The database is opened with `SQLITE_OPEN_READ_ONLY`, so a read never writes to
   it and no journal or WAL is created. A locked or encrypted database fails with
   a message naming the file. The query helper lives in the base crate
@@ -757,7 +767,7 @@ Memory injected into the prompt is truncated, and seeing the full content used t
 Memory starts off in a fresh home. An existing Wiki home or an explicit `wiki` selection uses one Markdown page per memory under `$HORON_HOME/memory` and a rebuildable SQLite index. Legacy `memory/*.json` files remain Wiki migration inputs. The `sharpshooter`, `local`, `mnemopi` and `hindsight` selections use their own stores and tool surfaces (`packages/docs-site/reference/runtime/memory.mdx`).
 
 - `remember` and `learn` write to the working folder's project store, or to the user-level store with `scope: "global"`. A `learn` with `all` is refused, because `all` is a read scope.
-- `search` keeps its substring contract: the query and the stored search text are normalized the same way (lowercase, whitespace and separators folded), so `side-panel` still matches `side_panel`. It deliberately does not use the wiki's ranked search, whose link, recency and kind-authority streams would change which memories the action returns.
+- `search` keeps its substring contract: the query and the stored search text are normalized the same way (lowercase, whitespace and separators folded), so `side-panel` still matches `side_panel`. It deliberately does not use the wiki's ranked search, whose link, recency and kind-authority streams would change which memories the action returns. Only when nothing matches does it answer with the keyword matches of `recall`, and says that no memory has the whole query.
 - `list` is newest first by `updated_at`, with the id as the final tie-break, so two records stored in the same millisecond list the same way every time.
 - `tag` with several tags is one store write, not one per tag.
 - The pre-wiki JSON files are imported on first use by a migration that never modifies them; `horon-agent memory migrate [--dry-run]` imports every project file at once. See "Migration from JSON" in `packages/docs-site/reference/runtime/memory.mdx`.
@@ -853,6 +863,21 @@ Every file takes the server map under `mcpServers` (the Claude Code key) or `ser
 - A user-level file is not re-parsed while its `FileStamp` holds; a process cache (up to 16 files) is used instead. A session start with no changed user settings reads no file at all. Working-folder files are not cached, because they must be parsed from the same single read that produced the trust decision.
 - Environment expansion (`${VAR}`) and removal of unlaunchable entries happen after merging, every time.
 - A hosted daemon refuses a server its mode forbids before anything starts: a shared worker refuses every MCP connection, and a per-user container keeps its own. `[hosting] allowed_mcp_servers` narrows the names a hosted process may connect (absent leaves all, empty refuses all). Each refusal is an explicit error to the caller and one `HOSTED_POLICY` audit line; [hosted MCP and extension isolation](/reference/safety/security) has the matrix, and a refused package server is reported to the session's next turn.
+
+### Tool results
+
+Every route to a server tool (its own `mcp__*` proxy, `mcp_call`, a package's server) converts the reply in one place (`crates/base/src/mcp/tool_result.rs`).
+
+| Block in the reply | What the model gets |
+| --- | --- |
+| `text`, text of an embedded `resource` | The text, fitted to the MCP result budget unless `accept_large_output: true`. |
+| `image`, an embedded `resource` with an image MIME type | The picture itself, attached like one from `read`, and one line with its type and size. One larger than 20 MB, or in a format providers refuse, is named with the reason instead. |
+| `resource_link` | One line with the URI, for `read_resource`. |
+| `audio`, a binary `resource`, a type this version does not know | One line that names it. |
+| `structuredContent` | Its JSON, when the reply has no text. A server is asked to repeat it as text, so a reply with text shows the text alone. |
+
+- `tools/list`, `resources/list` and `prompts/list` are read to the last page (`nextCursor`). A cursor that comes back twice ends the list.
+- A call the client stops waiting for, because it timed out or the turn was stopped, sends `notifications/cancelled` with its request id.
 
 ### Resources and prompts
 
@@ -953,11 +978,11 @@ Use `[tools.artifact_output]` to lower the shared budgets above. Unset keys keep
 
 Lowering the spill threshold keeps valid inline JSON intact when it fits the tool's original budget. These settings apply to the shared text condenser. Other artifact writers keep their existing storage limits.
 
-A call given `accept_large_output: true` and `read`'s text files are not condensed. A text `read` returns at most 64 KiB at once and points at the next `start_line` (or `offset`). The file is on disk, so nothing is stored separately. SDK tool results never pass through the registry and get only the history cap (512 KiB, by bytes).
+A call given `accept_large_output: true` and `read`'s text files are not condensed. A text `read` returns at most 256 KiB at once and points at the next `start_line` (or `offset`). The file is on disk, so nothing is stored separately. SDK tool results never pass through the registry and get only the history cap (512 KiB, by bytes).
 
 Set `[tools] read_default_limit = 300` to change the default page size for `read` without an explicit `limit` or end line. The default is 5,000 lines. Configured values are clamped to 1–5,000. Explicit `limit` values must be `1` or greater (`limit = 0` is refused). Explicit limits, line ranges, and path selectors keep their own behavior. A partial page reports where to continue.
 
-Mutating file tools (`write`, `edit`, `apply_patch`, `replace`, `patch`) write outside the working directory in a process that serves its own operator, by absolute path, `..` segments or symbolic links, the same reach `bash` has; the approval mode and `[tools] restricted_paths` decide whether such a call asks first. A hosted process (`HORON_AGENT_HOSTING_MODE` set), or one whose hosting policy failed to resolve, enforces canonical workspace containment (including granted `--add-dir` roots) across `..` segments and symbolic links (`crates/app-core/src/tool/path_policy.rs` `workspace_containment_applies`). `webfetch` rejects loopback, private, link-local/metadata, reserved IPs, `.localhost`/`.local`/`.internal` hostnames, and DNS-resolved or redirected private targets.
+Mutating file tools (`write`, `edit`, `apply_patch`, `replace`, `patch`) write outside the working directory in a process that serves its own operator, by absolute path, `~/`, `..` segments or symbolic links, the same reach `bash` has; the approval mode and `[tools] restricted_paths` decide whether such a call asks first. A hosted process (`HORON_AGENT_HOSTING_MODE` set), or one whose hosting policy failed to resolve, enforces canonical workspace containment (including granted `--add-dir` roots) across `..` segments and symbolic links (`crates/app-core/src/tool/path_policy.rs` `workspace_containment_applies`). They refuse read-only addresses such as `skill://` and `history://`. `webfetch` rejects loopback, private, link-local/metadata, reserved IPs, `.localhost`/`.local`/`.internal` hostnames, and DNS-resolved or redirected private targets.
 
 ### Markdown heading outlines
 
@@ -967,7 +992,7 @@ With `[tools] read_summary = true`, an unqualified `read` of a Markdown file ove
 
 `crates/grep` searches inside the process and starts no `rg`. One thread walks the tree while the others read the files it has found, sixteen at a time; past 4,000 entries every thread walks (`workspace.rs`). A file is first tested as a whole, and only one that can match is taken apart into lines, symbols and groups (`search.rs`).
 
-Which files count follows ripgrep: `.gitignore` inside a repository, `.ignore` and `.rgignore` everywhere, hidden files only on request, links followed. A `glob` is part of the walk, so `!dist/` skips the folder unread and `*.log` finds logs an ignore file names. A `path` or `file` that names one file reads that file and nothing else. The order of the result does not depend on the threads.
+Which files count follows ripgrep: `.gitignore` inside a repository, `.ignore` and `.rgignore` everywhere, hidden files only on request, links followed. A `glob` is part of the walk, so `!dist/` skips the folder unread and `*.log` finds logs an ignore file names. A `type` is one of ripgrep's (`python`, `make`) or an extension (`tsx`), several with commas. A byte order mark is not searched, and one of UTF-16 has the file decoded. A `path` or `file` that names one file reads that file and nothing else. The order of the result does not depend on the threads. Every mode, and `ast_grep`, names a file from the workspace root even when `path` narrows the search, so the path works as it is in the next call. A file outside the workspace has its absolute path.
 
 ### `agentgrep` match context
 
@@ -1104,7 +1129,7 @@ There are three modes (`crates/config-types/src/lib.rs:502`).
 | `obfuscate` | Replaces detected credentials with stable placeholders and gives tools that need the real value that value back. |
 | `block` | Refuses calls that would send a credential outward. |
 
-Mode names are read in kebab case, and an unknown value falls back to the default (`crates/config-types/src/lib.rs:523`). That keeps one bad entry from making the rest of the configuration unreadable. The setting is `secrets_mode` (`crates/base/src/config.rs:1032`), and the default configuration file also writes `secrets_mode = "off"` (`crates/base/src/config/default_file.rs:343`).
+Mode names are read in kebab case, and an unknown value is read as `block` (`crates/config-types/src/lib.rs`). That keeps one bad entry from making the rest of the configuration unreadable, and a misspelled mode from sending credentials unmasked; `horon config check` names it. The setting is `secrets_mode` (`crates/base/src/config.rs`), and the default configuration file also writes `secrets_mode = "off"` (`crates/base/src/config/default_file.rs`).
 
 Detection rules are not new: the same table as the existing masking is used. The pattern list behind `redact_secrets` on the disk path is the wire path's list (`crates/base/src/message.rs:66-76`). With one table, a pattern added for disk applies to the wire automatically. Already-masked text is never masked again, because wrapping a placeholder in another pattern means restoring the outer layer returns only the inner placeholder.
 
@@ -1154,6 +1179,10 @@ The `lsp` tool asks the project's language server what the compiler knows, and c
 `file` is resolved against the working directory, `line` and `character` are 1-based, and with `character` omitted the first occurrence of `symbol` on that line is used.
 
 A call needs two things on the machine: the language server itself on `PATH` and the toolchain the server loads from the project. `typescript-language-server` refuses to start with `Could not find a valid TypeScript installation` until the project has `typescript` installed (`npm i -D typescript`), and `~/.cargo/bin/rust-analyzer` is a rustup proxy that exits with `Unknown binary 'rust-analyzer'` until `rustup component add rust-analyzer` installs the real binary. When a server fails to start, stops responding or times out, the error quotes the last lines it wrote to stderr (up to 8 lines, 300 characters each), which is where these causes appear.
+
+A server that just started answers from the few files it has read. The first call that spans files therefore waits, at most 20 seconds, until the server has reported on the file and does no more loading. When that time is not enough, the answer says that other files may be missing. Calls that arrive together share one server.
+
+`diagnostics` says "No diagnostics." only when the server reported on the file. A file without any report within `timeout_secs` is an error. Some servers send nothing when a change leaves the diagnostics as they were; rust-analyzer is asked instead, and for the others the answer is the report before the change, with a note that says so.
 
 ### Errors in changed files
 

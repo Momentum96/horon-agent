@@ -39,9 +39,12 @@ impl WriteTool {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WriteInput {
     #[serde(default)]
     intent: Option<String>,
+    #[serde(default, rename = "accept_large_output")]
+    _accept_large_output: Option<bool>,
     file_path: String,
     content: String,
 }
@@ -170,6 +173,11 @@ impl Tool for WriteTool {
             body.push_str(&format!(
                 "\n(Stripped read-output line prefixes from {stripped_prefix_lines} lines before writing.)"
             ));
+        }
+        if super::notebook::is_unreadable(&path, content) {
+            body.push_str(
+                "\n(This is not a notebook yet: a new one starts with a cell heading, `# %% [code]` or `# %% [markdown]`.)",
+            );
         }
         if made_executable {
             body.push_str("\n(Made the file executable: it starts with a shebang.)");

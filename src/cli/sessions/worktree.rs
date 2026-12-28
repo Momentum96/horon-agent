@@ -72,7 +72,7 @@ fn all_records(home: &Path) -> Vec<StoredRecord> {
     paths
         .into_iter()
         .filter_map(|file_path| {
-            let bytes = match std::fs::read(&file_path) {
+            let bytes = match crate::restricted_paths::read_regular_bytes(&file_path) {
                 Ok(bytes) => bytes,
                 Err(_) => return None,
             };
@@ -201,7 +201,7 @@ pub(super) fn move_session(
     apply: bool,
     json_output: bool,
 ) -> Result<()> {
-    let id = crate::session::find_session_by_name_or_id(session_ref)?;
+    let id = crate::session::require_one_session(session_ref)?;
     let mut session = crate::session::Session::load(&id)?;
     let current = session
         .working_dir
@@ -312,7 +312,10 @@ pub(super) fn move_session(
 /// `sessions remove-worktree`: remove a worktree a move created, never past uncommitted work.
 pub(super) fn remove(home: &Path, path: &str, apply: bool, json_output: bool) -> Result<()> {
     let resolved = super::resolve_path(path)?;
-    let target = super::canonical_output_path(resolved)?.display().to_string();
+    let target = super::canonical_output_path(resolved)
+        .with_context(|| format!("cannot look up {path}"))?
+        .display()
+        .to_string();
     let matches: Vec<StoredRecord> = all_records(home)
         .into_iter()
         .filter(|stored| same_worktree_path(&stored.record.worktree_path, &target))

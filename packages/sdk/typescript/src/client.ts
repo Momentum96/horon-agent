@@ -159,6 +159,7 @@ const CONTROL_EVENT_KINDS: ReadonlySet<string> = new Set([
   "ask_requested",
   "run_needs_human_resume",
   "soft_interrupt_injected",
+  "peer_user_message",
   "soft_interrupts_cancelled",
   "tool_done",
   "background_tool_result",
@@ -382,6 +383,9 @@ export interface EventBufferStats {
   bytes: number;
 }
 
+/** How many buffered events came before the first acceptance of a message; 0 without one. */
+const eventsBeforeAcceptance = Symbol("eventsBeforeAcceptance");
+
 /**
  * The iterator `events()` returns.
  *
@@ -403,10 +407,11 @@ export interface RunOptions {
   images?: ImageAttachment[];
   onEvent?: (event: ApiEvent) => void;
   /**
-   * Auto-answer permission prompts.
+   * Allow every tool call of this turn that waits for approval, once each.
    *
-   * Only meaningful when the server advertises the `permissions` capability;
-   * otherwise no prompt is ever issued and this is a no-op.
+   * The daemon holds a call for an answer only on a connection opened with
+   * `supportsPermissionRequests: true`. On any other connection it refuses the
+   * call at once, and this option has nothing to answer.
    */
   autoApprove?: boolean;
 }
@@ -658,10 +663,15 @@ export class HoronAgentClient extends EventEmitter {
     this.emit(event, payload);
   }
 
-  private handleClose(error?: Error): void {
+  private handleClose(cause?: Error): void {
+    let error = cause;
+    if (cause && !(cause instanceof HarnessError)) {
+      error = new HarnessError("disconnected", `harness connection closed: ${cause.message}`);
+      error.cause = cause;
+    }
     this.closed = true;
     this.toolCallbacks.close();
-    this.closeError = error ?? new Error("harness connection closed");
+    this.closeError = error ?? new HarnessError("disconnected", "harness connection closed");
     for (const [, waiter] of this.pending) {
       if (waiter.timer) clearTimeout(waiter.timer);
       waiter.reject(this.closeError);
@@ -1040,15 +1050,40 @@ export class HoronAgentClient extends EventEmitter {
       });
       return;
     }
-    const waitForAccept = options.waitForAccept ?? true;
-    const accepted = waitForAccept
-      ? this.waitForEvent(
-          (frame) => frame.ev === "message_accepted" && frame.session_id === sessionId,
-          options.acceptTimeoutMs ?? 10_000,
-        )
-      : undefined;
-    this.notify({ req: "send_message", session_id: sessionId, content, images });
-    await accepted;
+    await this.sendTurn({ req: "send_message", session_id: sessionId, content, images }, options);
+  }
+
+  /**
+   * Write a message that starts a turn and wait until the agent has it.
+   *
+   * An accepted message gets no reply, so only a refusal answers the request.
+   */
+  private async sendTurn(
+    request: Extract<ApiRequest, { req: "send_message" }>,
+    options: Pick<SendMessageOptions, "waitForAccept" | "acceptTimeoutMs">,
+  ): Promise<void> {
+    if (!(options.waitForAccept ?? true)) {
+      this.notify(request);
+      return;
+    }
+    const accepted = this.waitForEvent(
+      (frame) => frame.ev === "message_accepted" && frame.session_id === request.session_id,
+      options.acceptTimeoutMs ?? 10_000,
+    );
+    const id = this.nextId;
+    const refused = new Promise<ServerFrame>((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+    });
+    // Losing the race below must not surface as an unhandled rejection.
+    refused.catch(() => {});
+    try {
+      this.notify(request);
+      const frame = await Promise.race([accepted, refused]);
+      if (frame && frame.ev === "error") throw new HarnessError(String(frame.code), String(frame.message));
+      if (this.closed) throw this.closeError ?? new HarnessError("disconnected", "harness connection closed");
+    } finally {
+      this.pending.delete(id);
+    }
   }
 
   /** Submit a hidden recovery continuation without awaiting message acceptance. */
@@ -1087,21 +1122,16 @@ export class HoronAgentClient extends EventEmitter {
     options: Pick<SendMessageOptions, "waitForAccept" | "acceptTimeoutMs"> = {},
   ): Promise<void> {
     const reminder = systemReminder?.trim();
-    const waitForAccept = options.waitForAccept ?? true;
-    const accepted = waitForAccept
-      ? this.waitForEvent(
-          (frame) => frame.ev === "message_accepted" && frame.session_id === sessionId,
-          options.acceptTimeoutMs ?? 10_000,
-        )
-      : undefined;
-    this.notify({
-      req: "send_message",
-      session_id: sessionId,
-      content,
-      images,
-      ...(reminder ? { system_reminder: reminder } : {}),
-    });
-    await accepted;
+    await this.sendTurn(
+      {
+        req: "send_message",
+        session_id: sessionId,
+        content,
+        images,
+        ...(reminder ? { system_reminder: reminder } : {}),
+      },
+      options,
+    );
   }
 
   /** Write a request without expecting a request-level reply. */
@@ -2176,6 +2206,13 @@ export class HoronAgentClient extends EventEmitter {
    * `isKnownEvent` if you need to prove the distinction.
    */
   events(sessionId?: string, options: EventsOptions = {}): EventStream {
+    return this.bufferedEvents(sessionId, options);
+  }
+
+  private bufferedEvents(
+    sessionId?: string,
+    options: EventsOptions = {},
+  ): EventStream & { [eventsBeforeAcceptance](): number } {
     const maxBufferedEvents = options.maxBufferedEvents ?? 10_000;
     const maxBufferedBytes = options.maxBufferedBytes ?? 8 * 1024 * 1024;
     if (!Number.isInteger(maxBufferedEvents) || maxBufferedEvents < 1) {
@@ -2342,6 +2379,10 @@ export class HoronAgentClient extends EventEmitter {
       },
       get buffered() {
         return buffered();
+      },
+      [eventsBeforeAcceptance]: () => {
+        const accepted = queue.findIndex((entry, index) => index >= head && entry.event.ev === "message_accepted");
+        return accepted < 0 ? 0 : accepted - head;
       },
       next: () => {
         if (head < queue.length) {
@@ -2593,9 +2634,14 @@ export class HoronAgentClient extends EventEmitter {
    * `events()` instead.
    */
   async run(sessionId: string, content: string, options: RunOptions = {}): Promise<TurnResult> {
-    const stream = this.events(sessionId);
-    await this.sendMessage(sessionId, content, options.images ?? []);
-    const result: TurnResult = {
+    const stream = this.bufferedEvents(sessionId);
+    try {
+      await this.sendMessage(sessionId, content, options.images ?? []);
+    } catch (error) {
+      await stream.return?.(undefined);
+      throw error;
+    }
+    const emptyTurn = (): TurnResult => ({
       text: "",
       finalText: "",
       messages: [],
@@ -2603,7 +2649,11 @@ export class HoronAgentClient extends EventEmitter {
       toolCalls: [],
       usage: undefined,
       a2uiEnvelopes: [],
-    };
+    });
+    let result = emptyTurn();
+    // The end of a turn before this one may still have been on its way when the
+    // message was sent. It answers nothing here.
+    let stale = stream[eventsBeforeAcceptance]();
     const parts: AssistantTextMessage[] = [];
     const messagesById = new Map<string, AssistantTextMessage>();
     const completed = new Set<AssistantTextMessage>();
@@ -2626,6 +2676,10 @@ export class HoronAgentClient extends EventEmitter {
     };
     for await (const event of stream) {
       options.onEvent?.(event);
+      if (stale > 0) {
+        stale -= 1;
+        continue;
+      }
       switch (event.ev) {
         // No casts here: the event union narrows on `ev`. That is the point
         // of keeping the unknown-kind catch-all out of `ApiEvent`, and it is
@@ -2675,8 +2729,12 @@ export class HoronAgentClient extends EventEmitter {
           result.usage = usage;
           break;
         }
+        // The daemon asks with `approval_pending`; `permission_request` is the
+        // older frame. With `message_pending` another client's turn asks, and
+        // that client answers.
         case "permission_request":
-          if (options.autoApprove) {
+        case "approval_pending":
+          if (options.autoApprove && !("message_pending" in event && event.message_pending)) {
             await this.respondToPermission(sessionId, event.request_id, "allow");
           }
           break;
@@ -2695,6 +2753,14 @@ export class HoronAgentClient extends EventEmitter {
           break;
         }
         case "turn_done":
+          if (event.message_pending) {
+            // Another client's turn ran first: none of it answers this message.
+            result = emptyTurn();
+            parts.length = 0;
+            messagesById.clear();
+            completed.clear();
+            break;
+          }
           await stream.return?.(undefined);
           return finish();
         case "error":
@@ -2702,7 +2768,7 @@ export class HoronAgentClient extends EventEmitter {
           throw new HarnessError(event.code ?? "internal", event.message ?? "harness error");
       }
     }
-    return finish();
+    throw this.closeError ?? new HarnessError("disconnected", "harness connection closed");
   }
 
   /**

@@ -158,13 +158,17 @@ impl App {
                     return false;
                 }
                 let current = self.effort_requested.clone().or_else(|| self.reasoning_effort.clone());
+                let lang = self.language;
                 let matches = ranked
                     .into_iter()
                     .map(|level| {
-                        let mut description = super::effort::describe(level).to_string();
-                        if current.as_deref() == Some(level) {
-                            description = format!("current, {description}");
-                        }
+                        let desc = super::effort::describe_in(lang, level);
+                        let description = if current.as_deref() == Some(level) {
+                            crate::i18n::detail(lang, crate::i18n::DetailKey::EffortCurrentPrefix)
+                                .replace("{desc}", desc)
+                        } else {
+                            desc.to_string()
+                        };
                         row(level, description)
                     })
                     .collect();
@@ -257,7 +261,7 @@ impl App {
         if crate::mentions::searches(token) && self.mention_index.as_ref().is_none_or(|index| index.root() != root) {
             self.mention_index = Some(crate::mentions::Index::build(&root));
         }
-        crate::mentions::path_matches(token, &root, self.mention_index.as_ref())
+        crate::mentions::path_matches(token, &root, self.mention_index.as_ref(), self.language)
     }
 
     /// Take the row the popup has selected.
@@ -324,7 +328,10 @@ impl App {
     pub(crate) fn attach_image(&mut self, image: Result<crate::attachments::Image, crate::attachments::ImageError>) {
         match image.map(|image| self.attachments.attach_image(image)) {
             Ok(Some(anchor)) => self.insert_attachment(anchor),
-            Ok(None) => self.warn("image: this client has attached as many images as it can number"),
+            Ok(None) => self.warn(crate::i18n::session(
+                self.language,
+                crate::i18n::SessionKey::ImageCapReached,
+            )),
             Err(message) => self.warn(format!("image: {message}")),
         }
     }
@@ -333,7 +340,10 @@ impl App {
     pub(crate) fn attach_text(&mut self, text: String) {
         match self.attachments.attach_text(text) {
             Some(anchor) => self.insert_attachment(anchor),
-            None => self.warn("paste: this client has attached as many pastes as it can number"),
+            None => self.warn(crate::i18n::session(
+                self.language,
+                crate::i18n::SessionKey::PasteCapReached,
+            )),
         }
     }
 

@@ -78,12 +78,7 @@ impl Steer {
     }
 }
 
-/// What the warning says when a message no turn read comes back.
-const UNCONFIRMED: &str =
-    "no turn read a message sent into the session and the harness no longer holds it; it is back in the editor";
-
-/// What the warning says when a message of a session the client left comes back.
-const LEFT_BEHIND: &str = "a message sent into the session you left was not read there; it is back in the editor";
+use crate::i18n::{self, SessionKey};
 
 impl App {
     /// Whether a submitted message steers rather than starts a turn.
@@ -121,7 +116,7 @@ impl App {
         steer.belongs_to(self.session_id.as_deref())
     }
 
-    fn steer_index(&self, id: &str) -> Option<usize> {
+    pub(crate) fn steer_index(&self, id: &str) -> Option<usize> {
         self.steers.iter().position(|steer| steer.id == id)
     }
 
@@ -216,7 +211,7 @@ impl App {
         let steer = self.steers.remove(index);
         if !self.in_force(&steer) {
             self.put_in_editor(vec![steer.message.display]);
-            self.warn(format!("{message}; it is back in the editor"));
+            self.warn(i18n::session(self.language, SessionKey::SteerBackInEditor).replace("{message}", message));
             return;
         }
         // The row stays: it is a queued row again, now a follow-up.
@@ -257,6 +252,14 @@ impl App {
             self.pending_turn = true;
             self.transcript.begin_turn();
             self.session_status = Some("generating".to_string());
+        }
+    }
+
+    /// Show a message another window sent, without what the harness added to it,
+    /// as the stored conversation shows it.
+    pub(crate) fn show_sent_elsewhere(&mut self, text: &str) {
+        if let Some(text) = crate::sdk_bridge::strip_user_system_reminders(text) {
+            self.transcript.push_user(text);
         }
     }
 
@@ -375,15 +378,16 @@ impl App {
             self.put_in_editor(to_editor);
         }
         if already_read > 0 {
-            self.transcript.push_notice(format!(
-                "{already_read} message(s) were already read by the turn and stay in the conversation"
-            ));
+            self.transcript.push_notice(
+                i18n::session(self.language, SessionKey::SteerAlreadyRead)
+                    .replace("{count}", &already_read.to_string()),
+            );
         }
         if unconfirmed {
-            self.warn(UNCONFIRMED);
+            self.warn(i18n::session(self.language, SessionKey::SteerUnconfirmed));
         }
         if left_behind {
-            self.warn(LEFT_BEHIND);
+            self.warn(i18n::session(self.language, SessionKey::SteerLeftBehind));
         }
     }
 
@@ -444,7 +448,7 @@ impl App {
         }
         if !texts.is_empty() {
             self.put_in_editor(texts);
-            self.warn(UNCONFIRMED);
+            self.warn(i18n::session(self.language, SessionKey::SteerUnconfirmed));
         }
     }
 
@@ -487,7 +491,10 @@ impl App {
                 self.transcript.push_queued(message.display.clone());
                 self.queue.push(message);
             }
-            self.warn("the harness connection is gone; the messages wait for it to come back");
+            self.warn(crate::i18n::action(
+                self.language,
+                crate::i18n::ActionKey::QueueDisconnected,
+            ));
             return None;
         }
         self.resend_held = false;
@@ -556,8 +563,10 @@ impl App {
             return None;
         }
         self.turn_end = Some(WithdrawPurpose::Resend);
-        self.transcript
-            .push_notice("stopping the turn to deliver the queued messages now");
+        self.transcript.push_notice(crate::i18n::action(
+            self.language,
+            crate::i18n::ActionKey::QueueStoppingToDeliver,
+        ));
         Some(Action::Cancel)
     }
 
@@ -608,7 +617,8 @@ impl App {
             });
         }
         let Some(last) = self.queue.len().checked_sub(1) else {
-            self.transcript.push_notice("no message is queued");
+            self.transcript
+                .push_notice(crate::i18n::action(self.language, crate::i18n::ActionKey::QueueEmpty));
             return None;
         };
         let row = self.queued_occurrence(last);
@@ -707,7 +717,7 @@ impl App {
         });
         if !texts.is_empty() {
             self.put_in_editor(texts);
-            self.warn(LEFT_BEHIND);
+            self.warn(i18n::session(self.language, SessionKey::SteerLeftBehind));
         }
     }
 
@@ -728,5 +738,36 @@ impl App {
         }
         self.turn_end = Some(asked.unwrap_or(WithdrawPurpose::Resend));
         self.sweep_steers();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use horon_agent_sdk::api::ApiEvent;
+
+    /// A message another window sent, which started a turn or joined a running one,
+    /// stands before its answer here too.
+    #[test]
+    fn a_message_of_another_window_is_shown() {
+        let (_sender, receiver) = std::sync::mpsc::channel();
+        let mut app = App::new("socket · session".to_string(), receiver);
+        let joined = |id: &str, text: Option<&str>| ApiEvent::SoftInterruptInjected {
+            session_id: "s1".into(),
+            client_ids: vec![id.into()],
+            point: "B".into(),
+            tools_skipped: None,
+            notice: None,
+            display_role: None,
+            text: text.map(str::to_string),
+        };
+        app.apply_event(&ApiEvent::PeerUserMessage {
+            session_id: "s1".into(),
+            text: "starts\n\n<system-reminder>\nadded\n</system-reminder>".into(),
+        });
+        app.apply_event(&joined("elsewhere", Some("joins")));
+        app.apply_event(&joined("older-daemon", None));
+        let user = |text: &str| crate::transcript::Item::User(text.to_string());
+        assert_eq!(app.transcript.items(), [user("starts"), user("joins")]);
     }
 }

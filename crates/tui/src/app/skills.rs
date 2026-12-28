@@ -14,12 +14,6 @@ use crate::commands::Skill;
 use crate::overlays::picker::{Kind, Picker, Row};
 use crate::sdk_bridge::SkillRow;
 
-/// The title the list is drawn with.
-const TITLE: &str = "Skills";
-
-/// What the list says when the harness reported no skill at all.
-const EMPTY: &str = "the harness reported no skills";
-
 impl App {
     /// `/skills`: the list as last reported, refreshed when the answer comes.
     ///
@@ -28,11 +22,16 @@ impl App {
     /// and waiting for a round trip would hide names the client already has.
     pub(crate) fn open_skills(&mut self) -> Option<Action> {
         let rows = self.skill_rows();
-        self.picker = Some(if rows.is_empty() {
-            Picker::loading(Kind::Skills, TITLE, EMPTY)
-        } else {
-            Picker::new(Kind::Skills, TITLE, rows, EMPTY)
-        });
+        let title = crate::i18n::ui(self.language, crate::i18n::UiKey::PickerTitleSkills);
+        let empty = crate::i18n::screen(self.language, crate::i18n::ScreenKey::PickerEmptySkills);
+        self.picker = Some(
+            if rows.is_empty() {
+                Picker::loading(Kind::Skills, title, empty)
+            } else {
+                Picker::new(Kind::Skills, title, rows, empty)
+            }
+            .with_language(self.language),
+        );
         Some(Action::Skills)
     }
 
@@ -69,8 +68,14 @@ fn skill_row(skill: &SkillRow) -> Row {
     // The name is the label and the value; the description is the second
     // column. Neither the path nor the tool list is searchable: a filter on
     // either would keep every skill read from the same directory.
-    Row::new(skill.name.clone(), skill.name.clone())
-        .with_detail(skill.description.clone())
+    let label = crate::overlays::picker_draw::sanitize_picker_line(&skill.name);
+    let detail = skill
+        .description
+        .lines()
+        .next()
+        .map_or_else(String::new, crate::overlays::picker_draw::sanitize_picker_line);
+    Row::new(label, skill.name.clone())
+        .with_detail(detail)
         .with_preview(skill_preview(skill))
 }
 
@@ -81,16 +86,32 @@ fn skill_row(skill: &SkillRow) -> Row {
 /// editor rather than acting.
 fn skill_preview(skill: &SkillRow) -> Vec<String> {
     let mut lines = Vec::with_capacity(4);
-    if !skill.description.is_empty() {
-        lines.push(skill.description.clone());
+    for desc_line in skill
+        .description
+        .lines()
+        .map(crate::overlays::picker_draw::sanitize_picker_line)
+        .filter(|line| !line.is_empty())
+    {
+        lines.push(desc_line);
     }
     if let Some(path) = &skill.path {
-        lines.push(format!("path: {path}"));
+        lines.push(format!(
+            "path: {}",
+            crate::overlays::picker_draw::sanitize_picker_line(path)
+        ));
     }
     if !skill.allowed_tools.is_empty() {
-        lines.push(format!("allowed tools: {}", skill.allowed_tools.join(", ")));
+        let tools: Vec<String> = skill
+            .allowed_tools
+            .iter()
+            .map(|tool| crate::overlays::picker_draw::sanitize_picker_line(tool))
+            .collect();
+        lines.push(format!("allowed tools: {}", tools.join(", ")));
     }
-    lines.push(format!("enter puts /skill:{} in the draft", skill.name));
+    lines.push(format!(
+        "enter puts /skill:{} in the draft",
+        crate::overlays::picker_draw::sanitize_picker_line(&skill.name)
+    ));
     lines
 }
 

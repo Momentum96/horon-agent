@@ -464,9 +464,14 @@ fn soft_interrupt_injected_closes_open_text_and_carries_ids() {
         if matches!(&text.event, ApiEvent::TextDone { .. })
             && serde_json::to_value(&interrupt.event).unwrap() == json!({
                 "ev": "soft_interrupt_injected", "session_id": "s1",
-                "client_ids": ["f1", "f2"], "point": "D"
+                "client_ids": ["f1", "f2"], "point": "D", "text": "first\n\nsecond"
             })),
         "{frames:?}"
+    );
+    let frames = state.legacy_event_to_api(&json!({"type": "peer_user_message", "content": "from elsewhere"}));
+    assert_eq!(
+        serde_json::to_value(&frames[0].event).unwrap(),
+        json!({"ev": "peer_user_message", "session_id": "s1", "text": "from elsewhere"})
     );
 
     for (point, role, expected_notice) in [
@@ -479,7 +484,7 @@ fn soft_interrupt_injected_closes_open_text_and_carries_ids() {
         }));
         assert!(
             matches!(&frames[..], [frame] if matches!(&frame.event,
-            ApiEvent::SoftInterruptInjected { client_ids, display_role, point: actual, notice, .. }
+            ApiEvent::SoftInterruptInjected { client_ids, display_role, point: actual, notice, text: None, .. }
                 if client_ids.is_empty() && display_role.as_deref() == Some(role)
                     && actual == point && notice.as_deref() == expected_notice)),
             "{frames:?}"
@@ -509,6 +514,58 @@ fn requests_for_another_session_do_not_hit_the_attached_one() {
         }
         other => panic!("expected an error frame, got {other:?}"),
     }
+}
+
+/// A create or an attach on the wire moves the connection before the next
+/// request arrives, so a message for the old session would run in the new one.
+#[test]
+fn a_message_sent_while_the_connection_moves_does_not_run_in_the_new_session() {
+    for moving in [
+        json!({"req": "create_session", "id": 1}),
+        json!({"req": "attach_session", "id": 1, "session_id": "s2"}),
+    ] {
+        let mut state = state_with_session();
+        let sent = state.api_request_to_legacy(&moving);
+        assert!(matches!(sent[0], Outbound::Legacy(_)), "{sent:?}");
+        let out = state.api_request_to_legacy(&json!({
+            "req": "send_message", "id": 2, "session_id": "s1", "content": "for s1",
+        }));
+        assert!(
+            matches!(
+                only_reply_event(out),
+                ApiEvent::Error { code: ErrorCode::UnknownSession, message, .. } if message.contains("one connection")
+            ),
+            "{moving}"
+        );
+    }
+
+    // The first message may follow a create without waiting for the answer.
+    let mut state = BridgeState::default();
+    state.api_request_to_legacy(&json!({"req": "create_session", "id": 1}));
+    let out = state.api_request_to_legacy(&json!({"req": "send_message", "id": 2, "session_id": "", "content": "hi"}));
+    assert!(matches!(out[0], Outbound::Legacy(_)), "{out:?}");
+}
+
+/// A reload answers with its result and a `done`, and neither ends the turn
+/// this connection is watching.
+#[test]
+fn the_done_of_a_reload_ends_no_turn() {
+    let mut state = state_with_session();
+    state.runtime_commands_supported = true;
+    state.legacy_event_to_api(&json!({"type": "text_delta", "text": "working"}));
+    let sent = state.api_request_to_legacy(&json!({
+        "req": "runtime_command", "id": 1, "session_id": "s1", "command": "server_reload",
+    }));
+    let Outbound::Legacy(request) = &sent[0] else {
+        panic!("{sent:?}");
+    };
+    let id = request["id"].clone();
+    assert!(state.legacy_event_to_api(&json!({"type": "done", "id": id})).is_empty());
+    let end = state.legacy_event_to_api(&json!({"type": "done", "id": 0}));
+    assert!(
+        matches!(end.last().map(|frame| &frame.event), Some(ApiEvent::TurnDone { .. })),
+        "{end:?}"
+    );
 }
 
 // --- Capabilities added to close the API coverage gaps --------------------
@@ -873,4 +930,61 @@ fn pending_request_gauge_rises_on_a_request_and_falls_on_its_reply() {
         drained.pending_requests, 0,
         "the daemon reply drains the outstanding request"
     );
+}
+
+/// A path the daemon would accept and every tool would then fail on is refused
+/// up front, and a directory that exists still reaches the daemon.
+#[test]
+fn create_session_refuses_a_directory_it_cannot_work_in() {
+    let root = std::env::temp_dir().join(format!("harness-create-dir-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let file = root.join("file.txt");
+    std::fs::write(&file, "x").unwrap();
+    let create = |dir: &Path| {
+        BridgeState::default()
+            .api_request_to_legacy(&json!({"req": "create_session", "id": 7, "working_dir": dir.to_str().unwrap()}))
+    };
+    for (dir, why) in [
+        (root.join("missing"), "does not exist"),
+        (file, "is not a directory"),
+        (PathBuf::from("relative/dir"), "must be an absolute path"),
+    ] {
+        let out = create(&dir);
+        let [Outbound::Reply(frame)] = out.as_slice() else {
+            panic!("expected one refusal for {dir:?}");
+        };
+        let frame = serde_json::to_value(frame).unwrap();
+        assert_eq!(frame["code"], "invalid_request", "{frame}");
+        assert!(frame["message"].as_str().unwrap().contains(why), "{frame}");
+    }
+    let accepted = create(&root);
+    std::fs::remove_dir_all(&root).unwrap();
+    assert!(matches!(&accepted[0], Outbound::Legacy(subscribe) if subscribe["type"] == "subscribe"));
+}
+
+#[test]
+fn unsolicited_history_push_translates_to_history_event() {
+    let mut state = state_with_session();
+    let frames = state.legacy_event_to_api(&json!({
+        "type": "history",
+        "id": 0,
+        "session_id": "s1",
+        "messages": [
+            {"role": "user", "content": "keep-1"},
+            {"role": "assistant", "content": "keep-2"}
+        ],
+        "images": []
+    }));
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].reply_to, None);
+    match &frames[0].event {
+        ApiEvent::History {
+            session_id, messages, ..
+        } => {
+            assert_eq!(session_id, "s1");
+            let contents: Vec<&str> = messages.iter().map(|m| m.content.as_str()).collect();
+            assert_eq!(contents, vec!["keep-1", "keep-2"]);
+        }
+        other => panic!("expected ApiEvent::History push, got {other:?}"),
+    }
 }

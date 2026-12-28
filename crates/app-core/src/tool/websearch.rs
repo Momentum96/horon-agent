@@ -27,7 +27,12 @@ impl Default for WebSearchTool {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WebSearchInput {
+    #[serde(default, rename = "intent")]
+    _intent: Option<String>,
+    #[serde(default, rename = "accept_large_output")]
+    _accept_large_output: Option<bool>,
     query: String,
     #[serde(default)]
     num_results: Option<usize>,
@@ -94,7 +99,11 @@ impl Tool for WebSearchTool {
 
     async fn execute(&self, input: Value, _ctx: ToolContext) -> Result<ToolOutput> {
         let params: WebSearchInput = serde_json::from_value(input)?;
-        let num_results = params.num_results.unwrap_or(8).min(20);
+        let query = params.query.trim();
+        if query.is_empty() {
+            anyhow::bail!("query must not be empty");
+        }
+        let num_results = params.num_results.unwrap_or(8).clamp(1, 20);
 
         let config = crate::config::config();
         let engines = local_engine_order(
@@ -103,66 +112,91 @@ impl Tool for WebSearchTool {
         );
 
         let market = params.bing_market.as_deref().unwrap_or(&config.websearch.bing_market);
-        let mut last_error = None;
-        let mut results = Vec::new();
+        let mut tried = Vec::new();
         for (index, engine) in engines.into_iter().enumerate() {
-            let allow_bing_api = index == 0;
-            match self
-                .search_with_engine(
-                    engine,
-                    &params.query,
-                    num_results,
-                    BingSearchOptions {
-                        market,
-                        configured_api_key: config.websearch.bing_api_key.as_deref(),
-                        api_key_env: &config.websearch.bing_api_key_env,
-                    },
-                    allow_bing_api,
-                )
-                .await
-            {
-                Ok(found) => {
-                    if !found.is_empty() {
-                        results = found;
-                        break;
-                    }
+            let options = BingSearchOptions {
+                market,
+                configured_api_key: config.websearch.bing_api_key.as_deref(),
+                api_key_env: &config.websearch.bing_api_key_env,
+            };
+            let search = self.search_with_engine(engine, query, num_results, options, index == 0);
+            let answer = match tokio::time::timeout(ENGINE_TIMEOUT, search).await {
+                Ok(answer) => answer,
+                Err(_) => Err(anyhow::anyhow!("no answer in {} seconds", ENGINE_TIMEOUT.as_secs())),
+            };
+            match answer {
+                Ok(found) if !found.is_empty() => {
+                    return Ok(ToolOutput::new(show_results(query, engine, &found, &tried)));
                 }
-                Err(err) => last_error = Some(err),
+                answer => tried.push((engine, answer.err())),
             }
         }
-
-        if results.is_empty()
-            && let Some(err) = last_error
-        {
-            return Err(err);
-        }
-
-        if results.is_empty() {
-            return Ok(ToolOutput::new(format!(
-                "No results found for: {}\n\n\
-                 If results are consistently empty on this machine, the default \
-                 DuckDuckGo/Bing engines may be blocked here by TLS fingerprinting \
-                 or IP reputation (common on Linux/servers). Workaround:\n\
-                 - Point at a SearXNG instance: set `websearch.searxng_url` (or \
-                 HORON_AGENT_SEARXNG_URL) and use engine \"searxng\".",
-                params.query
-            )));
-        }
-
-        let mut output = format!("Search results for: {}\n\n", params.query);
-
-        for (i, result) in results.iter().enumerate() {
-            output.push_str(&format!(
-                "{}. **{}**\n   {}\n   {}\n\n",
-                i + 1,
-                result.title,
-                result.url,
-                result.snippet
-            ));
-        }
-
-        Ok(ToolOutput::new(output))
+        nothing_found(query, &tried).map(ToolOutput::new)
     }
+}
+
+/// How long one engine may take. The next one is asked after it.
+const ENGINE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Some endpoints return whole pages. Those are for `webfetch` to read.
+const MAX_TITLE_CHARS: usize = 200;
+const MAX_SNIPPET_CHARS: usize = 600;
+
+/// An engine that gave no results, and its error if it had one.
+type Tried = (WebSearchEngine, Option<anyhow::Error>);
+
+fn show_results(query: &str, engine: WebSearchEngine, results: &[SearchResult], tried: &[Tried]) -> String {
+    let mut output = format!("Search results for: {query}\n");
+    if tried.iter().any(|(_, error)| error.is_some()) {
+        output.push_str(&format!("(From {}, after:\n{})\n", engine.as_str(), list_tried(tried)));
+    }
+    for (i, result) in results.iter().enumerate() {
+        let title = shortened(&result.title, MAX_TITLE_CHARS);
+        let snippet = shortened(&result.snippet, MAX_SNIPPET_CHARS);
+        output.push_str(&format!("\n{}. **{title}**\n   {}\n   {snippet}\n", i + 1, result.url));
+    }
+    output
+}
+
+/// The answer when no engine has results: an error if none could look.
+fn nothing_found(query: &str, tried: &[Tried]) -> Result<String> {
+    let list = list_tried(tried);
+    if tried.iter().all(|(_, error)| error.is_some()) {
+        anyhow::bail!(
+            "No search engine could be used:\n{list}\n\
+             DuckDuckGo and Bing block some machines, servers above all. A SearXNG instance \
+             (`[websearch] searxng_url`) or a JSON endpoint (`[websearch.custom]`) works there."
+        );
+    }
+    Ok(format!(
+        "No results found for: {query}\n{list}\nTry other words or another `engine`."
+    ))
+}
+
+fn list_tried(tried: &[Tried]) -> String {
+    let lines = tried.iter().map(|(engine, error)| match error {
+        Some(error) => format!("- {}: {error:#}", engine.as_str()),
+        None => format!("- {}: no results", engine.as_str()),
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+/// `text` on one line, without the marks engines put around the words found.
+fn shortened(text: &str, limit: usize) -> String {
+    let marked = search_regex::highlight().map_or(text.into(), |mark| mark.replace_all(text, ""));
+    let line = marked.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(limit) {
+        Some((end, _)) => format!("{}...", &line[..end]),
+        None => line,
+    }
+}
+
+/// Whether `url` is on `domain` or one of its subdomains.
+fn is_on(url: &str, domain: &str) -> bool {
+    let parsed = reqwest::Url::parse(url);
+    parsed.is_ok_and(|url| {
+        let host = url.host_str().unwrap_or("");
+        host == domain || host.strip_suffix(domain).is_some_and(|rest| rest.ends_with('.'))
+    })
 }
 
 impl WebSearchTool {
@@ -223,7 +257,7 @@ impl WebSearchTool {
             return Err(anyhow::anyhow!(
                 "DuckDuckGo served an anti-bot challenge page ({reason}) instead of \
                  results. This is commonly caused by TLS fingerprinting or IP \
-                 reputation on Linux. Falling back to another engine if configured."
+                 reputation on Linux."
             ));
         }
 
@@ -354,11 +388,13 @@ impl WebSearchTool {
             .await?;
 
         if !response.status().is_success() {
-            return Err(anyhow::anyhow!(
-                "SearXNG search failed with status {} (endpoint: {endpoint}). \
-                 Ensure the instance has the JSON format enabled in its settings.",
-                response.status()
-            ));
+            let disabled = response.status() == reqwest::StatusCode::FORBIDDEN;
+            let hint = if disabled {
+                ". Its settings may not allow the JSON format"
+            } else {
+                ""
+            };
+            anyhow::bail!("status {} from {endpoint}{hint}", response.status());
         }
 
         let parsed: SearxngResponse = response.json().await.map_err(|err| {
@@ -502,6 +538,7 @@ fn custom_http_client() -> Result<&'static reqwest::Client> {
 }
 
 async fn search_custom(config: &CustomWebSearchConfig, query: &str, count: usize) -> Result<Vec<SearchResult>> {
+    let count = count.clamp(1, 20);
     let client = custom_http_client()?;
     let request = custom_request(client, config, query, count, |name| {
         match std::env::var(name) {
@@ -556,9 +593,9 @@ fn parse_custom_results(body: &Value, config: &CustomWebSearchConfig, count: usi
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             Some(SearchResult {
-                title: title.into(),
+                title: html_decode(title),
                 url: url.into(),
-                snippet: snippet.into(),
+                snippet: html_decode(snippet),
             })
         })
         .take(count)
@@ -568,21 +605,16 @@ fn parse_custom_results(body: &Value, config: &CustomWebSearchConfig, count: usi
 /// Map a parsed SearXNG JSON response to `SearchResult`s, dropping entries with
 /// empty URLs and capping to `num_results`.
 fn parse_searxng_results(response: SearxngResponse, num_results: usize) -> Vec<SearchResult> {
-    response
-        .results
-        .into_iter()
-        .filter(|r| !r.url.trim().is_empty())
-        .take(num_results)
-        .map(|r| SearchResult {
-            title: if r.title.trim().is_empty() {
-                r.url.clone()
-            } else {
-                r.title
-            },
-            url: r.url,
-            snippet: r.content.unwrap_or_default(),
+    let found = response.results.into_iter().filter_map(|result| {
+        let url = result.url.filter(|url| !url.trim().is_empty())?;
+        let title = result.title.filter(|title| !title.trim().is_empty());
+        Some(SearchResult {
+            title: html_decode(title.as_ref().unwrap_or(&url)),
+            snippet: html_decode(&result.content.unwrap_or_default()),
+            url,
         })
-        .collect()
+    });
+    found.take(num_results).collect()
 }
 
 mod search_regex {
@@ -614,6 +646,7 @@ mod search_regex {
     );
     static_regex!(result_snippet, r#"(?s)<a[^>]*class="result__snippet"[^>]*>(.*?)</a>"#);
     static_regex!(tag, r"<[^>]+>");
+    static_regex!(highlight, r"(?i)</?(?:b|strong|em|mark)>");
     static_regex!(
         bing_result_block,
         r#"(?s)<li[^>]*class="[^"]*\bb_algo\b[^"]*"[^>]*>(.*?)</li>"#
@@ -634,13 +667,12 @@ struct SearxngResponse {
     results: Vec<SearxngResult>,
 }
 
+/// Every field may be missing or null: engines behind the instance fill in
+/// what they have.
 #[derive(Deserialize)]
 struct SearxngResult {
-    #[serde(default)]
-    title: String,
-    #[serde(default)]
-    url: String,
-    #[serde(default)]
+    title: Option<String>,
+    url: Option<String>,
     content: Option<String>,
 }
 
@@ -704,7 +736,7 @@ fn parse_bing_html_results(html: &str, max_results: usize) -> Vec<SearchResult> 
         // redirect carrying the target as `u=a1<base64url>`. Read the target
         // from it; any other bing.com link (an ad) is still skipped.
         let url = bing_click_target(&href).unwrap_or(href);
-        if !url.starts_with("http") || url.contains("bing.com") {
+        if !url.starts_with("http") || is_on(&url, "bing.com") {
             continue;
         }
         let title = html_decode(&tag_re.replace_all(&link[2], ""));
@@ -751,26 +783,27 @@ fn parse_ddg_results(html: &str, max_results: usize) -> Vec<SearchResult> {
     };
 
     let links: Vec<_> = result_link.captures_iter(html).collect();
-    let snippets: Vec<_> = result_snippet.captures_iter(html).collect();
+    let end_of = |found: &regex::Captures<'_>| found.get(0).map_or(0, |all| all.end());
+    let start_of = |found: &regex::Captures<'_>| found.get(0).map_or(html.len(), |all| all.start());
 
     for (i, link_cap) in links.iter().enumerate() {
         if results.len() >= max_results {
             break;
         }
 
-        let url = decode_ddg_url(&link_cap[1]);
+        let href = html_decode(&link_cap[1]);
+        let url = decode_ddg_url(&href);
         let title = html_decode(&tag.replace_all(&link_cap[2], ""));
 
-        if !url.starts_with("http") || url.contains("duckduckgo.com") {
+        if !url.starts_with("http") || is_on(&url, "duckduckgo.com") {
             continue;
         }
 
-        let snippet = if i < snippets.len() {
-            let raw = &snippets[i][1];
-            html_decode(&tag.replace_all(raw, ""))
-        } else {
-            String::new()
-        };
+        // A result may have no snippet. The next one's isn't its own.
+        let own = &html[end_of(link_cap)..links.get(i + 1).map_or(html.len(), start_of)];
+        let snippet = result_snippet
+            .captures(own)
+            .map_or_else(String::new, |found| html_decode(&tag.replace_all(&found[1], "")));
 
         results.push(SearchResult { title, url, snippet });
     }
@@ -819,17 +852,10 @@ fn decode_ddg_url(url: &str) -> String {
     }
 }
 
+/// Many endpoints return the entities of the page also in JSON.
 fn html_decode(s: &str) -> String {
-    s.replace("&nbsp;", " ")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&#x27;", "'")
-        .replace("&apos;", "'")
-        .trim()
-        .to_string()
+    let decoded = super::webfetch::html::decode_entities(s);
+    decoded.replace('\u{a0}', " ").trim().to_string()
 }
 
 /// Engines the local tool tries, in order. `native` is provider-side and never

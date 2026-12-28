@@ -16,9 +16,13 @@ use super::client_lifecycle_tool_move::move_tool_to_background;
 use super::client_lightweight_control::{
     LightweightControlContext, handle_lightweight_control_request, parse_swarm_spawn_mode,
 };
+use super::client_rewind::{
+    PendingRewindCancel, RewindCancelDisposition, RewindRequestContext, cancel_pending_rewind_summary, handle_rewind,
+    handle_rewind_undo,
+};
 use super::client_session::{handle_clear_session, handle_reload, handle_resume_session, handle_subscribe};
 use super::client_state::{handle_get_history, handle_get_model_catalog, handle_get_state};
-use super::client_writer::write_direct_event;
+use super::client_writer::{undecodable_request, write_direct_event};
 use super::comm_await::{CommAwaitMembersContext, handle_comm_await_members};
 use super::comm_control::{
     handle_comm_assign_next, handle_comm_assign_role, handle_comm_assign_task, handle_comm_task_control,
@@ -30,6 +34,7 @@ use super::comm_sync::{
     handle_comm_status, handle_comm_summary,
 };
 use super::foreground_state::HistoryIds;
+use super::peers::Peers;
 use super::provider_control::{
     available_models_catalog, handle_invalidate_openai_usage, handle_notify_auth_changed, handle_set_model,
     handle_set_reasoning_effort, try_available_models_catalog,
@@ -411,10 +416,6 @@ async fn refresh_session_control_handle(
     let agent_guard = match agent.try_lock() {
         Ok(agent_guard) => agent_guard,
         Err(_) => {
-            crate::logging::warn(&format!(
-                "refresh_session_control_handle: waiting for busy agent lock for session {}; cancel/control requests on this connection may be delayed",
-                session_id
-            ));
             let fallback_stop_signal = shutdown_signals.read().await.get(session_id).cloned();
             let fallback_soft_interrupt_queue = soft_interrupt_queues.read().await.get(session_id).cloned();
             if let Some(soft_interrupt_queue) = fallback_soft_interrupt_queue {
@@ -425,19 +426,23 @@ async fn refresh_session_control_handle(
                 // turn-cancel registry (issue #428), so a detached signal is a
                 // safe stand-in.
                 let stop_signal = fallback_stop_signal.unwrap_or_else(|| {
-                    crate::logging::warn(&format!(
-                        "refresh_session_control_handle: no registered shutdown signal for busy session {}; using detached signal (cancels reach the running turn via the turn cancel registry)",
+                    crate::logging::debug(&format!(
+                        "refresh_session_control_handle: no registered shutdown signal for busy session {}; using detached signal",
                         session_id
                     ));
                     InterruptSignal::new()
                 });
-                crate::logging::warn(&format!(
+                crate::logging::debug(&format!(
                     "refresh_session_control_handle: using lock-free cancel-only control handle for busy session {} after {}ms",
                     session_id,
                     started.elapsed().as_millis()
                 ));
                 return SessionControlHandle::cancel_only(session_id, soft_interrupt_queue, stop_signal);
             }
+            crate::logging::warn(&format!(
+                "refresh_session_control_handle: waiting for busy agent lock for session {}; cancel/control requests on this connection may be delayed",
+                session_id
+            ));
             let agent_guard = agent.lock().await;
             crate::logging::warn(&format!(
                 "refresh_session_control_handle: acquired agent lock for session {} after {}ms",
@@ -550,15 +555,7 @@ pub(super) async fn handle_client(
                 break request;
             }
             Err(error) => {
-                write_direct_event(
-                    &writer,
-                    &ServerEvent::Error {
-                        id: 0,
-                        message: format!("Invalid request: {}", error),
-                        retry_after_secs: None,
-                    },
-                )
-                .await?;
+                write_direct_event(&writer, &undecodable_request(&line, &error)).await?;
             }
         }
     };
@@ -588,6 +585,7 @@ pub(super) async fn handle_client(
     let mut client_is_processing = false;
     let (processing_done_tx, mut processing_done_rx) = mpsc::unbounded_channel::<(u64, Result<()>, Option<String>)>();
     let mut processing_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut rewind_summary_cancel: Option<PendingRewindCancel> = None;
     let mut processing_message_id: Option<u64> = None;
     let mut processing_session_id: Option<String> = None;
     // Set by a turn task once it holds the agent; reset whenever one is
@@ -835,7 +833,8 @@ pub(super) async fn handle_client(
     // (e.g. when Copilot finishes async init after the initial History was sent)
     let mut bus_rx = Bus::global().subscribe();
 
-    let (pending_asks, ask_req_tx, ask_forwarder) = spawn_ask_forwarder(client_event_tx.clone());
+    let (pending_asks, ask_req_tx, ask_forwarder) =
+        spawn_ask_forwarder(client_connection_id.clone(), client_event_tx.clone());
 
     // Do not drain global bus traffic until the client has completed its first
     // subscribe. Under heavy swarm file-activity load, ignored bus frames can
@@ -987,12 +986,7 @@ pub(super) async fn handle_client(
             match decode_request(&line) {
                 Ok(r) => r,
                 Err(e) => {
-                    let event = ServerEvent::Error {
-                        id: 0,
-                        message: format!("Invalid request: {}", e),
-                        retry_after_secs: None,
-                    };
-                    let json = encode_event(&event);
+                    let json = encode_event(&undecodable_request(&line, &e));
                     let mut w = writer.lock().await;
                     if w.write_all(json.as_bytes()).await.is_err() {
                         break;
@@ -1096,6 +1090,9 @@ pub(super) async fn handle_client(
                 stop_turn,
                 request_decoded_at.elapsed().as_millis()
             ));
+            if matches!(&request, Request::Cancel { .. }) {
+                cancel_pending_rewind_summary(&mut rewind_summary_cancel, RewindCancelDisposition::Cancelled);
+            }
             if !stop_turn {
                 // Nothing to stop: the run the caller named is not the one
                 // running. The Ack above is the whole reply, so the successor
@@ -1333,15 +1330,14 @@ pub(super) async fn handle_client(
             continue;
         }
 
+        let request = super::comm_target::by_session_id(request, &swarm_members).await;
         match request {
             Request::ConfigureTools { .. } | Request::ListTools { .. } | Request::ToolResult { .. } => unreachable!("SDK controls dispatched before acknowledgment"),
-            Request::ClientResponse { .. }
-            | Request::DeleteSession { .. }
-            | Request::PackageControl { .. }
-            | Request::ConfigureA2ui { .. }
-            | Request::A2uiEvent { .. } => {
-                unreachable!("dispatched earlier")
+            // Reaches here only from a connection that already attached a session.
+            Request::DeleteSession { id, session_id, confirm } => {
+                super::client_session_delete::handle_delete_session(id, session_id, confirm, &sessions, &client_connections, &client_event_tx).await;
             }
+            Request::ClientResponse { .. } | Request::PackageControl { .. } | Request::ConfigureA2ui { .. } | Request::A2uiEvent { .. } => unreachable!("dispatched earlier"),
             Request::Message {
                 id,
                 content,
@@ -1352,6 +1348,7 @@ pub(super) async fn handle_client(
                 expected_run_id,
             } => {
                 prepared_disconnect = false;
+                cancel_pending_rewind_summary(&mut rewind_summary_cancel, RewindCancelDisposition::Superseded);
                 if no_reply {
                     append_context_message(
                         id,
@@ -1414,17 +1411,9 @@ pub(super) async fn handle_client(
                 if processing_message_id == Some(id) && v2_message.is_some() {
                     last_v2_message = v2_message;
                 }
-                // Other windows attached to this session only see the turn's
-                // stream events, never the message that started it. Tell them
-                // so the prompt (or auto-poke notice) shows up everywhere.
-                if processing_message_id == Some(id) && !peer_content.trim().is_empty() {
-                    super::state::fanout_peer_client_event(
-                        &swarm_members,
-                        &client_session_id,
-                        &client_connection_id,
-                        ServerEvent::PeerUserMessage {
-                            content: peer_content,
-                        },
+                if processing_message_id == Some(id) {
+                    super::peers::show_prompt(
+                        &swarm_members, &client_session_id, &client_connection_id, peer_content,
                     )
                     .await;
                 }
@@ -1503,6 +1492,7 @@ pub(super) async fn handle_client(
                     if let Some(handle) = prewarm_task.take() {
                         handle.abort();
                     }
+                    let peer_content = content.clone();
                     start_processing_message(
                         ProcessingMessage {
                             id,
@@ -1535,6 +1525,12 @@ pub(super) async fn handle_client(
                         },
                     )
                     .await;
+                    if processing_message_id == Some(id) {
+                        super::peers::show_prompt(
+                            &swarm_members, &client_session_id, &client_connection_id, peer_content,
+                        )
+                        .await;
+                    }
                     if !client_is_processing {
                         let mut connections = client_connections.write().await;
                         if let Some(info) = connections.get_mut(&client_connection_id) {
@@ -1576,6 +1572,7 @@ pub(super) async fn handle_client(
             }
 
             Request::Clear { id } => {
+                cancel_pending_rewind_summary(&mut rewind_summary_cancel, RewindCancelDisposition::Superseded);
                 if reject_if_agent_busy_for_request(
                     id,
                     "clear",
@@ -1593,8 +1590,6 @@ pub(super) async fn handle_client(
                         &mut client_session_id,
                         &client_connection_id,
                         &agent,
-                        &provider,
-                        &registry,
                         &sessions,
                         &shutdown_signals,
                         &soft_interrupt_queues,
@@ -1620,135 +1615,72 @@ pub(super) async fn handle_client(
             }
 
             Request::Rewind { id, message_index, summarize } => {
-                if client_is_processing {
-                    let _ = client_event_tx.send(ServerEvent::Error {
-                        id,
-                        message: "Cannot rewind while a turn is processing.".to_string(),
-                        retry_after_secs: None,
-                    });
-                    continue;
-                }
-
-                let rewind_result = {
-                    let mut agent_guard = agent.lock().await;
-                    agent_guard.rewind_to_message_with_summary(message_index, summarize)
-                };
-
-                match rewind_result {
-                    Ok(removed) => {
-                        crate::logging::info(&format!(
-                            "Rewound session {} to message {} (removed {})",
-                            client_session_id, message_index, removed
-                        ));
-                        if handle_get_history(
-                            id,
-                            &client_session_id,
-                            client_is_processing,
-                            &agent,
-                            &provider,
-                            &sessions,
-                            &client_connections,
-                            &client_count,
-                            &writer,
-                            &server_name,
-                            &server_icon,
-                            None,
-                            HistoryIds::for_connection(
-                                acp_v2.load(Ordering::Acquire),
-                                history_message_ids.load(Ordering::Acquire),
-                            ),
-                        )
-                        .await
-                        .is_err()
-                        {
-                            break;
-                        }
-                        // The truncated History replaces the client transcript
-                        // (dropping the inline plan graph); re-send the plan so
-                        // the diagram comes back.
-                        send_swarm_plan_to_session(
-                            &client_session_id,
-                            &swarm_members,
-                            &swarm_plans,
-                        )
-                        .await;
-                    }
-                    Err(message) => {
-                        let _ = client_event_tx.send(ServerEvent::Error {
-                            id,
-                            message: message.to_string(),
-                            retry_after_secs: None,
-                        });
-                    }
+                if !handle_rewind(
+                    id,
+                    message_index,
+                    summarize,
+                    &mut rewind_summary_cancel,
+                    RewindRequestContext {
+                        client_session_id: &client_session_id,
+                        client_connection_id: &client_connection_id,
+                        client_is_processing,
+                        agent: &agent,
+                        provider: &provider,
+                        sessions: &sessions,
+                        client_connections: &client_connections,
+                        client_count: &client_count,
+                        writer: &writer,
+                        swarm_members: &swarm_members,
+                        swarm_plans: &swarm_plans,
+                        client_event_tx: &client_event_tx,
+                        server_name: &server_name,
+                        server_icon: &server_icon,
+                        history_ids: HistoryIds::for_connection(
+                            acp_v2.load(Ordering::Acquire),
+                            history_message_ids.load(Ordering::Acquire),
+                        ),
+                    },
+                )
+                .await
+                {
+                    break;
                 }
             }
 
             Request::RewindUndo { id } => {
-                if client_is_processing {
-                    let _ = client_event_tx.send(ServerEvent::Error {
-                        id,
-                        message: "Cannot undo rewind while a turn is processing.".to_string(),
-                        retry_after_secs: None,
-                    });
-                    continue;
-                }
-
-                let undo_result = {
-                    let mut agent_guard = agent.lock().await;
-                    agent_guard.undo_rewind()
-                };
-
-                match undo_result {
-                    Ok(restored) => {
-                        crate::logging::info(&format!(
-                            "Undid rewind for session {} (restored {})",
-                            client_session_id, restored
-                        ));
-                        if handle_get_history(
-                            id,
-                            &client_session_id,
-                            client_is_processing,
-                            &agent,
-                            &provider,
-                            &sessions,
-                            &client_connections,
-                            &client_count,
-                            &writer,
-                            &server_name,
-                            &server_icon,
-                            None,
-                            HistoryIds::for_connection(
-                                acp_v2.load(Ordering::Acquire),
-                                history_message_ids.load(Ordering::Acquire),
-                            ),
-                        )
-                        .await
-                        .is_err()
-                        {
-                            break;
-                        }
-                        // Same as rewind: restore the inline plan graph after
-                        // the transcript replacement.
-                        send_swarm_plan_to_session(
-                            &client_session_id,
-                            &swarm_members,
-                            &swarm_plans,
-                        )
-                        .await;
-                    }
-                    Err(message) => {
-                        let _ = client_event_tx.send(ServerEvent::Error {
-                            id,
-                            message,
-                            retry_after_secs: None,
-                        });
-                    }
+                if !handle_rewind_undo(
+                    id,
+                    &mut rewind_summary_cancel,
+                    RewindRequestContext {
+                        client_session_id: &client_session_id,
+                        client_connection_id: &client_connection_id,
+                        client_is_processing,
+                        agent: &agent,
+                        provider: &provider,
+                        sessions: &sessions,
+                        client_connections: &client_connections,
+                        client_count: &client_count,
+                        writer: &writer,
+                        swarm_members: &swarm_members,
+                        swarm_plans: &swarm_plans,
+                        client_event_tx: &client_event_tx,
+                        server_name: &server_name,
+                        server_icon: &server_icon,
+                        history_ids: HistoryIds::for_connection(
+                            acp_v2.load(Ordering::Acquire),
+                            history_message_ids.load(Ordering::Acquire),
+                        ),
+                    },
+                )
+                .await
+                {
+                    break;
                 }
             }
 
             Request::Ping { id } => {
                 let event = super::session_connections::connection_presence_pong(id, &client_connections, &swarm_members).await;
-                if super::client_writer::write_direct_event(&writer, &event).await.is_err() {
+                if write_direct_event(&writer, &event).await.is_err() {
                     break;
                 }
             }
@@ -1802,6 +1734,7 @@ pub(super) async fn handle_client(
                 memory_protocol_mode,
             } => {
                 prepared_disconnect = false;
+                cancel_pending_rewind_summary(&mut rewind_summary_cancel, RewindCancelDisposition::Superseded);
                 if let Err(message) =
                     validated_subscribe_working_dir(
                         subscribe_working_dir.as_deref(), requested_continuation,
@@ -2070,7 +2003,11 @@ pub(super) async fn handle_client(
                     crate::tool::ask_bridge::clear(&session, token);
                 }
                 if supports_ask_requests {
-                    let token = crate::tool::ask_bridge::install(&client_session_id, ask_req_tx.clone());
+                    let token = crate::tool::ask_bridge::install_for_connection(
+                        &client_session_id,
+                        &client_connection_id,
+                        ask_req_tx.clone(),
+                    );
                     ask_installation = Some((client_session_id.clone(), token));
                 }
                 // ACP connections own their bridges by token, so a re-subscribe
@@ -2284,7 +2221,8 @@ pub(super) async fn handle_client(
                 if let Some(handle) = prewarm_task.take() {
                     handle.abort();
                 }
-                handle_set_model(id, model, &agent, &client_event_tx).await;
+                let peers = Peers::of(&swarm_members, &client_session_id, &client_connection_id).await;
+                handle_set_model(id, model, &agent, &client_event_tx, peers).await;
                 prewarm_task = Some(spawn_deferred_prewarm(&agent));
             }
 
@@ -2321,7 +2259,8 @@ pub(super) async fn handle_client(
                 if let Some(target_session_id) = target_session_id {
                     let target_agent = { sessions.read().await.get(&target_session_id).cloned() };
                     if let Some(target_agent) = target_agent {
-                        handle_set_reasoning_effort(id, effort, &target_agent, &client_event_tx).await;
+                        let peers = Peers::of(&swarm_members, &target_session_id, &client_connection_id).await;
+                        handle_set_reasoning_effort(id, effort, &target_agent, &client_event_tx, peers).await;
                     } else {
                         let _ = client_event_tx.send(ServerEvent::ReasoningEffortChanged {
                             id,
@@ -2330,7 +2269,8 @@ pub(super) async fn handle_client(
                         });
                     }
                 } else {
-                    handle_set_reasoning_effort(id, effort, &agent, &client_event_tx).await;
+                    let peers = Peers::of(&swarm_members, &client_session_id, &client_connection_id).await;
+                    handle_set_reasoning_effort(id, effort, &agent, &client_event_tx, peers).await;
                 }
             }
 
@@ -2555,8 +2495,11 @@ pub(super) async fn handle_client(
                 request_id,
                 decision,
             } => {
-                let bridge =
-                    crate::tool::permission_bridge::bridge_for_connection(&client_session_id, &client_connection_id);
+                let bridge = crate::tool::permission_bridge::bridge_for_decision(
+                    &client_session_id,
+                    &client_connection_id,
+                    &request_id,
+                );
                 handle_permission_decision(id, request_id, decision, &client_event_tx, bridge.as_deref());
             }
 
@@ -2624,12 +2567,12 @@ pub(super) async fn handle_client(
                         return answer;
                     }
                     let mut guard = super::runtime_commands::try_lock_for_command(&agent, parsed, || client_is_processing || crate::turn_cancel_registry::has_active_turn(&client_session_id), AGENT_LOCK_BACKGROUND_WAIT).await.ok_or_else(|| anyhow::anyhow!("Session is busy. Retry this runtime command after the current turn."))?;
-                    super::runtime_commands::execute(&mut guard, parsed, &args, swarm_enabled, serde_json::Value::Null).await
+                    super::runtime_commands::execute_reachable(&mut guard, parsed, &args, swarm_enabled, &swarm_members).await
                 }.await;
                 match result {
                     Ok((data, message)) if !data.is_null() => { let _ = client_event_tx.send(ServerEvent::RuntimeCommandResult { id, command, data, message }); },
                     Ok(_) => {},
-                    Err(error) => { let _ = client_event_tx.send(ServerEvent::Error { id, message: error.to_string(), retry_after_secs: None }); },
+                    Err(error) => { let _ = client_event_tx.send(ServerEvent::Error { id, message: format!("{error:#}"), retry_after_secs: None }); },
                 }
             }
             request @ Request::NotifySession { .. } => {
@@ -3409,6 +3352,7 @@ pub(super) async fn handle_client(
     }.await;
 
     drop(_sdk_connection_guard);
+    cancel_pending_rewind_summary(&mut rewind_summary_cancel, RewindCancelDisposition::Disconnected);
 
     // Everything this connection installed for its session goes with the
     // socket, on every exit path: the idle path below returns before the
@@ -3764,25 +3708,21 @@ async fn start_processing_message(
         return;
     }
 
+    // Every client that watched the session continues it after a reload. The first
+    // one does, and the others follow that turn.
+    if let Some(reminder) = system_reminder.as_deref()
+        && !super::reload_recovery::accepts_continuation(client_session_id, reminder)
+        && content.is_empty()
+    {
+        return;
+    }
+
     let claim_session_id = client_session_id.to_string();
     let turn_owner = turn_owner.map(str::to_string);
 
     *state.client_is_processing = true;
     *state.message_id = Some(id);
     *state.session_id = Some(client_session_id.to_string());
-
-    if let Some(reminder) = system_reminder.as_deref()
-        && let Err(error) = super::reload_recovery::mark_delivered_if_matching_continuation(
-            client_session_id,
-            reminder,
-            "client_message_accepted",
-        )
-    {
-        crate::logging::warn(&format!(
-            "Failed to mark reload recovery intent delivered for accepted message session={} id={}: {}",
-            client_session_id, id, error
-        ));
-    }
 
     update_member_status(
         client_session_id,
@@ -3874,8 +3814,8 @@ async fn start_processing_message(
                     .continue_run(expected_run_id, event_tx, Some(report), decision)
                     .await
                 {
-                    crate::agent::run_journal::ContinuationOutcome::Continued => TurnBegin::Ran {
-                        result: Ok(()),
+                    crate::agent::run_journal::ContinuationOutcome::Continued(result) => TurnBegin::Ran {
+                        result,
                         start_message_index,
                         pending_queue,
                     },
@@ -4157,6 +4097,7 @@ async fn cancel_processing_message(
         *state.task = None;
         *state.client_is_processing = false;
         if let Some(session_id) = state.session_id.take() {
+            super::reload_recovery::note_stopped(&session_id);
             update_member_status(
                 &session_id,
                 "stopped",
@@ -4230,6 +4171,7 @@ async fn cancel_processing_message(
             // cancels before the busy turn observed them (issue #428).
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             reset_control.reset_cancel_if_epoch(cancel_epoch);
+            super::reload_recovery::note_stopped(&reset_control.session_id);
         });
         *state.client_is_processing = false;
         let status_session_id = state

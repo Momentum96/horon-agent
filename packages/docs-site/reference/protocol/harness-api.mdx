@@ -7,7 +7,7 @@ The local harness API uses the same frames on Unix sockets and Windows named pip
 
 A client may read and write at the same time: the SDK client parks one thread in a read for the next frame while another writes a request, and the Windows pipe is opened for overlapped I/O so the pending read never holds the write behind it.
 
-The harness API is at **1.33** (`crates/harness-api/src/lib.rs`). Send one JSON object per line (64 MiB maximum including the newline), after the authorization line on TCP. Use major version `1` for `min_version` and `max_version` in `hello` and `v: 1` on every frame. Check `hello_ok.capabilities` on each connection before using optional features. Match replies by `reply_to` and skip unknown fields and event kinds.
+The harness API is at **1.35** (`crates/harness-api/src/lib.rs`). Send one JSON object per line (64 MiB maximum including the newline), after the authorization line on TCP. Use major version `1` for `min_version` and `max_version` in `hello` and `v: 1` on every frame. Check `hello_ok.capabilities` on each connection before using optional features. Match replies by `reply_to` and skip unknown fields and event kinds.
 
 ## Contents
 
@@ -23,7 +23,7 @@ The harness API is at **1.33** (`crates/harness-api/src/lib.rs`). Send one JSON 
 This build has no interactive login flow. The SDK exposes two things about credentials.
 
 - `HoronAgentClient::set_api_key(provider, key)` (TypeScript `setApiKey`) writes the key into horon-agent's owner-only credential store (a `SetApiKey` request with a `credential_updated` response) and re-reads the provider credentials. The key never appears in a response or a log.
-- `notify_auth_changed(provider)` (TypeScript `notifyAuthChanged`) is the notice to re-read the credential files after the user logged in to OAuth with another tool. It sends no credentials itself, and the bridge advertises this through `auth_changed_notification`.
+- `notify_auth_changed(provider)` (TypeScript `notifyAuthChanged`) is the notice to re-read the credential files after the user logged in to OAuth with another tool. It sends no credentials itself, needs no attached session, and the bridge advertises this through `auth_changed_notification`. Live sessions keep their model.
 
 The SDK neither issues nor refreshes OAuth tokens. The launch option `inherit_logins` (on by default) links the user's existing CLI credential files into the instance, and model requests use those files as they are (`crates/agent-sdk/src/launch.rs`). Model calls go directly to the configured `[providers.<name>]` endpoint over the wire its `type` selects (`openai-compatible`, `openai-responses`, `anthropic-compatible`, or `gemini-compatible`), so this build has no model runtime that authenticates with OAuth. The `openai-oauth:` prefix still exists, but with that runtime gone it fails before the call (`packages/docs-site/reference/provider/model.mdx`).
 
@@ -321,6 +321,10 @@ the conversation where it was:
 | Nothing to discard | Rewound, nothing appended |
 | Completion failed | Rewound, nothing appended; the reason appears in `status_detail` on the `history` reply and in the daemon log |
 | Completion cancelled | Rewound, nothing appended |
+
+`clear`, `rewind` and `rewind_undo` answer once the daemon has done the edit or
+refused it, for example with an `error` while a turn is running. With `summarize`
+the answer therefore waits for the report, so allow for it in the request timeout.
 
 The appended report is not a visible transcript message and not a rewind target,
 so a later `/rewind N` counts the same entries it counted before. `rewind_undo`
@@ -624,6 +628,8 @@ harness API never carried them.
 
 Clients that consume live process output include `background_output_v1` in `hello.event_capabilities`. The bridge sends `background_output` events only to attached clients that requested the capability. An event carries `session_id` and bounded `text` identifying the job, stdout or stderr, and the matching line. Completion results and persisted job output keep their existing paths.
 
+The same event carries two other notices for the user of a session: what a `monitor` reported, and what an awaited swarm child brought back. The second is one line when the agent goes on with the result, and the whole report, over several lines, when it does not, as after `/review`.
+
 ## Cancellable work (protocol 1.22)
 
 Protocol 1.22 added cancellation for running work.
@@ -848,8 +854,8 @@ The layer is decided from evidence, strongest first:
    read as one document, and only when the declared value is one the daemon
    applies and renders the value in force. A file that does not parse supplied
    nothing, so its rows read as `default`, and neither does a declared value the
-   daemon rejects — `approval_mode = "nonsense"`, for example, falls back to the
-   default without making the file the source of that default.
+   daemon rejects — `approval_mode = "nonsense"`, for example, is read as `all`
+   without making the file the source of that value.
 4. `default` — the shipped value.
 
 The rows describe the daemon's own configuration. A session that changes a value
@@ -943,7 +949,7 @@ A session holds several heads after a branched import or after a turn is appende
 
 ### History
 
-`get_history` is unchanged and still returns the whole visible conversation history. A history row keeps `content` exactly as before; when a stored assistant row also carries a reasoning trace, it adds an `answer` field with the visible text blocks joined, so a client that needs the answer itself does not have to interpret the daemon's reasoning markup. Rows without reasoning omit the field. A row may also carry `message_id`, the session's stored id of the message it was rendered from: the bridge asks the daemon for those ids, so it is present on rows from a daemon that reports them and absent on synthetic rows and on rows from an older daemon. A `tool` row may also carry `tool`, the stored call it was rendered from: `call_id`, `name`, `input` (the arguments as the JSON text the model sent) and `is_error` (present and `true` only for a failed result), so a client can draw a resumed call the way it drew the live one; `content` keeps the result text. `get_history_page` is the bounded read a UI wants on long sessions. It takes `session_id`, an optional `head_event_id` (defaulting to the selected head), the opaque continuation value `before_event_id`, and `limit` (default 50, maximum 200). The response is a `SessionHistoryPage` with a fixed `head`, a list of page messages from oldest to newest, and a `next_cursor` to pass back as `before_event_id`. Pin `head_event_id` while the user scrolls. A cursor with a pinned head points at the same history even after the selection changes.
+`get_history` is unchanged and still returns the whole visible conversation history. A history row keeps `content` exactly as before; when a stored assistant row also carries a reasoning trace, it adds an `answer` field with the visible text blocks joined, so a client that needs the answer itself does not have to interpret the daemon's reasoning markup. Rows without reasoning omit the field. A row may also carry `message_id`, the session's stored id of the message it was rendered from: the bridge asks the daemon for those ids, so it is present on rows from a daemon that reports them and absent on synthetic rows and on rows from an older daemon. A `tool` row may also carry `tool`, the stored call it was rendered from: `call_id`, `name`, `input` (the arguments as the JSON text the model sent) and `is_error` (present and `true` only for a failed result), so a client can draw a resumed call the way it drew the live one; `content` keeps the result text. `get_history_page` is the bounded read a UI wants on long sessions. It takes `session_id`, an optional `head_event_id` (defaulting to the selected head), the opaque continuation value `before_event_id`, and `limit` (default 50, maximum 200). The response is a `SessionHistoryPage` with a fixed `head`, a list of page messages from oldest to newest, and a `next_cursor` to pass back as `before_event_id`. Pin `head_event_id` while the user scrolls. A cursor with a pinned head points at the same history even after the selection changes. A page holds the stored rows as they are, so it also carries the context the daemon adds under the `user` role: those rows start with `<system-reminder>` and a UI leaves them out. `get_history` and `peek_session` already do.
 
 ### Replication
 
@@ -951,7 +957,7 @@ A session holds several heads after a branched import or after a turn is appende
 
 ### Markdown transcript
 
-`export_session_markdown` takes `session_id` and replies with a `session_markdown` event carrying the whole readable transcript in `markdown`. Each turn is a `### User` or `### Assistant` heading followed by its content: text verbatim, a tool call as a fenced JSON block, a tool result as a fenced block, and an image or audio block as a short placeholder. Secrets are redacted with the same pattern table the disk path uses, so a token that never reached the event log cannot appear in the transcript. A tool result longer than 4 KiB is cut at a UTF-8 boundary and replaced with a `… (truncated, N bytes total)` marker.
+`export_session_markdown` takes `session_id` and replies with a `session_markdown` event carrying the whole readable transcript in `markdown`. Each message is a `### User`, `### Assistant` or, for tool results, `### Tool` heading followed by its content: text verbatim, a tool call as a fenced JSON block, a tool result as a fenced block, and an image or audio block as a short placeholder. Secrets are redacted with the same pattern table the disk path uses, so a token that never reached the event log cannot appear in the transcript. A tool result longer than 4 KiB is cut at a UTF-8 boundary and replaced with a `… (truncated, N bytes total)` marker.
 
 The reply is not part of the replication protocol and needs no `protocol_version`. It requires `session_replication_v1`, the capability that already gates the other stored-session reads. An unknown session answers `unknown_session`, the same error the other reads use. `horon export <session-id> [--out <path>]` writes identical bytes, because both call one renderer; `--json` wraps them as `{"session_id": ..., "markdown": ...}`, and `--json --out <path>` writes that JSON payload to `<path>` (overwriting an existing Markdown target) while printing a JSON summary (`session_id`, `out`, `format`, `bytes`) to stdout.
 
@@ -997,6 +1003,14 @@ it holds one daemon connection for that client. When the client goes away the
 bridge closes its daemon leg and keeps listening on the socket; only a bridge
 that fails to bind or loses its listener exits.
 
+Before a session is attached, the daemon serves one request per connection and
+closes it. The bridge dials the daemon again behind the same API connection, so a
+client can send `delete_session`, `notify_auth_changed` or a refused
+`attach_session` one after another. A daemon that has stopped ends the API
+connection with `daemon connection closed`, and the next `hello` makes
+`horon api-bridge` start the daemon again before it answers. A `hello` is refused
+only when that start fails or takes longer than 30 seconds.
+
 The client half of that rule is easy to get wrong in a test harness: splitting a
 socket into read and write halves does not make each half an independent
 connection, so dropping only the write half leaves the stream open, no FIN
@@ -1019,6 +1033,16 @@ The `ask` tool shows a person a question and waits for the answer. The daemon dr
 | `supports_permission_requests` | boolean | `false` | This connection prompts on `approval_pending` and answers with `permission_response` interactively |
 
 Both flags default to `false` for each connection. Without an interactive question handler, `ask_policy` applies. To answer `approval_pending`, copy its `session_id` and `request_id` into the request. Set `decision` to `allow`, `allow_always`, `allow_path`, `allow_folder` or `deny`. The bridge translates the public request into the daemon’s internal message (`crates/harness-api-server/src/translate.rs`).
+
+`approval_pending` names the tool that waits in `action`, and since protocol 1.34 the call itself:
+
+| Field | Type | When absent | Meaning |
+| --- | --- | --- | --- |
+| `tool_call_id` | string | An older daemon | `call_id` of the call that waits: the gated call, or the `toolbox`, `codemode`, `batch` or `eval` call it runs inside |
+| `summary` | string | The arguments of `tool_call_id` say it | What is asked: the command, path or arguments of a call made inside another one, or the description `request_permission` was given |
+| `message_pending` | boolean | `false` | Another client's turn asks while a message this connection sent still waits. `run()` with automatic approval leaves the question to that client |
+
+Show `summary` when it is there and the arguments of `tool_call_id` otherwise, so two parallel calls of one tool are never mixed up. Secrets in `summary` are redacted, and one longer than 2,000 characters ends with the number of characters left out. Without `tool_call_id`, only the tool is known.
 
 ```json
 {"v":1,"id":12,"req":"permission_response","session_id":"s-1","request_id":"approval-1","decision":"deny"}
@@ -1048,7 +1072,13 @@ All three requests are additive. A client that sends none of them keeps working,
 - Request bodies serialize with `#[serde(tag = "req", rename_all = "snake_case")]`, so field names are snake_case.
 - Unknown fields are ignored, and unknown event kinds are skipped.
 - A failure arrives as `{"ev":"error","code":...,"message":...}`. The `ErrorCode` values these surfaces use are `invalid_request`, `unknown_session` and `internal`.
+- A field with the wrong type, or a value the server does not know, is refused as `invalid_request` under the id of the request that has it.
 - A request that names a session takes `session_id`. A missing session answers `unknown_session` rather than an empty result, because "this session wrote nothing" and "no such session exists" are different facts.
+- A message sent while another client's turn runs waits for it. The end of that turn arrives as `turn_done` with `message_pending: true`; the turn of the waiting message follows and ends with a `turn_done` without the field.
+- When another client starts a turn, protocol 1.35 sends its message as `peer_user_message` with `session_id` and `text`, before the events of the turn. The client that sent the message does not get the event.
+- When another client clears or rewinds the session, a `history` event brings the messages that remain, none after `clear`. A model or effort another client chooses arrives as `model_info`.
+- A connection is on one session. `create_session` and `attach_session` move it, and a request for the session it was on is `unknown_session` from the moment the move is sent. Use one connection for each session you run at the same time.
+- A client may attach while a turn runs. After the `attached` reply it receives the running response from its beginning, as ordinary `reasoning_delta`, `text_delta` and tool events, and then the live events. `get_history` holds everything before that response. No event of the turn comes before the reply, and `turn_done` arrives when the turn really ends.
 - `session_id` also accepts a unique leading prefix of at least 6 characters. A full id always wins, and an id the connection already knows is never rewritten. A prefix several sessions share answers `unknown_session` with up to 10 candidates in `details.accepted_ids` and `details.store_code` set to `ambiguous_session`; the code itself stays `unknown_session`, so a client built against an older build still decodes the frame. A prefix that matches nothing keeps the plain `unknown_session` answer.
 
 ### usage_report
@@ -1090,7 +1120,7 @@ An unknown `session_id` is `unknown_session`.
 | `session_id` | string, may be absent | The session the report was narrowed to. Absent in a full report |
 | `sessions` | `UsageSession[]` | One row per session in scope, ordered by session id |
 | `totals` | `UsageTotals` | The sum across `sessions` |
-| `models` | `UsageModel[]` | Per-model totals, ordered by model id |
+| `models` | `UsageModel[]` | Per-model totals, ordered by model id. A request counts for the model that served it, so a session that switched models appears under each of them |
 | `context_window` | number, may be absent | Context window (tokens) of the attached session's active route. Absent means "unknown", not another model's default window |
 | `limits` | `UsageLimitInfo[]` | The limit list. This build has no account source that reports limits, so it is always an empty array |
 | `pricing` | string | Always `"unknown"`. This repository has no price table |
@@ -1110,7 +1140,7 @@ An unknown `session_id` is `unknown_session`.
 
 `UsageTotals` holds `input`, `output`, `cache_read_input` and `cache_creation_input` (each may be absent), plus `requests` and `sessions` (the number of sessions the sums cover, including sessions without usage).
 
-`UsageModel` holds `model` (`unknown` for a session whose metadata named no model), the same four token sums, `requests` and `sessions`.
+`UsageModel` holds `model` (`unknown` for a session whose metadata named no model), the same four token sums, `requests` and `sessions` (the number of sessions that used the model).
 
 `UsageLimitInfo` holds `name`, `used`, `limit`, `unit` (for example `usd`) and `resets_at` (RFC 3339). `used`, `limit` and `resets_at` are present only when the daemon reported them.
 
@@ -1297,6 +1327,7 @@ The four surfaces added by protocol minor 14. All four are **additive**, so a cl
 - A `SnapshotMarker` and a `Snapshot` never go to different connections. Only the connection that received the marker receives the snapshot.
 - Live events after a snapshot carry a `seq` issued by the observation owner. A client can prove "everything after N is newer" itself instead of guessing order.
 - `apply_control` has the server build the fingerprint. The same id with the same fingerprint replays the stored result, the same id with a different fingerprint is `conflict`, and a concurrent `applying` is `pending` without a second execution. Anything still applying at restart is sealed as `indeterminate` and never executed again. Invalid `apply_control` arguments (empty `operation_id`, empty `expected_run_id`, or empty `input_ids`) fail with `invalid_request`.
+- `create_session.working_dir` is an absolute path of an existing directory on the server's machine. A relative path, a missing path or a file fails with `invalid_request`. Without the field the session starts in the bridge's own directory.
 - Concurrent `create_session` and `attach_session` calls on one bridge connection keep separate wire correlation ids instead of overwriting an earlier in-flight attach.
 - An operation id outside the retention window is `unknown`. The SDK never retries automatically in that case.
 - The only supported actions are `abort_run(expected_run_id)` and `cancel_inputs(input_ids)`. Model changes, files, shells and arbitrary commands are not on this surface.
@@ -1308,7 +1339,7 @@ The four surfaces added by protocol minor 14. All four are **additive**, so a cl
 - Event definitions: `SnapshotMarker`, `Snapshot`, `RuntimeStateSummary` and `ControlReceipt` in `crates/harness-api/src/events.rs`, and the typed `approval_ack` and `failover_ack` events in the same file
 - Implementation: `crates/app-core/src/server/control_receipts.rs`, `crates/app-core/src/server/session_observation.rs`, `crates/base/src/durable_runtime/`
 - Capability constants: `CAPABILITY_DURABLE_RUNTIME_V1`, `CAPABILITY_MONITOR_V1`, `CAPABILITY_SNAPSHOT_MARKER_V1`, `CAPABILITY_ASK_RECEIPTS_V1` and `CAPABILITY_A2UI_V1` in `crates/harness-api/src/lib.rs`
-- Protocol version: `API_VERSION_MAJOR = 1`, `API_VERSION_MINOR = 33`
+- Protocol version: `API_VERSION_MAJOR = 1`, `API_VERSION_MINOR = 34`
 - A2UI surface & bridge translation: `ConfigureA2ui` and `A2uiEvent` in `crates/harness-api/src/requests.rs`, `A2uiEnvelope` in `crates/harness-api/src/events.rs`, `A2uiSessionCapabilities` in `crates/tool-types/src/a2ui.rs`, translated by `crates/harness-api-server/src/translate/a2ui.rs`
 - `[messages]` modes: `GetMessageModes` in `crates/harness-api/src/requests.rs`, the `MessageModes` reply in `crates/harness-api/src/events.rs`, answered by the bridge itself in `crates/harness-api-server/src/message_modes.rs`
 - Effective settings: `GetEffectiveSettings` in `crates/harness-api/src/requests.rs`, the `EffectiveSettings` reply and `EffectiveSetting` row in `crates/harness-api/src/effective_settings.rs`, answered by the daemon in `crates/base/src/effective_settings.rs` and `crates/app-core/src/server/effective_settings.rs`, forwarded by the bridge in `crates/harness-api-server/src/translate.rs`, gated by `CAPABILITY_EFFECTIVE_SETTINGS_V1` in `crates/harness-api/src/lib.rs`

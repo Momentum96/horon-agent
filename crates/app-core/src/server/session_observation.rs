@@ -135,6 +135,9 @@ pub(crate) fn observation_for(session_id: &str) -> Arc<SessionObservation> {
 /// at, which is what a live event carries so a client can place it against a
 /// snapshot boundary.
 pub(crate) fn observe_published(session_id: &str, event: &ServerEvent) -> u64 {
+    if let ServerEvent::History(history) = event {
+        return observation_for(session_id).replace_conversation(&history.messages);
+    }
     observation_for(session_id).observe_event(event_label(event))
 }
 
@@ -153,6 +156,11 @@ pub(crate) fn stamp_event_delivery(session_id: &str) -> u64 {
 /// Record the conversation a client is being shown as the observable state.
 pub(crate) fn observe_conversation(session_id: &str, messages: &[HistoryMessage]) -> u64 {
     observation_for(session_id).replace_conversation(messages)
+}
+
+/// The newest rows of the conversation a client was last shown.
+pub(crate) fn conversation(session_id: &str) -> Arc<Vec<HistoryMessage>> {
+    Arc::clone(&observation_for(session_id).lock().value.messages)
 }
 
 fn event_label(event: &ServerEvent) -> &'static str {

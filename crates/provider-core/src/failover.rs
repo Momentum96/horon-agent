@@ -2,6 +2,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+pub mod context_limit;
+
 const PROVIDER_FAILOVER_PROMPT_PREFIX: &str = "[horon-agent-provider-failover]";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -119,22 +121,8 @@ fn contains_independent_status_code(haystack: &str, code: &str) -> bool {
 pub fn classify_failover_error_message(message: &str) -> FailoverDecision {
     let lower = message.to_ascii_lowercase();
 
-    let request_size_or_context = [
-        "context length",
-        "context_length",
-        "context window",
-        "maximum context",
-        "prompt is too long",
-        "input is too long",
-        "too many tokens",
-        "max tokens",
-        "token limit",
-        "token_limit",
-        "413 payload too large",
-        "413 request entity too large",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
+    let request_size_or_context = context_limit::is_context_limit_error(&lower)
+        || lower.contains("max tokens")
         || contains_independent_status_code(&lower, "413");
     if request_size_or_context {
         return FailoverDecision::RetryNextProvider;
@@ -189,6 +177,33 @@ pub fn classify_failover_error_message(message: &str) -> FailoverDecision {
     FailoverDecision::None
 }
 
+/// Whether a failure says the provider, not the request, is the problem, so the
+/// same prompt can succeed at another one.
+///
+/// That is every class [`classify_failover_error_message`] marks the provider
+/// unavailable for (rate limit, quota, billing, credential), a server that
+/// answered 5xx or overloaded, and one that no connection could be made to, which
+/// never received the request. A prompt that is too long stays with compaction,
+/// and an unknown model, a refused request shape or a connection lost halfway
+/// stays with the caller: none of them proves that another provider would do
+/// better.
+pub fn provider_cannot_serve(message: &str) -> bool {
+    if classify_failover_error_message(message).should_mark_provider_unavailable() {
+        return true;
+    }
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("client error (connect)") {
+        return true;
+    }
+    let server_failed = ["overloaded", "service unavailable"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+        || ["500", "502", "503", "504"]
+            .iter()
+            .any(|code| contains_independent_status_code(&lower, code));
+    server_failed && classify_model_fallback_error_message(message)
+}
+
 /// Whether a failed model call may be retried on the next `fallback_models` entry.
 ///
 /// Only a capacity or availability signal on the model itself is worth a second
@@ -201,15 +216,6 @@ pub fn classify_model_fallback_error_message(message: &str) -> bool {
     let request_or_credential = [
         "invalid_request",
         "invalid request",
-        "context length",
-        "context_length",
-        "context window",
-        "maximum context",
-        "prompt is too long",
-        "input is too long",
-        "too many tokens",
-        "token limit",
-        "token_limit",
         "unauthorized",
         "forbidden",
         "authentication failed",
@@ -220,7 +226,8 @@ pub fn classify_model_fallback_error_message(message: &str) -> bool {
     .any(|needle| lower.contains(needle))
         || ["400", "401", "403", "413"]
             .iter()
-            .any(|code| contains_independent_status_code(&lower, code));
+            .any(|code| contains_independent_status_code(&lower, code))
+        || context_limit::is_context_limit_error(&lower);
     if request_or_credential {
         return false;
     }

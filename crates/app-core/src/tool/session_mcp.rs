@@ -32,8 +32,8 @@ use crate::extensions::package_snapshot::{PackageSession, lease_owner};
 use crate::hosting::HostingPolicy;
 use crate::mcp::hosted::{HostedOperation, HostedRequest};
 use crate::mcp::{
-    ContentBlock, McpClient, McpConfig, McpHandle, McpManager, McpServerConfig, McpToolDef, dispatch_names,
-    package_servers, render_resource_content, take_accept_large_output,
+    McpClient, McpConfig, McpHandle, McpManager, McpServerConfig, McpToolDef, dispatch_names, package_servers,
+    take_accept_large_output,
 };
 use crate::packages::{PackageKind, PackageMcpKind, PackageProcess, PackageRecord, PackageState, PackageStore};
 use crate::protocol::{ServerEvent, SessionMcpServer};
@@ -429,30 +429,8 @@ impl Tool for PackageTool {
         let accept_large_output = take_accept_large_output(&mut input);
         let result = self.handle.call_tool(&self.raw_name, input).await?;
 
-        let mut output_parts = Vec::new();
-        for block in result.content {
-            match block {
-                ContentBlock::Text { text } => output_parts.push(text),
-                ContentBlock::Image { data, mime_type } => {
-                    output_parts.push(format!("[Image: {} ({} bytes)]", mime_type, data.len()));
-                }
-                ContentBlock::Resource { resource } => output_parts.push(render_resource_content(resource)),
-            }
-        }
-
-        let output = output_parts.join("\n");
-        let output = if accept_large_output {
-            output
-        } else {
-            crate::mcp::budget::fit_to_budget(&output, crate::mcp::budget::MCP_RESULT_TOKEN_BUDGET)
-        };
         let title = format!("mcp:{}:{}", self.server, self.raw_name);
-
-        if result.is_error {
-            Ok(ToolOutput::new(format!("Error: {}", output)).with_title(title))
-        } else {
-            Ok(ToolOutput::new(output).with_title(title))
-        }
+        Ok(crate::mcp::tool_output(result, title, accept_large_output))
     }
 }
 

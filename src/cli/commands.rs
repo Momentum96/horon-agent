@@ -1,6 +1,6 @@
 #![cfg_attr(test, allow(clippy::await_holding_lock))]
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::Serialize;
 use std::io::Write;
 use std::net::ToSocketAddrs;
@@ -9,14 +9,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::{gateway, memory, storage};
 
 pub(super) mod a2ui_run;
+mod ambient_cli;
 mod auto_poke;
 pub(super) mod config_cli;
 mod early_commands;
 mod failover_preview;
+mod ndjson_state;
 pub(super) mod persona_cli;
 mod provider_setup;
 mod report_info;
 mod run_deadline;
+mod server_stop;
 mod session_delete;
 mod session_move;
 mod session_rename;
@@ -24,12 +27,14 @@ mod skills_cli;
 mod thoughts;
 mod tool_preview;
 
+pub use ambient_cli::{AmbientSubcommand, run_ambient_command, run_permissions_command};
+pub(crate) use server_stop::run_server_stop_command;
 pub(crate) use session_delete::run_session_delete_command;
 pub(crate) use session_move::run_session_move_command;
 pub(crate) use session_rename::run_session_rename_command;
 
 pub(crate) use super::sessions::run_session_command;
-pub(super) use run_deadline::{RunDeadlineExceeded, RunInterrupted, parse_run_duration};
+pub(super) use run_deadline::{RunDeadlineExceeded, RunInterrupted, parse_run_cost, parse_run_duration};
 
 pub(crate) use config_cli::ConfigCommand;
 pub(crate) use early_commands::{Early, run_early_command};
@@ -38,24 +43,6 @@ pub(crate) use persona_cli::PersonaCommand;
 pub(crate) use provider_setup::{ProviderAddOptions, run_provider_add_command, run_provider_diagnose_command};
 pub(crate) use skills_cli::run_skills_command;
 pub(crate) use tool_preview::run_preview_command;
-
-pub enum AmbientSubcommand {
-    Status,
-    Log,
-    Trigger,
-    Stop,
-}
-
-pub async fn run_ambient_command(cmd: AmbientSubcommand) -> Result<()> {
-    let debug_cmd = match cmd {
-        AmbientSubcommand::Status => "ambient:status",
-        AmbientSubcommand::Log => "ambient:log",
-        AmbientSubcommand::Trigger => "ambient:trigger",
-        AmbientSubcommand::Stop => "ambient:stop",
-    };
-
-    super::debug::run_debug_command(debug_cmd, "", None, None, false).await
-}
 
 pub enum MemorySubcommand {
     List {
@@ -82,6 +69,11 @@ pub enum MemorySubcommand {
     },
 }
 
+fn count_of_memories(count: usize) -> String {
+    let noun = if count == 1 { "memory" } else { "memories" };
+    format!("{count} {noun}")
+}
+
 pub async fn run_memory_command(cmd: MemorySubcommand) -> Result<()> {
     run_memory_command_for_dir(cmd, std::env::current_dir().ok()).await
 }
@@ -101,15 +93,11 @@ async fn run_memory_command_for_dir(cmd: MemorySubcommand, project_dir: Option<s
         MemorySubcommand::List { scope, tag } => {
             let mut all_memories: Vec<MemoryEntry> = Vec::new();
 
-            if (scope == "all" || scope == "project")
-                && let Ok(graph) = manager.load_project_graph()
-            {
-                all_memories.extend(graph.all_memories().cloned());
+            if scope == "all" || scope == "project" {
+                all_memories.extend(manager.load_project_graph()?.all_memories().cloned());
             }
-            if (scope == "all" || scope == "global")
-                && let Ok(graph) = manager.load_global_graph()
-            {
-                all_memories.extend(graph.all_memories().cloned());
+            if scope == "all" || scope == "global" {
+                all_memories.extend(manager.load_global_graph()?.all_memories().cloned());
             }
 
             if let Some(tag_filter) = tag {
@@ -121,7 +109,7 @@ async fn run_memory_command_for_dir(cmd: MemorySubcommand, project_dir: Option<s
             if all_memories.is_empty() {
                 println!("No memories found.");
             } else {
-                println!("Found {} memories:\n", all_memories.len());
+                println!("Found {}:\n", count_of_memories(all_memories.len()));
                 for entry in &all_memories {
                     let tags_str = if entry.tags.is_empty() {
                         String::new()
@@ -151,8 +139,8 @@ async fn run_memory_command_for_dir(cmd: MemorySubcommand, project_dir: Option<s
                             println!("No memories found matching '{}'", query);
                         } else {
                             println!(
-                                "Found {} memories matching '{}' (Jev relevance):\n",
-                                results.len(),
+                                "Found {} matching '{}' (Jev relevance):\n",
+                                count_of_memories(results.len()),
                                 query
                             );
                             for (entry, score) in results {
@@ -185,7 +173,11 @@ async fn run_memory_command_for_dir(cmd: MemorySubcommand, project_dir: Option<s
                         if results.is_empty() {
                             println!("No memories found matching '{}'", query);
                         } else {
-                            println!("Found {} memories matching '{}' (keyword):\n", results.len(), query);
+                            println!(
+                                "Found {} matching '{}' (keyword):\n",
+                                count_of_memories(results.len()),
+                                query
+                            );
                             for entry in results {
                                 let tags_str = if entry.tags.is_empty() {
                                     String::new()
@@ -200,9 +192,7 @@ async fn run_memory_command_for_dir(cmd: MemorySubcommand, project_dir: Option<s
                             }
                         }
                     }
-                    Err(e) => {
-                        eprintln!("Search failed: {}", e);
-                    }
+                    Err(e) => return Err(e.context("Memory search failed")),
                 }
             }
         }
@@ -210,19 +200,15 @@ async fn run_memory_command_for_dir(cmd: MemorySubcommand, project_dir: Option<s
         MemorySubcommand::Export { output, scope } => {
             let mut all_memories: Vec<memory::MemoryEntry> = Vec::new();
 
-            if (scope == "all" || scope == "project")
-                && let Ok(graph) = manager.load_project_graph()
-            {
-                all_memories.extend(graph.all_memories().cloned());
+            if scope == "all" || scope == "project" {
+                all_memories.extend(manager.load_project_graph()?.all_memories().cloned());
             }
-            if (scope == "all" || scope == "global")
-                && let Ok(graph) = manager.load_global_graph()
-            {
-                all_memories.extend(graph.all_memories().cloned());
+            if scope == "all" || scope == "global" {
+                all_memories.extend(manager.load_global_graph()?.all_memories().cloned());
             }
 
             let count = write_redacted_memory_export(&mut all_memories, std::path::Path::new(&output))?;
-            println!("Exported {} memories to {}", count, output);
+            println!("Exported {} to {}", count_of_memories(count), output);
         }
 
         MemorySubcommand::Import {
@@ -233,8 +219,10 @@ async fn run_memory_command_for_dir(cmd: MemorySubcommand, project_dir: Option<s
             if scope != "global" && project_dir.is_none() {
                 anyhow::bail!("cannot import project memories without a project directory");
             }
-            let content = std::fs::read_to_string(&input)?;
-            let memories: Vec<memory::MemoryEntry> = serde_json::from_str(&content)?;
+            let content = crate::restricted_paths::read_regular_file(std::path::Path::new(&input))
+                .with_context(|| format!("cannot read {input:?}"))?;
+            let memories: Vec<memory::MemoryEntry> =
+                serde_json::from_str(&content).with_context(|| format!("{input} is no memory export"))?;
 
             let mut imported = 0;
             let mut skipped = 0;
@@ -267,34 +255,19 @@ async fn run_memory_command_for_dir(cmd: MemorySubcommand, project_dir: Option<s
                 imported += 1;
             }
 
-            println!("Imported {} memories ({} skipped)", imported, skipped);
+            println!("Imported {} ({} skipped)", count_of_memories(imported), skipped);
         }
 
         MemorySubcommand::Stats => {
-            let mut project_count = 0;
-            let mut global_count = 0;
+            let project = manager.load_project_graph()?;
+            let global = manager.load_global_graph()?;
             let mut total_tags = std::collections::HashSet::new();
-            let mut categories: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-
-            if let Ok(graph) = manager.load_project_graph() {
-                project_count = graph.memory_count();
-                for entry in graph.all_memories() {
-                    for tag in &entry.tags {
-                        total_tags.insert(tag.clone());
-                    }
-                    *categories.entry(entry.category.to_string()).or_default() += 1;
-                }
+            let mut categories: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+            for entry in project.all_memories().chain(global.all_memories()) {
+                total_tags.extend(entry.tags.iter());
+                *categories.entry(entry.category.to_string()).or_default() += 1;
             }
-
-            if let Ok(graph) = manager.load_global_graph() {
-                global_count = graph.memory_count();
-                for entry in graph.all_memories() {
-                    for tag in &entry.tags {
-                        total_tags.insert(tag.clone());
-                    }
-                    *categories.entry(entry.category.to_string()).or_default() += 1;
-                }
-            }
+            let (project_count, global_count) = (project.memory_count(), global.memory_count());
 
             println!("Memory Statistics:");
             println!("  Project memories: {}", project_count);
@@ -326,15 +299,18 @@ async fn run_memory_command_for_dir(cmd: MemorySubcommand, project_dir: Option<s
 
 pub fn run_pair_command(list: bool, revoke: Option<String>) -> Result<()> {
     let mut registry = gateway::DeviceRegistry::load();
+    let style = super::output::stderr_style;
+    let (bold, dim, reset) = (style("\x1b[1m"), style("\x1b[2m"), style("\x1b[0m"));
+    let (cyan, green, yellow) = (style("\x1b[36m"), style("\x1b[32m"), style("\x1b[33m"));
 
     if list {
         if registry.devices.is_empty() {
             eprintln!("No paired devices.");
         } else {
-            eprintln!("\x1b[1mPaired devices:\x1b[0m\n");
+            eprintln!("{bold}Paired devices:{reset}\n");
             for device in &registry.devices {
                 let last_seen = &device.last_seen;
-                eprintln!("  \x1b[36m{}\x1b[0m  ({})", device.name, device.id);
+                eprintln!("  {cyan}{}{reset}  ({})", device.name, device.id);
                 eprintln!("    Paired: {}  Last seen: {}", device.paired_at, last_seen);
                 if let Some(ref apns) = device.apns_token {
                     eprintln!("    APNs: {}...", &apns[..apns.len().min(16)]);
@@ -350,24 +326,23 @@ pub fn run_pair_command(list: bool, revoke: Option<String>) -> Result<()> {
         registry.devices.retain(|d| d.id != *target && d.name != *target);
         if registry.devices.len() < before {
             registry.save()?;
-            eprintln!("\x1b[32m✓\x1b[0m Revoked device: {}", target);
-        } else {
-            eprintln!("\x1b[31m✗\x1b[0m No device found matching: {}", target);
+            eprintln!("{green}✓{reset} Revoked device: {}", target);
+            return Ok(());
         }
-        return Ok(());
+        anyhow::bail!("No paired device matches {target:?}; `horon pair --list` shows them");
     }
 
     let gw_config = &crate::config::config().gateway;
 
     if !gw_config.enabled {
-        eprintln!("\x1b[33m⚠\x1b[0m  Gateway is disabled. Enable it in ~/.horon/config.toml:\n");
-        eprintln!("    \x1b[2m[gateway]\x1b[0m");
-        eprintln!("    \x1b[2menabled = true\x1b[0m");
-        eprintln!("    \x1b[2mport = {}\x1b[0m\n", gw_config.port);
-        eprintln!("  Then restart the horon-agent server.\n");
+        anyhow::bail!(
+            "The gateway is disabled, so no device can pair. Set `enabled = true` under [gateway] in config.toml (port {}), restart the daemon with `horon server reload --force`, then run `horon pair` again",
+            gw_config.port
+        );
     }
 
     let code = registry.generate_pairing_code();
+    registry.save()?;
     let connect_host = resolve_connect_host(&gw_config.bind_addr);
     let pair_uri = format!(
         "horon-agent://pair?host={}&port={}&code={}",
@@ -375,23 +350,23 @@ pub fn run_pair_command(list: bool, revoke: Option<String>) -> Result<()> {
     );
 
     eprintln!();
-    eprintln!("  \x1b[1mScan with the horon-agent iOS app:\x1b[0m\n");
+    eprintln!("  {bold}Scan with the horon-agent iOS app:{reset}\n");
     eprintln!("  {}", pair_uri);
     eprintln!();
     eprintln!(
-        "  Pairing code:  \x1b[1;37m{} {}\x1b[0m   \x1b[2m(expires in 5 minutes)\x1b[0m",
+        "  Pairing code:  {bold}{} {}{reset}   {dim}(expires in 5 minutes){reset}",
         &code[..3],
         &code[3..]
     );
     let resolved_hint = format!("{}:{}", connect_host, gw_config.port);
     let bind_hint = format!("{}:{}", gw_config.bind_addr, gw_config.port);
-    eprintln!("  Connect host:  \x1b[36m{}\x1b[0m", resolved_hint);
+    eprintln!("  Connect host:  {cyan}{resolved_hint}{reset}");
     if connect_host != gw_config.bind_addr {
-        eprintln!("  Bind address:  \x1b[2m{}\x1b[0m", bind_hint);
+        eprintln!("  Bind address:  {dim}{bind_hint}{reset}");
     }
 
     if connect_host == gateway::UNKNOWN_CONNECT_HOST {
-        eprintln!("\n  \x1b[33mTip:\x1b[0m set HORON_AGENT_GATEWAY_HOST to your reachable Tailscale hostname.");
+        eprintln!("\n  {yellow}Tip:{reset} set HORON_AGENT_GATEWAY_HOST to your reachable Tailscale hostname.");
     }
 
     if (gw_config.bind_addr.as_str(), gw_config.port)
@@ -400,10 +375,7 @@ pub fn run_pair_command(list: bool, revoke: Option<String>) -> Result<()> {
         .and_then(|mut it| it.next())
         .is_none()
     {
-        eprintln!(
-            "  \x1b[33mWarning:\x1b[0m gateway bind address appears invalid: {}",
-            bind_hint
-        );
+        eprintln!("  {yellow}Warning:{reset} gateway bind address appears invalid: {bind_hint}");
     }
     eprintln!();
 
@@ -426,18 +398,6 @@ struct ModelListRouteReport {
     model: String,
     method: String,
     available: bool,
-}
-
-#[derive(Debug, Default)]
-struct NdjsonRunState {
-    text: String,
-    session_id: Option<String>,
-    upstream_provider: Option<String>,
-    connection_type: Option<String>,
-    connection_phase: Option<String>,
-    status_detail: Option<String>,
-    usage: crate::agent::TokenUsage,
-    approval_requests: std::collections::BTreeMap<String, String>,
 }
 
 pub fn run_provider_list_command(emit_json: bool) -> Result<()> {
@@ -485,7 +445,11 @@ pub fn run_server_promote_command(version: Option<&str>, emit_json: bool) -> Res
     }
 
     let version = match version {
-        Some(version) => version.to_string(),
+        // `--version` prints the tag; installed builds are named without its `v`.
+        Some(version) => match version.strip_prefix('v') {
+            Some(bare) if !crate::build::version_binary_path(version)?.exists() => bare.to_string(),
+            _ => version.to_string(),
+        },
         None => crate::build::read_current_version()?
             .ok_or_else(|| anyhow::anyhow!("No current version is installed; pass an installed VERSION explicitly"))?,
     };
@@ -767,157 +731,6 @@ async fn run_server_reload_command_to(
     })
 }
 
-/// Stop the running background server gracefully and clear its socket.
-///
-/// Intended for use after an upgrade so the next launch starts the freshly
-/// installed binary instead of a surviving daemon running old code (issue #291).
-///
-/// Steps:
-/// 1. Look up the daemon owning the active socket in the server registry and
-///    send it SIGTERM (the daemon has a graceful SIGTERM handler).
-/// 2. Wait for the listener to go away (bounded), escalating to SIGKILL only if
-///    the process refuses to exit.
-/// 3. Reap any leftover stale socket so a later launch binds cleanly.
-pub async fn run_server_stop_command(force: bool, emit_json: bool) -> Result<()> {
-    use std::time::{Duration, Instant};
-
-    if !force {
-        let msg = "`horon-agent server stop` terminates the daemon and drops any live headless/swarm sessions. \
-Prefer `horon-agent server reload` to pick up an upgrade gracefully. \
-Re-run with `--force` if you really want to stop the server.";
-        if emit_json {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "stopped": false,
-                    "force_required": true,
-                    "detail": msg,
-                })
-            );
-        } else {
-            eprintln!("{msg}");
-        }
-        return Ok(());
-    }
-
-    let socket = crate::server::socket_path();
-    let had_listener = crate::server::has_live_listener(&socket).await;
-    let server_info = crate::registry::find_server_by_socket_sync(&socket);
-
-    #[derive(Serialize)]
-    struct ServerStopReport {
-        socket: String,
-        had_listener: bool,
-        signaled_pid: Option<u32>,
-        stopped: bool,
-        reaped_socket: bool,
-        detail: String,
-    }
-
-    let mut signaled_pid: Option<u32> = None;
-    // Unix signals the group and can escalate to a forced kill; Windows
-    // terminates the tree immediately, so there is nothing to escalate.
-    let mut can_escalate = false;
-    let mut stopped = false;
-    let detail: String;
-
-    if let Some(info) = server_info.as_ref() {
-        let pid = info.pid;
-        if horon_agent_platform::is_process_running(pid) {
-            // The daemon spawns detached with setsid(), so it leads its own
-            // process group. Signal the group so any helper children exit too.
-            match horon_agent_platform::process::request_graceful_stop(pid) {
-                Ok(horon_agent_platform::process::StopRequest::Signaled) => {
-                    signaled_pid = Some(pid);
-                    can_escalate = true;
-                    detail = format!("Sent SIGTERM to horon-agent server (pid {pid}).");
-                }
-                Ok(horon_agent_platform::process::StopRequest::Terminated) => {
-                    signaled_pid = Some(pid);
-                    detail = format!("Terminated horon-agent server (pid {pid}).");
-                }
-                Err(e) => {
-                    detail = format!("Failed to signal horon-agent server (pid {pid}): {e}");
-                }
-            }
-        } else {
-            detail = format!("Registered horon-agent server (pid {pid}) is not running.");
-        }
-    } else if had_listener {
-        // A listener answers but no registry entry maps to it. We deliberately
-        // do not guess a pid; just reap the socket below once the listener is
-        // gone. (This is rare: a daemon that bound the socket but never wrote a
-        // registry entry.)
-        detail = "Found a live server socket with no registry entry.".to_string();
-    } else {
-        detail = "No running horon-agent server found.".to_string();
-    }
-
-    // Wait for the listener to disappear after signalling. Escalate to a forced
-    // kill once if the daemon does not exit within the graceful window.
-    if signaled_pid.is_some() || had_listener {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut escalated = false;
-        loop {
-            let listener_gone = !crate::server::has_live_listener(&socket).await;
-            let process_gone = signaled_pid
-                .map(|pid| !horon_agent_platform::is_process_running(pid))
-                .unwrap_or(true);
-            if listener_gone && process_gone {
-                stopped = true;
-                break;
-            }
-            if Instant::now() >= deadline {
-                break;
-            }
-            if can_escalate
-                && !escalated
-                && Instant::now() + Duration::from_secs(2) >= deadline
-                && let Some(pid) = signaled_pid
-                && horon_agent_platform::is_process_running(pid)
-            {
-                let _ = horon_agent_platform::process::force_stop_process_group(pid);
-                escalated = true;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    } else {
-        stopped = true;
-    }
-
-    // Reap any stale socket the (now-dead) daemon left behind so the next launch
-    // binds cleanly instead of wedging in a connect-retry loop.
-    let reaped = crate::server::reap_stale_socket_if_dead(&socket).await;
-
-    if emit_json {
-        let report = ServerStopReport {
-            socket: socket.display().to_string(),
-            had_listener,
-            signaled_pid,
-            stopped,
-            reaped_socket: reaped,
-            detail: detail.clone(),
-        };
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
-        if !detail.is_empty() {
-            println!("{detail}");
-        }
-        if stopped && signaled_pid.is_some() {
-            println!("horon-agent server stopped.");
-        } else if stopped && !had_listener && signaled_pid.is_none() {
-            // Nothing was running; this is still a success for an installer.
-        } else if !stopped {
-            println!("horon-agent server did not exit cleanly; it may still be shutting down. Re-run if needed.");
-        }
-        if reaped {
-            println!("Cleared a stale horon-agent socket.");
-        }
-    }
-
-    Ok(())
-}
-
 /// Provider id for `horon-agent run --json`/`--ndjson` output.
 ///
 /// Every direct OpenAI-compatible profile (Ollama, LM Studio, DeepSeek, custom
@@ -942,6 +755,7 @@ fn redact_memory_entry(entry: &mut memory::MemoryEntry) {
 fn write_private_output_file(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write as _;
 
+    crate::restricted_paths::refuse_special_output(path)?;
     if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
@@ -980,20 +794,13 @@ fn run_report_provider_name(provider: &dyn crate::provider::Provider, session_pr
 mod run_jobs;
 pub(super) use run_jobs::{RunLimits, run_single_message_with_agent};
 
-/// A positive, finite US dollar amount for `run --warn-cost` and `--max-cost`.
-pub(super) fn parse_run_cost(raw: &str) -> Result<f64, &'static str> {
-    match raw.parse::<f64>() {
-        Ok(usd) if usd.is_finite() && usd > 0.0 => Ok(usd),
-        _ => Err("expected a positive amount in US dollars"),
-    }
-}
-
 use auto_poke::{
     AutoPokeStallGuard, RunAutoPokeFollowUp, build_run_auto_poke_follow_up_from_todos, run_command_auto_poke_enabled,
     run_command_auto_poke_limit_reached, run_command_auto_poke_max_turns as ndjson_auto_poke_max_turns,
     run_single_message_command_capture_with_auto_poke, run_single_message_command_plain_with_auto_poke, run_todos,
     take_run_gate_digest_if_turn_ended,
 };
+use ndjson_state::{NdjsonRunState, TotalUsage};
 
 /// Whether headless `horon-agent run` should load MCP servers from `~/.horon/mcp.json`.
 /// Enabled by default; set `HORON_AGENT_RUN_MCP=0` (or `false`/`off`/`no`) to skip MCP
@@ -1033,7 +840,11 @@ fn uncached_enabled_mcp_servers(config: &crate::mcp::McpConfig, cache: &crate::m
     config
         .servers
         .iter()
-        .filter(|(name, cfg)| cfg.is_enabled() && cache.tools_for(name, cfg).is_none())
+        .filter(|(name, cfg)| {
+            cfg.is_enabled()
+                && crate::mcp::hosted::permits_server_config(name, cfg)
+                && cache.tools_for(name, cfg).is_none()
+        })
         .map(|(name, _)| name.clone())
         .collect()
 }
@@ -1044,6 +855,8 @@ fn uncached_enabled_mcp_servers(config: &crate::mcp::McpConfig, cache: &crate::m
 /// them. Warm caches return immediately because `cold_cache_mcp_servers` is
 /// empty. (#390)
 pub(super) async fn wait_for_cold_cache_mcp_tools(registry: &crate::tool::Registry) {
+    use crate::tool::McpConnection;
+
     let cold_servers = cold_cache_mcp_servers();
     if cold_servers.is_empty() {
         return;
@@ -1061,16 +874,26 @@ pub(super) async fn wait_for_cold_cache_mcp_tools(registry: &crate::tool::Regist
     // still announced.
     let mut surface = registry.subscribe_mcp_surface();
     let registered = async {
-        let covered = |server: &String| registry.has_mcp_tools_for_server(server);
+        let covered = |server: &String| registry.mcp_settled(server);
         while !cold_servers.iter().all(covered) && surface.changed().await.is_ok() {}
     };
     if tokio::time::timeout(budget, registered).await.is_ok() {
-        crate::logging::info("horon-agent run: cold-cache MCP server(s) registered tools; proceeding");
+        crate::logging::info("horon-agent run: cold-cache MCP server(s) registered tools or failed; proceeding");
     } else {
         crate::logging::warn(
             "horon-agent run: timed out waiting for cold-cache MCP server(s); \
              their tools may be missing from this run",
         );
+    }
+    for server in &cold_servers {
+        match registry.mcp_connection(server) {
+            Some(McpConnection::Connected) => {}
+            Some(McpConnection::Failed(reason)) => eprintln!("Warning: this run has no tools of '{server}': {reason}"),
+            _ => eprintln!(
+                "Warning: this run has no tools of '{server}': MCP server '{server}' did not connect within {}s",
+                budget.as_secs_f32()
+            ),
+        }
     }
 }
 
@@ -1079,6 +902,9 @@ pub(super) fn restore_agent_session_if_requested(
     resume_session: Option<&str>,
 ) -> Result<()> {
     if let Some(session_id) = resume_session {
+        if let Some(moved) = crate::storage::session_lease_block(session_id, u64::MAX) {
+            anyhow::bail!("{moved}");
+        }
         agent.restore_session_for_one_shot_run(session_id)?;
     }
     Ok(())
@@ -1089,12 +915,14 @@ async fn run_single_message_command_ndjson(
     provider: std::sync::Arc<dyn crate::provider::Provider>,
     message: &str,
     deadline_elapsed: &AtomicBool,
+    wakes: &mut crate::agent::ProcessWakes,
     jobs: Option<&mut run_jobs::OwnedJobs<'_>>,
 ) -> Result<()> {
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
     let session_id = agent.session_id().to_string();
     let provider_name = run_report_provider_name(provider.as_ref(), agent.session_provider_key().as_deref());
     let mut stdout = std::io::stdout().lock();
+    let usage_before = agent.token_usage_totals();
     let mut state = NdjsonRunState {
         session_id: Some(session_id.clone()),
         ..NdjsonRunState::default()
@@ -1156,6 +984,14 @@ async fn run_single_message_command_ndjson(
         if let Err(err) = turn_result {
             result = Err(err);
             break;
+        }
+        if let Some(wake) = run_jobs::next_wake(agent, wakes).await {
+            next_message = wake;
+            write_json_line(
+                &mut stdout,
+                &serde_json::json!({ "type": "wake", "session_id": session_id, "message": next_message }),
+            )?;
+            continue;
         }
         turns_completed += 1;
         if !run_command_auto_poke_enabled() {
@@ -1262,6 +1098,8 @@ async fn run_single_message_command_ndjson(
         None => agent.take_structured_output().transpose(),
     });
 
+    // A failover ends the run on another profile than it started on.
+    let provider_name = run_report_provider_name(provider.as_ref(), agent.session_provider_key().as_deref());
     match result {
         Ok(structured_output) => {
             if let Some(jobs) = jobs {
@@ -1283,6 +1121,7 @@ async fn run_single_message_command_ndjson(
                 "model": provider.model(),
                 "text": state.text,
                 "usage": state.usage,
+                "total_usage": TotalUsage::since(&usage_before, &agent.token_usage_totals()),
                 "upstream_provider": state.upstream_provider,
                 "connection_type": state.connection_type,
                 "connection_phase": state.connection_phase,
@@ -1322,7 +1161,7 @@ fn emit_ndjson_event(
 
     match event {
         ServerEvent::TextDelta { text } => {
-            state.text.push_str(&text);
+            state.append(&text);
             write_json_line(stdout, &serde_json::json!({ "type": "text_delta", "text": text }))
         }
         ServerEvent::TextReplace { text } => {
@@ -1418,6 +1257,10 @@ fn emit_ndjson_event(
                 &serde_json::json!({ "type": "connection_type", "connection": connection }),
             )
         }
+        event @ (ServerEvent::FailoverSwitched { .. } | ServerEvent::RetryRollback { .. }) => {
+            state.discard_attempt(&event);
+            write_json_line(stdout, &event)
+        }
         ServerEvent::ConnectionPhase { phase } => {
             state.connection_phase = Some(phase.clone());
             write_json_line(
@@ -1432,10 +1275,13 @@ fn emit_ndjson_event(
                 &serde_json::json!({ "type": "status_detail", "detail": detail }),
             )
         }
-        ServerEvent::MessageEnd { stop_reason } => write_json_line(
-            stdout,
-            &serde_json::json!({ "type": "message_end", "stop_reason": stop_reason }),
-        ),
+        ServerEvent::MessageEnd { stop_reason } => {
+            state.keep_attempt(stop_reason.as_deref());
+            write_json_line(
+                stdout,
+                &serde_json::json!({ "type": "message_end", "stop_reason": stop_reason }),
+            )
+        }
         ServerEvent::UpstreamProvider { provider } => {
             state.upstream_provider = Some(provider.clone());
             write_json_line(
@@ -1549,7 +1395,7 @@ pub(super) async fn run_model_command(
     filter: &super::args::ModelListFilter,
 ) -> Result<()> {
     if filter.refresh || filter.profile.is_some() || filter.search.is_some() {
-        return model_catalog::run(filter, emit_json).await;
+        return model_catalog::run(filter, emit_json, verbose).await;
     }
     let provider = super::provider_init::init_provider_quiet(choice, model).await?;
 
@@ -1569,9 +1415,8 @@ pub(super) async fn run_model_command(
     }
 
     if emit_json {
-        let provider_label = crate::provider_catalog::runtime_provider_display_name(provider.name());
         let report = ModelListReport {
-            provider: provider_label,
+            provider: report_info::resolved_provider_name(provider.as_ref()),
             selected_model: provider.model(),
             models,
             routes: filtered_routes
@@ -1587,10 +1432,7 @@ pub(super) async fn run_model_command(
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         if verbose {
-            println!(
-                "Provider: {}",
-                crate::provider_catalog::runtime_provider_display_name(provider.name())
-            );
+            println!("Provider: {}", report_info::resolved_provider_name(provider.as_ref()));
             println!("Selected model: {}", provider.model());
             println!("Available models: {}", models.len());
             println!();

@@ -201,3 +201,71 @@ async fn compaction_job_manual_apply_survives_tail_append_exactly_once() {
         "the boundary does not advance twice"
     );
 }
+
+#[tokio::test]
+async fn a_run_that_ends_first_still_commits_its_summary() {
+    let _lock = crate::storage::lock_test_env();
+    let (_home, _restore) = isolated_home();
+    let (scripted, permits) = JobProvider::new();
+    let provider: Arc<dyn Provider> = scripted.clone();
+    let registry = Registry::new(provider.clone()).await;
+    let mut agent = Agent::new(provider, registry);
+    fill_history(&mut agent, 40);
+    let (_status, started) = agent.request_manual_compaction();
+    assert!(started, "manual compaction starts");
+    permits.add_permits(1);
+
+    agent
+        .finish_background_compaction(std::time::Duration::from_secs(10))
+        .await;
+    agent.mark_closed();
+
+    let reloaded = Session::load(agent.session_id()).expect("reload the session");
+    assert!(
+        reloaded.compaction.is_some_and(|state| state.compacted_count > 0),
+        "the next run starts from the summary"
+    );
+}
+
+#[tokio::test]
+async fn idle_compaction_does_not_rematerialize_hibernated_cache_while_below_threshold() {
+    let _lock = crate::storage::lock_test_env();
+    let (_home, _restore) = isolated_home();
+    let (scripted, _permits) = JobProvider::new();
+    let provider: Arc<dyn Provider> = scripted.clone();
+    let registry = Registry::new(provider.clone()).await;
+    let mut agent = Agent::new(provider, registry);
+    agent.set_persistent_runtime(true);
+    // Enough messages to pass `idle_compaction_may_start` (> MIN_TURNS_TO_KEEP)
+    // while staying well below the 50% idle usage / lead threshold.
+    for index in 0..20 {
+        let role = if index % 2 == 0 { Role::User } else { Role::Assistant };
+        agent.add_message(
+            role,
+            vec![ContentBlock::Text {
+                text: format!("short message {index}"),
+                cache_control: None,
+            }],
+        );
+    }
+
+    assert!(!agent.maybe_start_idle_compaction());
+    assert!(agent.hibernate_idle_caches().is_some());
+    assert_eq!(agent.session.memory_profile_snapshot().provider_cache_json_bytes, 0);
+
+    // Repeating the idle sweep on an unchanged transcript must not rebuild the
+    // freed provider projection cache.
+    assert!(!agent.maybe_start_idle_compaction());
+    assert_eq!(agent.session.memory_profile_snapshot().provider_cache_json_bytes, 0);
+
+    // Adding a new message invalidates the memoized refusal fingerprint.
+    agent.add_message(
+        Role::User,
+        vec![ContentBlock::Text {
+            text: "new turn".to_string(),
+            cache_control: None,
+        }],
+    );
+    assert!(!agent.maybe_start_idle_compaction());
+    assert!(agent.session.memory_profile_snapshot().provider_cache_json_bytes > 0);
+}

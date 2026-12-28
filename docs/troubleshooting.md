@@ -9,7 +9,9 @@ Find the message or symptom, then follow the fix. Each row links to the page wit
 | `horon` prints a reason and exits `1` | Not a terminal, `HORON_NO_TUI` set, or no `horon-tui` beside the binary | Run in a terminal, unset the variable, or install the client ([install.md](install.md)) |
 | `terminal too small` | Less than 20×6 cells | Enlarge the window |
 | The server still reports the previous version after `horon update` | Open clients, reconnecting sessions or unfinished work keep the current server running | Keep working. The server switches automatically once idle. Older servers use the new version on their next start. |
+| A warning that the daemon belongs to another data home | Two homes share one explicit `HORON_AGENT_RUNTIME_DIR` or socket, or the daemon is from an older version | Give each home its own, or restart the older daemon ([configuration.md](configuration.md)) |
 | The status line says `disconnected` after a manual reload | The server restarted | The client retries for up to 90 seconds. If it stays disconnected, run `horon` again. To keep sessions connected during an upgrade, use `horon update` or `horon server reload --when-idle`. |
+| `the work in progress stopped with the server` | The server crashed or was stopped during a turn. A reload continues the turn by itself | Send a message such as `continue`. The conversation up to the last finished step is kept |
 | `horon --version` shows an unexpected number | Development builds number from git history | Compare `readlink <home>/builds/current/horon-agent` with the installed version folder |
 
 ## Model calls
@@ -17,6 +19,7 @@ Find the message or symptom, then follow the fix. Each row links to the page wit
 | Message | Fix |
 | --- | --- |
 | The call names a missing `[providers.<name>]` table | Add a profile ([providers.md](providers.md)) |
+| `No model provider is configured` though a profile exists | No default is set: `horon provider add` sets it for the first profile only; write `[provider] default_provider`, or pass `--provider-profile` |
 | `Unknown provider profile` | Match `default_provider` / `--provider-profile` to a table name |
 | 401 / 403 / 404 / model not found | See the table in [providers.md](providers.md) |
 | `an image in the conversation could not be processed` | A broken image is stored in the session; start a new session. New reads refuse corrupt PNG/JPEG before sending ([read-addresses.md](read-addresses.md)) |

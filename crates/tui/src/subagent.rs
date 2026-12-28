@@ -293,7 +293,8 @@ impl Task {
         // `task_body` trims the summary, so an empty profile arrives as a bare
         // `agent:`; it matches neither branch and leaves the row unchanged.
         if let Some(profile) = summary.strip_prefix("agent: ") {
-            let profile: String = profile.chars().filter(|c| !c.is_control()).collect();
+            let stripped = crate::look::strip_ansi_escapes(profile);
+            let profile: String = stripped.chars().filter(|c| !c.is_control()).collect();
             let profile = profile.trim();
             if !profile.is_empty() {
                 self.profile = Some(crate::tool_line::truncate_cells(profile, MAX_PROFILE_CELLS));
@@ -352,15 +353,23 @@ impl Task {
             State::Failed => i18n::ui(lang, UiKey::SubagentFailed).to_string(),
             State::Cancelled => i18n::ui(lang, UiKey::SubagentCancelled).to_string(),
             State::Running => {
+                use horon_agent_tool_types::Language as L;
+                let (k_tool, k_err, k_done) = match lang {
+                    L::En => ("tool", "error", "done"),
+                    L::Ko => ("도구", "오류", "완료"),
+                    L::Jp => ("ツール", "エラー", "完了"),
+                    L::Zh => ("工具", "错误", "完成"),
+                    L::Es => ("herramienta", "error", "listo"),
+                };
                 let mut parts = Vec::new();
                 if let Some(current) = self.current.as_deref() {
-                    parts.push(format!("tool: {current}"));
+                    parts.push(format!("{k_tool}: {current}"));
                 }
                 if let Some(recent) = self.recent.back() {
                     parts.push(if recent.error {
-                        format!("error: {}", recent.name)
+                        format!("{k_err}: {}", recent.name)
                     } else {
-                        format!("done: {}", recent.name)
+                        format!("{k_done}: {}", recent.name)
                     });
                 }
                 if parts.is_empty() {
@@ -400,7 +409,12 @@ impl Task {
             ),
         ];
         if let Some(profile) = self.profile.as_deref() {
-            left.push(Span::styled(format!(" ({profile})"), muted));
+            let rendered = if symbols.separator.is_ascii() && profile.contains(" · ") {
+                std::borrow::Cow::Owned(profile.replace(" · ", &format!(" {} ", symbols.separator)))
+            } else {
+                std::borrow::Cow::Borrowed(profile)
+            };
+            left.push(Span::styled(format!(" ({rendered})"), muted));
         }
         left.push(Span::styled(
             format!(" {} {}", symbols.separator, self.detail(lang, symbols.separator)),
@@ -550,6 +564,44 @@ mod tests {
                 .map(|c| unicode_width::UnicodeWidthChar::width(c).unwrap_or(0))
                 .sum::<usize>()
                 <= 20
+        );
+    }
+
+    #[test]
+    fn running_tool_and_recent_outcomes_preserve_english_and_localize_korean() {
+        let start = Instant::now();
+        let mut panel = Subagents::default();
+        tick(&mut panel, "alpha", "done: ls", false, start);
+        tick(&mut panel, "alpha", "tool: read", false, start);
+        tick(&mut panel, "beta", "error: bash", false, start);
+
+        let theme = Theme::default();
+        let symbols = SymbolPreset::Unicode.symbols();
+        let render = |lang| -> Vec<String> {
+            panel
+                .lines_in(Size::new(60, 4), &theme, symbols, symbols.spinner[0], lang, start)
+                .map(|line| line.spans.iter().map(|span| span.content.as_ref()).collect())
+                .collect()
+        };
+
+        let en = render(Language::En);
+        assert!(
+            en[1].contains("alpha · tool: read · done: ls"),
+            "English running tool detail must stay exact: {en:?}"
+        );
+        assert!(
+            en[2].contains("beta · error: bash"),
+            "English error tool detail must stay exact: {en:?}"
+        );
+
+        let ko = render(Language::Ko);
+        assert!(
+            ko[1].contains("alpha · 도구: read · 완료: ls"),
+            "Korean running tool detail must localize labels: {ko:?}"
+        );
+        assert!(
+            ko[2].contains("beta · 오류: bash"),
+            "Korean error tool detail must localize labels: {ko:?}"
         );
     }
 }

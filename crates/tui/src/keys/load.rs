@@ -130,7 +130,7 @@ impl Loader {
     /// asks for the defaults back.
     fn reload(&mut self) -> Reload {
         self.stamp = Stamp::of(&self.path);
-        let text = match std::fs::read_to_string(&self.path) {
+        let text = match crate::app::state_file::read_regular_file(&self.path) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let (bindings, warnings) = Bindings::from_table(&Table::new());
@@ -155,8 +155,10 @@ impl Loader {
         let (bindings, warnings) = match toml::from_str::<Table>(&text) {
             Ok(table) => Bindings::from_table(&table),
             Err(error) => {
+                let detail = error.to_string();
                 let warnings = self.located(vec![format!(
-                    "cannot parse the file: {error}; keeping the last key bindings"
+                    "cannot parse the file: {}; keeping the last key bindings",
+                    detail.trim_end()
                 )]);
                 self.warnings = warnings.clone();
                 return Reload {

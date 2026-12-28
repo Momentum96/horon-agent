@@ -104,6 +104,8 @@ pub struct App {
     pub history: History,
     /// The prompt blocking the turn, if any.
     pub prompt: Option<Prompt>,
+    /// When a key last changed the draft (`app::prompts`).
+    pub(crate) typed_at: Option<std::time::Instant>,
     /// The last frame could not show the draft or the full approval.
     pub(crate) input_blocked: bool,
     /// Prompts that arrived while one was open, oldest first.
@@ -112,12 +114,17 @@ pub struct App {
     /// decisions. They are kept rather than dropped over the one on screen:
     /// answering shows the next, and the count is drawn with the prompt.
     pub waiting_prompts: VecDeque<Prompt>,
+    /// Non-failover `ask` prompts answered locally whose `ToolDone("ask")`
+    /// event has not yet arrived, so `dismiss_answered_asks` does not pop a
+    /// different queued `ask` prompt when our own answer finishes.
+    pub(crate) locally_answered_asks: usize,
     /// A fatal or connection-level sentence drawn across the top.
     pub banner: Option<String>,
-    /// Whether the bridge is dialling the server again after the connection
-    /// closed; the banner then says so in the warning colour, with the
-    /// turning mark, rather than as a failure.
+    /// Whether the bridge is dialling the server again; the banner then says so
+    /// in the warning colour, with the turning mark, rather than as a failure.
     pub reconnecting: bool,
+    /// Whether a turn was running when the connection went.
+    pub(crate) cut_off: bool,
     /// Whether the loop should keep going.
     pub running: bool,
     /// What `run` returns once the loop ends.
@@ -472,9 +479,12 @@ impl App {
             input: Input::new(),
             history: History::new(),
             prompt: None,
+            typed_at: None,
             waiting_prompts: VecDeque::new(),
+            locally_answered_asks: 0,
             banner: None,
             reconnecting: false,
+            cut_off: false,
             running: true,
             exit_code: 0,
             input_blocked: false,
@@ -627,10 +637,10 @@ impl App {
     pub fn warn(&mut self, text: impl Into<String>) {
         let text = text.into();
         self.transcript.push_warning(text);
-        // The push closes a streaming answer, and that answer is recorded first,
-        // so the file reads in the order the screen did. The recording keeps that
-        // a warning was shown, not what it said: its text can name a private path
-        // or echo a harness message.
+        // An answer that ended is recorded first, so the file reads in the order
+        // the screen did; one still streaming is recorded when it ends. The
+        // recording keeps that a warning was shown, not what it said: its text
+        // can name a private path or echo a harness message.
         self.record_new_assistants();
         self.record_event(Event::Warning);
     }
@@ -645,7 +655,7 @@ impl App {
         if self.disconnected {
             return;
         }
-        self.banner = Some(message.to_string());
+        self.banner = Some(crate::i18n::disconnect_reason(self.language, message));
         self.lose_connection();
     }
 
@@ -658,13 +668,11 @@ impl App {
     fn lose_connection(&mut self) {
         self.exit_code = 1;
         self.disconnected = true;
-        self.pending_turn = false;
+        self.cut_off |= std::mem::take(&mut self.pending_turn);
         self.voice.live.clear_pending_send();
-        // No end-of-turn frame can arrive over a dead socket, so the turn being
-        // measured has no completed turn to describe.
+        // No end-of-turn frame can arrive over a dead socket.
         self.transcript.discard_turn();
-        // A change that was waiting for the turn can never leave: there is no
-        // connection left to send it over.
+        // A change that was waiting for the turn has no connection to leave over.
         self.effort_after_turn = None;
         self.model_after_turn = None;
         self.model_cycle_pending = None;
@@ -686,7 +694,7 @@ impl App {
         if !self.queue.is_empty() {
             let waiting = self.queue.len();
             self.transcript
-                .push_notice(format!("{waiting} queued message(s) cannot be sent"));
+                .push_notice(crate::i18n::format_queued_cannot_send(self.language, waiting));
         }
     }
 
@@ -710,6 +718,7 @@ impl App {
         }
         self.throughput.observe(event);
         self.transcript.measure_turn(event);
+        self.note_remote_turn_for_event(event);
         match event {
             ApiEvent::TextDelta { text, message_id, .. } => {
                 self.transcript.text_delta(message_id.as_deref(), text);
@@ -746,6 +755,15 @@ impl App {
             } => {
                 if self.replay.is_none() {
                     self.subagents.observe(session_id, task_id, label, summary, *done);
+                    // The tool told the model the user sees when a job ends. A
+                    // task child has its own panel, so only other work is named.
+                    if *done
+                        && self.session_id.as_deref() == Some(session_id.as_str())
+                        && !crate::subagent::Subagents::is_task_label(label)
+                    {
+                        self.transcript
+                            .push_live_notice(crate::i18n::format_background_job_done(self.language, label, summary));
+                    }
                 }
             }
             ApiEvent::ToolDone {
@@ -753,6 +771,7 @@ impl App {
                 name,
                 output,
                 error,
+                verdict,
                 ..
             } => {
                 // A result can reach the client twice after a reconnect: the
@@ -763,15 +782,16 @@ impl App {
                     self.transcript.tool_state(call_id, name),
                     Some(ToolState::Done | ToolState::Failed(_) | ToolState::Waiting(_) | ToolState::Settled(_, _))
                 );
+                let failure = crate::transcript::Transcript::failure_for_done(output, error.as_deref(), *verdict);
+                if name == "ask" {
+                    self.dismiss_answered_asks();
+                }
                 // Keeping this call's output folds the call that was open, which
                 // shrinks a block nothing else measures again: a held view would
                 // otherwise keep the height it counted while that call was open.
                 // The key label moving onto this call costs the call before it no
                 // rows, so it alone is not a reason to recount.
-                if self
-                    .transcript
-                    .tool_done(call_id, name, Some(output.as_str()), error.as_deref())
-                {
+                if self.transcript.tool_done(call_id, name, Some(output.as_str()), failure) {
                     // A fold is a block changing height with no output
                     // arriving; the held view keeps the row it was reading.
                     self.scroll.reflow();
@@ -800,47 +820,14 @@ impl App {
             }
             ApiEvent::TurnDone {
                 pending_soft_interrupts,
+                message_pending,
                 ..
             } => {
-                self.stopped_warning = None;
-                self.transcript.text_done();
-                self.transcript.end_running_tools(false);
-                self.pending_turn = false;
-                self.resend_held = false;
-                // TurnDone also closes interrupted and failed turns. Preserve
-                // the preceding TurnStopped so neither triggers a success alert.
-                self.outcome.get_or_insert(crate::progress::Outcome::Done);
-                self.session_status = Some("idle".to_string());
-                // An approval outlives the turn that asked for it: the request
-                // stays queued in the daemon (with its own deadline) and the
-                // recorded answer is what the model's retry reads, so dropping
-                // the prompt here would throw away the only way to answer it. A
-                // question does not: the `ask` tool stops waiting when the turn
-                // it belongs to ends.
-                self.withdraw_asks("the turn ended");
-                // Every steer of this client the turn did not settle is taken
-                // back now and sent again or returned to the editor, so none
-                // waits for an unrelated turn (`app::steering`).
-                let unread = self.sweep_steers();
-                // The turn ended before it reached everything the daemon was
-                // still holding for the session. The count is a number of queue
-                // items: a background result or another client's interrupt is
-                // one too. This client's own steers are being taken back, so
-                // only what is left beyond them earns the notice, which names
-                // neither a number nor a key — only that the next turn carries
-                // the rest.
-                if let Some(count) = *pending_soft_interrupts
-                    && usize::try_from(count).unwrap_or(usize::MAX) > unread
-                {
-                    self.transcript.push_notice(
-                        "the turn ended before reading everything sent into it; the next turn carries the rest",
-                    );
-                }
-                // Last, so the footer sits under everything the turn produced
-                // and is not pushed above a notice that arrives with the end.
-                self.transcript.end_turn();
+                self.apply_turn_done(*pending_soft_interrupts, *message_pending);
             }
             ApiEvent::TurnStopped { reason, message, .. } => {
+                // Nothing more arrives for the text the turn was writing.
+                self.transcript.text_done();
                 self.transcript
                     .end_running_tools(matches!(reason, TurnStopReason::Interrupted));
                 self.pending_turn = false;
@@ -873,7 +860,8 @@ impl App {
                     crate::progress::Outcome::Failed
                 });
                 if matches!(reason, TurnStopReason::Interrupted) {
-                    self.transcript.push_notice(message.clone());
+                    self.transcript
+                        .push_notice(crate::i18n::interrupted(self.language, message));
                 } else if !matches!(self.transcript.items().last(), Some(crate::transcript::Item::Warning(previous)) if previous == message)
                 {
                     // A provider error may already have printed this turn's stop reason.
@@ -892,16 +880,21 @@ impl App {
                 client_ids,
                 point,
                 notice,
+                text,
                 ..
             } => {
                 if let Some(notice) = notice {
                     self.transcript.push_notice(notice.clone());
                 }
                 // The ids are the proof the model read this client's steers.
-                if !client_ids.is_empty() {
+                if client_ids.iter().any(|id| self.steer_index(id).is_some()) {
                     self.steers_injected(client_ids, point);
+                } else if let Some(text) = text {
+                    // Another window's message: its answer follows here too.
+                    self.show_sent_elsewhere(text);
                 }
             }
+            ApiEvent::PeerUserMessage { text, .. } => self.show_sent_elsewhere(text),
             ApiEvent::MessageAccepted { .. } => {}
             ApiEvent::BackgroundOutput { session_id, text } => {
                 // Process output belongs to the session that ran the job. The
@@ -915,12 +908,23 @@ impl App {
                     self.transcript.push_live_notice(text.clone());
                 }
             }
-            ApiEvent::ApprovalPending { request_id, action, .. } => {
-                // The event names the tool only. The prompt pairs with a line
-                // when it is drawn, using the request id the refusal wrote into
-                // that line, so a decision can never be shown another call's
-                // arguments.
-                self.show_prompt(Prompt::approval(request_id.clone(), action.clone()));
+            ApiEvent::ApprovalPending {
+                request_id,
+                action,
+                tool_call_id,
+                summary,
+                ..
+            } => {
+                // The event names the call it holds. A daemon older than
+                // protocol 1.34 names the tool only: the prompt then pairs with
+                // the one running call it can be about, or with none, so a
+                // decision is never shown another call's arguments.
+                let mut prompt = Prompt::approval(request_id.clone(), action.clone());
+                if let Prompt::Approval(approval) = &mut prompt {
+                    approval.call_id = tool_call_id.clone().or_else(|| self.transcript.call_held_for(action));
+                    approval.summary.clone_from(summary);
+                }
+                self.show_prompt(prompt);
                 // The call the request names is drawn as waiting from here on:
                 // it was refused because the mode asks first, and the failure
                 // wording is for a call that broke.
@@ -928,7 +932,8 @@ impl App {
                 // The line changed rows without output arriving; a held view
                 // keeps the row it was reading.
                 self.scroll.reflow();
-                self.transcript.push_notice("a tool call needs your approval");
+                self.transcript
+                    .push_notice(crate::i18n::ui(self.language, crate::i18n::UiKey::NoticeApprovalNeeded));
             }
             ApiEvent::ApprovalResolved {
                 request_id,
@@ -954,16 +959,29 @@ impl App {
                     }
                 }
                 // A decision made on another surface settles the row the same
-                // way one made here does.
+                // way one made here does. The one made here is said already.
+                let said = self.transcript.decided_decision(request_id).is_some();
                 self.transcript
                     .decide_request(request_id, if *approved { Decision::Allowed } else { Decision::Denied });
                 self.scroll.reflow();
-                let outcome = if *approved { "approved" } else { "denied" };
-                self.transcript.push_notice(format!("approval {outcome} via {via}"));
+                let key = if *approved {
+                    crate::i18n::UiKey::NoticeApprovalApproved
+                } else {
+                    crate::i18n::UiKey::NoticeApprovalDenied
+                };
+                let via = match via.as_str() {
+                    "api_client" => crate::i18n::screen(self.language, crate::i18n::ScreenKey::AnotherClient),
+                    other => other,
+                };
+                if !said {
+                    self.transcript
+                        .push_notice(crate::i18n::ui(self.language, key).replace("{via}", via));
+                }
             }
             ApiEvent::AskRequested { ask_id, questions, .. } => {
                 self.show_prompt(Prompt::ask(ask_id.clone(), questions.clone()));
             }
+            ApiEvent::FailoverSwitched { from, to, reason, .. } => self.failover_switched(from, to, reason),
             ApiEvent::ModelInfo {
                 session_id,
                 provider,
@@ -1003,14 +1021,7 @@ impl App {
                     .map(str::to_string);
             }
             ApiEvent::SessionStatus { session_id, status, .. } => {
-                self.session_id = Some(session_id.clone());
-                // `cancelled` restates the turn that just stopped; the session
-                // itself is idle, so the line must not keep saying `cancelled`.
-                self.session_status = Some(if status == "cancelled" {
-                    "idle".to_string()
-                } else {
-                    status.clone()
-                });
+                self.apply_session_status_event(session_id, status);
             }
             ApiEvent::TokenUsage {
                 session_id,
@@ -1084,6 +1095,17 @@ impl App {
                 fallback_text,
             } => {
                 self.apply_a2ui_envelope(session_id, tool_call_id, *sequence, envelope, fallback_text.as_deref());
+            }
+            ApiEvent::History {
+                session_id, messages, ..
+            } if self.session_id.as_deref() == Some(session_id.as_str()) => {
+                // Another window cleared the context: this one keeps showing the
+                // conversation too.
+                if messages.is_empty() {
+                    self.note_context_cleared();
+                } else {
+                    self.apply_live_history_refresh(messages.clone());
+                }
             }
             _ => {}
         }

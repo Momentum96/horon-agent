@@ -13,8 +13,10 @@ A turn starts with a message and ends when the model answers without calling mor
 | Situation | What Horon does |
 | --- | --- |
 | Rate limit, context limit, incomplete or empty response | Retries or continues within caps (`[features] turn_recovery = conservative`; `aggressive` or `off` change it) |
+| The provider cut the answer short and no continuation is left (output limit, `RECITATION`, no capacity) | The turn ends with the partial answer and a notice that says it may be incomplete |
+| The model calls a tool the session does not have, does not allow, or that plan mode refuses | The call gets an error result and the turn goes on. Three rounds in a row with nothing but such or malformed calls end it with `Invalid tool calls:` |
 | The configured model fails and a fallback is set | Moves to the fallback for this turn and restores the session model later |
-| `horon run` stops on a guardrail, `length`, or an empty turn | Exits `1` |
+| `horon run` stops on a guardrail, the loop guard, `length`, or an empty turn | Exits `1` |
 | You want to steer a running turn | Send a message: it joins the turn at the next boundary (after the running tool calls, or when the model stops) without cancelling it. In the TUI, `ctrl+q` or a `=>` prefix waits for the turn to end instead, an empty `enter` stops the turn and delivers the queue now, and `esc` stops it and returns queued messages to the editor |
 | You want to stop it | `ctrl+c` (hard cancel) |
 | A failed turn should continue | `/retry` or `alt+r` |
@@ -27,6 +29,7 @@ A turn starts with a message and ends when the model answers without calling mor
 | 4th time and later | Refused, not run |
 | Refused twice for the same signature | The turn ends |
 | A repeating cycle of calls | Warned, then refused, then the turn ends |
+| `undo`, `redo` and status reads such as `wait` | Never refused, because each identical call can answer differently; the turn ends after 24 in a row |
 
 Change the arguments (another file, another query) or the approach instead of retrying. For `toolbox run` without `args`, see [tools.md](tools.md).
 
@@ -34,14 +37,14 @@ Change the arguments (another file, another query) or the approach instead of re
 
 | Need | How |
 | --- | --- |
-| Summarize older history in place | `/compact`, or automatic at the threshold; the summary uses the `aux` role model when set |
+| Summarize older history in place | `/compact`, or automatic at the threshold; the summary uses the `aux` role model when set. A `horon run` that answered while a summary is being written waits up to 60 s for it (`--max-time` still counts, Ctrl-C skips it) |
 | Start the next turn from a clean context, keeping notes | `context_notes` to write notes, then `new_context` (needs `[tools] context_notes`) |
 | Mark a point and fold back to it | `checkpoint`, then `rewind` with a `report` of what was learned (`dry_run: true` previews without queuing) |
 | Read what compaction removed | `read history://current` or `conversation_search` |
 
 Old large tool results are shortened in batches once the prompt cache has gone cold, so the cache is not broken every turn.
 
-Automatic structured compaction starts above the prompt budget, not at equality. The default reserves the larger of 16,384 tokens and 15% of the window and caps the trigger at 690,000. Small windows fall back to 15% when the default would leave too little room. Set `[compaction] threshold_tokens` for a fixed trigger or `threshold_percent` for a percentage. The recent tail defaults to 20,000 tokens and shrinks to leave space for the summary. `summary_max_tokens` sets its output budget. See [oh-my-pi-parity.md](oh-my-pi-parity.md).
+Automatic structured compaction starts above the prompt budget, not at equality. The default reserves the larger of 16,384 tokens and 15% of the window and caps the trigger at 690,000. Small windows fall back to 15% when the default would leave too little room. Set `[compaction] threshold_tokens` for a fixed trigger or `threshold_percent` for a percentage. The recent tail defaults to 20,000 tokens and shrinks to leave space for the summary. The running turn stays whole while it fits; a longer one is cut between two tool rounds, never between a call and its result, and the summary then ends with your message word for word (up to 8 KiB). `summary_max_tokens` sets its output budget. See [oh-my-pi-parity.md](oh-my-pi-parity.md).
 
 ## Effort and model switching
 
@@ -52,6 +55,18 @@ Automatic structured compaction starts above the prompt budget, not at equality.
 
 - `todo` keeps the session's task list. Send the plan once as `todos`, then only what changes: `{"update": [{"id": "2", "status": "completed"}]}`. `{}` returns the list. `horon run` continues up to 6 extra turns while todos stay unfinished.
 - `goal` (`create`, `list`, `show`, `resume`, `update`) keeps a durable objective. An active goal continues the run turn after turn up to a cap; `budget_tokens` stops it when the session's spend reaches the budget.
+
+## Work through the night
+
+| Need | Do this |
+| --- | --- |
+| Go on with a task while you are away | `/overnight 8h finish the parser`: a second session works on it and writes a report at the target time |
+| See how it is going | `/overnight status`, `/overnight log`, `/overnight review` |
+| Stop it | `/overnight cancel`: ends the running turn and its command |
+
+- Two turns in a row without a tool call mean that nothing is left to do. The next one then waits 5 minutes, later 10, 20 and at most 30, and the run ends after its report.
+- When the provider fails during the night, the run waits in the same way and tries again until the target time. A run whose first turn fails ends at once.
+- The run lives in the server. It does not go on after the server restarted, and its status then says `failed`.
 
 ## Repeat a prompt or run it later
 

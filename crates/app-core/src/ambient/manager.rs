@@ -90,20 +90,20 @@ impl AmbientManager {
             repeat: request.repeat,
         };
 
-        self.queue.push(item);
+        self.queue.try_push(item)?;
         Ok(id)
     }
 
-    /// Put back a repeated task that was taken but not delivered, unless it was
+    /// Put back a task that was taken but not delivered, unless a loop was
     /// stopped meanwhile. It is due again after `delay` and keeps its run.
     pub(crate) fn postpone(&mut self, item: &ScheduledItem, delay: TimeDelta) -> Result<()> {
         // Its last run leaves nothing in the queue that could have been stopped.
         let last = item.after_delivery(Timestamp::now()).is_none();
         if self.queue.remove_by_id(&item.id)?.is_some() || last {
-            self.queue.push(ScheduledItem {
+            self.queue.try_push(ScheduledItem {
                 scheduled_for: Timestamp::now() + delay,
                 ..item.clone()
-            });
+            })?;
         }
         Ok(())
     }

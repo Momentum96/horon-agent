@@ -4,8 +4,11 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use similar::ChangeTag;
+use std::borrow::Cow;
 use std::path::Path;
 use tokio::io::AsyncWriteExt;
+
+pub(super) mod git_headers;
 
 pub struct PatchTool;
 
@@ -16,16 +19,23 @@ impl PatchTool {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PatchInput {
+    #[serde(default, rename = "intent")]
+    _intent: Option<String>,
+    #[serde(default, rename = "accept_large_output")]
+    _accept_large_output: Option<bool>,
     patch_text: String,
 }
 
 #[derive(Debug)]
 struct FilePatch<'a> {
-    path: &'a str,
+    path: Cow<'a, str>,
     hunks: Vec<Hunk<'a>>,
     is_new: bool,
     is_delete: bool,
+    /// A file mode the patch asks for and this tool does not set.
+    mode: Option<&'a str>,
 }
 
 /// Body lines stay borrowed from the patch text: the applier only compares and
@@ -60,6 +70,7 @@ enum PreparedAction {
 struct PreparedFile<'a> {
     path: &'a str,
     resolved: std::path::PathBuf,
+    mode: Option<&'a str>,
     action: PreparedAction,
 }
 
@@ -99,7 +110,7 @@ impl Tool for PatchTool {
 
         let resolved: Vec<(&FilePatch<'_>, std::path::PathBuf)> = patches
             .iter()
-            .map(|patch| (patch, ctx.resolve_path(Path::new(patch.path))))
+            .map(|patch| (patch, ctx.resolve_path(Path::new(patch.path.as_ref()))))
             .collect();
 
         // One path may appear under several spellings; writing either spelling
@@ -112,8 +123,8 @@ impl Tool for PatchTool {
             let mut duplicates = Vec::new();
             for (patch, path) in &resolved {
                 let identity = identity_path(path);
-                if let Some(first) = seen.insert(identity, patch.path) {
-                    duplicates.push(if first == patch.path {
+                if let Some(first) = seen.insert(identity, &patch.path) {
+                    duplicates.push(if *first == patch.path {
                         format!("✗ {}: the patch names the same file more than once", patch.path)
                     } else {
                         format!(
@@ -147,8 +158,9 @@ impl Tool for PatchTool {
         for (patch, resolved_path) in &resolved {
             match preflight_patch(patch, resolved_path, &ctx).await {
                 Ok(action) => prepared.push(PreparedFile {
-                    path: patch.path,
+                    path: &patch.path,
                     resolved: resolved_path.clone(),
+                    mode: patch.mode,
                     action,
                 }),
                 Err(error) => failures.push(format!("✗ {}: {error}", patch.path)),
@@ -171,9 +183,13 @@ impl Tool for PatchTool {
 
         for file in prepared {
             let display_path = file.path;
+            let mode = file.mode;
             match apply_prepared(file, &ctx, &mut journal).await {
-                Ok((msg, diff)) => {
+                Ok((mut msg, diff)) => {
                     written += 1;
+                    if let Some(mode) = mode {
+                        msg.push_str(&format!("; mode {mode} not set, use `chmod`"));
+                    }
                     if diff.is_empty() {
                         results.push(format!("✓ {}: {}", display_path, msg));
                     } else {
@@ -209,17 +225,41 @@ impl Tool for PatchTool {
     }
 }
 
-/// A path identity that also works for a file that does not exist yet.
-fn identity_path(path: &Path) -> std::path::PathBuf {
-    if let Ok(canonical) = path.canonicalize() {
-        return canonical;
+/// A path identity that also works for a file that does not exist yet
+/// (including through dangling symlinks).
+pub(super) fn identity_path(path: &Path) -> std::path::PathBuf {
+    super::path_policy::resolve_target_realpath(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Preflight whether writing to a local destination `resolved` would hit a
+/// non-directory ancestor, a directory, or a non-regular file (FIFO/socket/device).
+pub(super) fn non_regular_local_destination(
+    resolved: &Path,
+    skip_deleted: impl Fn(&Path) -> bool,
+) -> Option<&'static str> {
+    if skip_deleted(resolved) {
+        return None;
     }
-    match (path.parent(), path.file_name()) {
-        (Some(parent), Some(name)) => match parent.canonicalize() {
-            Ok(canonical) => canonical.join(name),
-            Err(_) => path.to_path_buf(),
-        },
-        _ => path.to_path_buf(),
+    for ancestor in resolved.ancestors().skip(1) {
+        if skip_deleted(ancestor) {
+            break;
+        }
+        if let Ok(meta) = std::fs::metadata(ancestor) {
+            if !meta.is_dir() {
+                return Some("a parent path component is not a directory");
+            }
+            break;
+        }
+    }
+    let Ok(meta) = std::fs::metadata(resolved) else {
+        return None;
+    };
+    if meta.is_dir() {
+        Some("target is a directory")
+    } else if !meta.is_file() {
+        Some("target is not a regular file")
+    } else {
+        None
     }
 }
 
@@ -236,21 +276,38 @@ fn parse_patch(text: &str) -> Result<Vec<FilePatch<'_>>> {
     let mut patches = Vec::new();
     let lines: Vec<&str> = text.lines().collect();
     let mut i = 0;
+    let mut mode = None;
 
     while i < lines.len() {
         let line = lines[i];
+        if line.starts_with("diff --git ") {
+            let header = git_headers::parse(&lines, &mut i)?;
+            if lines.get(i).is_some_and(|next| is_old_file_header(next)) {
+                mode = header.mode;
+                continue;
+            }
+            // An empty file has no hunks to be created or deleted with.
+            let Some(path) = header.path.filter(|_| header.is_new || header.is_delete) else {
+                if header.mode.is_some() {
+                    anyhow::bail!("the patch only changes a file mode ({line}); use `chmod` for it");
+                }
+                continue;
+            };
+            patches.push(FilePatch {
+                path,
+                hunks: Vec::new(),
+                is_new: header.is_new,
+                is_delete: header.is_delete,
+                mode: header.mode,
+            });
+            continue;
+        }
         if !is_old_file_header(line) {
             i += 1;
             continue;
         }
 
-        let old_file = line
-            .strip_prefix("---")
-            .unwrap_or(line)
-            .trim()
-            .split('\t')
-            .next()
-            .unwrap_or("");
+        let old_file = git_headers::name(line.strip_prefix("---").unwrap_or(line));
 
         i += 1;
         let Some(new_line) = lines.get(i).copied() else {
@@ -259,13 +316,7 @@ fn parse_patch(text: &str) -> Result<Vec<FilePatch<'_>>> {
         if !is_new_file_header(new_line) {
             anyhow::bail!("file header for '{old_file}' is not followed by a +++ line");
         }
-        let new_file = new_line
-            .strip_prefix("+++")
-            .unwrap_or(new_line)
-            .trim()
-            .split('\t')
-            .next()
-            .unwrap_or("");
+        let new_file = git_headers::name(new_line.strip_prefix("+++").unwrap_or(new_line));
         if old_file.is_empty() || new_file.is_empty() {
             anyhow::bail!("a file header names no path");
         }
@@ -276,9 +327,9 @@ fn parse_patch(text: &str) -> Result<Vec<FilePatch<'_>>> {
             anyhow::bail!("a file cannot be both created and deleted");
         }
         let path = if is_delete {
-            old_file.strip_prefix("a/").unwrap_or(old_file)
+            without_side(old_file, "a/")
         } else {
-            new_file.strip_prefix("b/").unwrap_or(new_file)
+            without_side(new_file, "b/")
         };
         if path.is_empty() {
             anyhow::bail!("a file header names no path");
@@ -288,11 +339,11 @@ fn parse_patch(text: &str) -> Result<Vec<FilePatch<'_>>> {
         let mut hunks = Vec::new();
         while i < lines.len() {
             let current = lines[i];
-            if is_old_file_header(current) {
+            if is_old_file_header(current) || current.starts_with("diff --git ") {
                 break;
             }
             if current.starts_with("@@") {
-                hunks.push(parse_hunk(&lines, &mut i, path)?);
+                hunks.push(parse_hunk(&lines, &mut i, &path)?);
             } else {
                 i += 1;
             }
@@ -304,11 +355,21 @@ fn parse_patch(text: &str) -> Result<Vec<FilePatch<'_>>> {
                 hunks,
                 is_new,
                 is_delete,
+                mode: mode.take(),
             });
         }
+        mode = None;
     }
 
     Ok(patches)
+}
+
+/// A path of a header without the `a/` or `b/` git puts in front.
+fn without_side<'a>(path: Cow<'a, str>, side: &str) -> Cow<'a, str> {
+    match path {
+        Cow::Borrowed(path) => Cow::Borrowed(path.strip_prefix(side).unwrap_or(path)),
+        Cow::Owned(path) => Cow::Owned(path.strip_prefix(side).map(str::to_string).unwrap_or(path)),
+    }
 }
 
 fn invalid_hunk_range(token: &str, path: &str, header: &str) -> anyhow::Error {
@@ -507,19 +568,27 @@ async fn preflight_patch(patch: &FilePatch<'_>, path: &Path, ctx: &ToolContext) 
         // The bash gate cannot see this route, so an absolute protected path
         // would otherwise be deleted here (#604). Refusing during preflight
         // keeps the rest of the request unapplied too.
-        if let Some(refusal) = super::path_policy::catastrophic_delete_refusal(path, patch.path, ctx) {
+        if let Some(refusal) = super::path_policy::catastrophic_delete_refusal(path, &patch.path, ctx) {
             let detail = refusal.strip_prefix(&format!("✗ {}: ", patch.path)).unwrap_or(&refusal);
             anyhow::bail!("{detail}");
         }
-        if !path.exists() {
-            anyhow::bail!("file does not exist");
+        if let Some(refusal) = super::generated_guard::refusal(path, &patch.path) {
+            anyhow::bail!("{refusal}");
         }
-        let old = tokio::fs::read_to_string(path).await.ok();
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => anyhow::bail!("file does not exist"),
+            Err(error) => return Err(error.into()),
+        };
+        if meta.is_dir() {
+            anyhow::bail!("cannot delete directory");
+        }
+        let old = super::file_write::read_regular_text(path).await.ok();
         if !patch.hunks.is_empty() {
             let Some(text) = old.as_deref() else {
                 anyhow::bail!("cannot verify the delete context: the file is not valid UTF-8 text");
             };
-            let remaining = apply_hunks(text, &patch.hunks, patch.path)?;
+            let remaining = apply_hunks(text, &patch.hunks, &patch.path)?;
             if !remaining.is_empty() {
                 anyhow::bail!("delete hunk does not remove every line; the file no longer matches the patch");
             }
@@ -537,7 +606,14 @@ async fn preflight_patch(patch: &FilePatch<'_>, path: &Path, ctx: &ToolContext) 
         if exists {
             anyhow::bail!("file already exists");
         }
-        return Ok(PreparedAction::Create(new_file_content(&patch.hunks, patch.path)?));
+        if let Some(reason) = non_regular_local_destination(path, |_| false) {
+            anyhow::bail!("{reason}");
+        }
+        return Ok(PreparedAction::Create(new_file_content(&patch.hunks, &patch.path)?));
+    }
+
+    if let Some(refusal) = super::generated_guard::refusal(path, &patch.path) {
+        anyhow::bail!("{refusal}");
     }
 
     // The editor buffer is the source of truth when a client serves reads; a
@@ -549,10 +625,10 @@ async fn preflight_patch(patch: &FilePatch<'_>, path: &Path, ctx: &ToolContext) 
             if !path.exists() {
                 return Err(anyhow::anyhow!("file does not exist"));
             }
-            tokio::fs::read_to_string(path).await?
+            super::file_write::read_regular_text(path).await?
         }
     };
-    let new = apply_hunks(&old, &patch.hunks, patch.path)?;
+    let new = apply_hunks(&old, &patch.hunks, &patch.path)?;
     let first_line = patch.hunks.iter().map(|hunk| hunk.old_start.max(1)).min().unwrap_or(1);
     Ok(PreparedAction::Modify {
         old,
@@ -567,7 +643,7 @@ async fn current_text(path: &Path, ctx: &ToolContext) -> Result<Option<(String, 
     match super::client_fs::read_text(path, ctx).await? {
         super::client_fs::TextRead::Client(text) => Ok(Some((text, false))),
         super::client_fs::TextRead::NotFound => Ok(None),
-        super::client_fs::TextRead::Local => match tokio::fs::read_to_string(path).await {
+        super::client_fs::TextRead::Local => match super::file_write::read_regular_text(path).await {
             Ok(text) => Ok(Some((text, true))),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.into()),
@@ -638,10 +714,21 @@ fn push_lines(text: &mut String, lines: &[&str], separator: &str, mut written: u
 }
 
 /// Rebuild a file from its exact old text and the hunks that describe it.
+///
+/// `read` shows a file without its byte order mark, so a patch that does not
+/// carry the mark is matched without it and the file keeps it.
 fn apply_hunks(old: &str, hunks: &[Hunk<'_>], path: &str) -> Result<String> {
+    let has_mark = |line: &&str| !super::file_write::split_byte_order_mark(line).0.is_empty();
+    let patch_names_mark = hunks.iter().filter_map(|hunk| hunk.old_lines.first()).any(has_mark);
+    let (mark, old) = if patch_names_mark {
+        ("", old)
+    } else {
+        super::file_write::split_byte_order_mark(old)
+    };
     let (lines, old_ends_with_newline, ending) = split_lines(old);
     let separator = ending.separator();
-    let mut text = String::with_capacity(old.len());
+    let mut text = String::with_capacity(mark.len() + old.len());
+    text.push_str(mark);
     let mut produced = 0usize;
     let mut cursor = 0usize;
 
@@ -686,9 +773,13 @@ fn apply_hunks(old: &str, hunks: &[Hunk<'_>], path: &str) -> Result<String> {
             anyhow::bail!("no-newline marker in {path} would change the ending of lines after the hunk");
         }
         if lines.get(position..end) != Some(hunk.old_lines.as_slice()) {
+            let elsewhere = lines
+                .windows(hunk.old_lines.len().max(1))
+                .position(|window| window == hunk.old_lines);
             anyhow::bail!(
-                "hunk at line {} in {path}: the context does not match the current file",
-                hunk.old_start
+                "hunk at line {} in {path}: the context does not match the current file{}",
+                hunk.old_start,
+                elsewhere.map_or_else(String::new, |at| format!("; the same lines start at line {}", at + 1))
             );
         }
         let produced_before = produced + (position - cursor);
@@ -716,7 +807,10 @@ fn apply_hunks(old: &str, hunks: &[Hunk<'_>], path: &str) -> Result<String> {
         Some(last) if last.old_no_newline => true,
         _ => old_ends_with_newline || old.is_empty(),
     };
-    if trailing_newline && produced > 0 {
+    if produced == 0 {
+        return Ok(String::new());
+    }
+    if trailing_newline {
         text.push_str(separator);
     }
     Ok(text)
@@ -812,7 +906,7 @@ async fn apply_prepared(
             let before = if let Some(expected) = &old {
                 // A delete acts on the disk file, so the freshness check reads
                 // the same target rather than the editor buffer.
-                let current = tokio::fs::read_to_string(&file.resolved).await.ok();
+                let current = super::file_write::read_regular_text(&file.resolved).await.ok();
                 if current.as_deref() != Some(expected.as_str()) {
                     anyhow::bail!("file changed after preflight; refusing to delete it");
                 }

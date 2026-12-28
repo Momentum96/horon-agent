@@ -8,7 +8,7 @@
  */
 
 export const API_VERSION_MAJOR = 1;
-export const API_VERSION_MINOR = 33;
+export const API_VERSION_MINOR = 35;
 
 export const A2UI_VERSION_V1_0 = "1.0" as const;
 export const A2UI_VERSION_V0_9 = "v0.9" as const;
@@ -1088,8 +1088,12 @@ export type ApiEvent =
       message: string;
     }
   | { ev: "turn_stopped"; session_id: string; reason: TurnStopReason; message: string; provider_stop_reason?: string }
-  /** `pending_soft_interrupts`: queued messages this turn never saw (only when nonzero). */
-  | { ev: "turn_done"; session_id: string; pending_soft_interrupts?: number }
+  /**
+   * A turn ended. `pending_soft_interrupts`: queued messages this turn never saw
+   * (only when nonzero). `message_pending` marks the end of another client's turn while
+   * a message this connection sent still waits: its own turn comes next.
+   */
+  | { ev: "turn_done"; session_id: string; pending_soft_interrupts?: number; message_pending?: boolean }
   /**
    * Queued soft interrupts reached the model. Output after this event was written
    * having seen them. Several queued messages arrive as one user message, so
@@ -1104,7 +1108,14 @@ export type ApiEvent =
       tools_skipped?: number;
       notice?: string;
       display_role?: string;
+      /** Protocol 1.35. What the model reads, for messages that carry an id. */
+      text?: string;
     }
+  /**
+   * Protocol 1.35. Another client of the session started a turn with this
+   * message. The sender does not get the event.
+   */
+  | { ev: "peer_user_message"; session_id: string; text: string }
   /** Reply to a filtered `cancel_soft_interrupts`. Decided atomically against delivery. */
   | { ev: "soft_interrupts_cancelled"; cancelled: string[]; not_queued: string[] }
   /** Reply to `background_tool`. */
@@ -1140,6 +1151,15 @@ export type ApiEvent =
       request_id: string;
       action: string;
       expires_at?: string;
+      /** Protocol 1.34. `call_id` of the call that waits: the gated call itself,
+       *  or the `toolbox`, `codemode`, `batch` or `eval` call it runs inside. */
+      tool_call_id?: string;
+      /** Protocol 1.34. What is asked, redacted and bounded. Absent when the
+       *  arguments of `tool_call_id` already say it. */
+      summary?: string;
+      /** Protocol 1.34. Another client's turn asks while a message this
+       *  connection sent still waits. */
+      message_pending?: boolean;
     }
   | {
       ev: "approval_resolved";
@@ -1390,6 +1410,7 @@ export const KNOWN_EVENT_KINDS = [
   "kv_cache_miss",
   "turn_done",
   "soft_interrupt_injected",
+  "peer_user_message",
   "soft_interrupts_cancelled",
   "background_tool_result",
   "turn_stopped",

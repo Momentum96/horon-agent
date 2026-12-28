@@ -48,13 +48,19 @@ impl Agent {
             crate::tool::new_context::clear_rollover(&session_id);
             return;
         };
-        // The active context already starts at the newest user turn: there is
-        // nothing to drop, and the request is finished.
-        if boundary == 0 {
+        // The active context already starts at the newest user turn, or a summary
+        // already covers part of that turn: there is nothing to drop, and the
+        // request is finished.
+        let offset = self.session.active_history_offset();
+        let covered = self
+            .session
+            .compaction
+            .as_ref()
+            .map_or(0, |state| state.compacted_count);
+        if boundary == 0 || covered > offset + boundary {
             crate::tool::new_context::clear_rollover(&session_id);
             return;
         }
-        let offset = self.session.active_history_offset();
         let active_len = self.session.active_context().len();
         // A text summary the model already had keeps describing everything the
         // new boundary now covers, so it stays in front of the marker. A
@@ -176,17 +182,34 @@ impl Agent {
         if !self.idle_compaction_may_start(&manager) {
             return false;
         }
+        let fingerprint = (
+            self.session.provider_context_cache_key(),
+            manager.generation(),
+            manager.context_budget().map(|budget| budget.threshold_tokens),
+        );
+        if self.idle_compaction_refused_fingerprint == Some(fingerprint) {
+            return false;
+        }
         let refusal = {
             let provider_messages = self.session.provider_messages();
             manager.background_start_refusal(crate::compaction::jobs::JobTrigger::Idle, persistent, provider_messages)
         };
         if let Some(refusal) = refusal {
+            if matches!(
+                refusal,
+                crate::compaction::jobs::StartRefusal::BelowIdleUsage
+                    | crate::compaction::jobs::StartRefusal::BelowLead
+                    | crate::compaction::jobs::StartRefusal::NoPlan
+            ) {
+                self.idle_compaction_refused_fingerprint = Some(fingerprint);
+            }
             logging::info(&format!(
                 "[compaction/job] idle start pre-check refused reason={}",
                 refusal.as_str()
             ));
             return false;
         }
+        self.idle_compaction_refused_fingerprint = None;
         let provider = self.provider.fork();
         let provider_messages = self.session.messages_for_provider_ref();
         let started = manager.maybe_start_idle_compaction_with(provider_messages, provider, persistent);
@@ -232,6 +255,33 @@ impl Agent {
         }
 
         event
+    }
+
+    /// Whether a summary of older messages is being written right now.
+    pub async fn compaction_in_flight(&self) -> bool {
+        self.registry.compaction().read().await.is_compacting()
+    }
+
+    /// Wait up to `limit` for the running compaction job and commit its boundary.
+    ///
+    /// A finished job is picked up by the next request. A one-shot run has none
+    /// after its answer, so its summary would be paid for and lost, and the next
+    /// run over the same session would ask for it again.
+    pub async fn finish_background_compaction(&mut self, limit: std::time::Duration) {
+        let deadline = tokio::time::Instant::now() + limit;
+        while self.compaction_in_flight().await {
+            if self.poll_compaction_completion_event().is_some() {
+                return;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                logging::warn(&format!(
+                    "[compaction/job] not finished {}s after the run's answer; its summary is lost",
+                    limit.as_secs()
+                ));
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
     }
 
     pub fn request_manual_compaction(&mut self) -> (String, bool) {
@@ -284,22 +334,6 @@ impl Agent {
         }
     }
 
-    fn is_context_limit_error(error: &str) -> bool {
-        let lower = error.to_lowercase();
-        lower.contains("context length")
-            || lower.contains("context window")
-            || lower.contains("maximum context")
-            || lower.contains("max context")
-            || lower.contains("token limit")
-            || lower.contains("too many tokens")
-            || lower.contains("prompt is too long")
-            || lower.contains("input is too long")
-            || lower.contains("request too large")
-            || lower.contains("length limit")
-            || lower.contains("maximum tokens")
-            || (lower.contains("exceeded") && lower.contains("tokens"))
-    }
-
     /// Best-effort emergency recovery after a context-limit error.
     ///
     /// Performs a synchronous hard compaction and resets provider session state,
@@ -321,7 +355,7 @@ impl Agent {
         if self.try_recover_after_image_rejection(error) {
             return true;
         }
-        if !Self::is_context_limit_error(error) {
+        if !horon_agent_provider_core::failover::context_limit::is_context_limit_error(error) {
             return false;
         }
         if !self.provider.supports_compaction() {
@@ -333,6 +367,8 @@ impl Agent {
 
         let (dropped, usage_pct, lossy) = match compaction.try_write() {
             Ok(mut manager) => {
+                // The refusal can have told the provider a smaller window.
+                manager.set_budget(self.provider.context_window());
                 let usage_pct = {
                     let all_messages = self.session.provider_messages();
                     manager.update_observed_input_tokens(context_limit);

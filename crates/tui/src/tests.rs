@@ -60,6 +60,7 @@ fn streams_text_and_finishes_turn() {
     app.apply_event(&ApiEvent::TurnDone {
         session_id: "s1".into(),
         pending_soft_interrupts: None,
+        message_pending: false,
     });
 
     let screen = draw_to_string(&mut app);
@@ -84,6 +85,9 @@ fn approval_pending_shows_prompt_and_resolves() {
         request_id: "r1".into(),
         action: "bash: rm -rf build".into(),
         expires_at: None,
+        tool_call_id: None,
+        summary: None,
+        message_pending: false,
     });
     let screen = draw_to_string(&mut app);
     assert!(screen.contains("approval needed"), "prompt not drawn:\n{screen}");
@@ -253,6 +257,69 @@ fn copied_ascii_text_keeps_a_tables_left_border() {
     assert!(copied.lines().any(|line| line == "head -n 5 |"), "{copied:?}");
 }
 
+/// Selecting an earlier turn while un-scrolled copies that exact row, and
+/// wide Korean or macOS NFD Hangul boundaries keep full clusters intact.
+#[test]
+fn mouse_selection_copies_earlier_turns_and_preserves_korean_wide_and_nfd_clusters() {
+    use crate::selection::Selection;
+    let mut app = app_with(None);
+    app.transcript.push_user("first");
+    app.transcript.push_assistant(
+        "FIRST_ROW_ALPHA\n가나다라마바\n\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF}.txt".to_string(),
+    );
+    app.transcript.push_user("second");
+    app.transcript.push_assistant("LAST_ROW_OMEGA".to_string());
+    let screen = draw_to_string(&mut app);
+    let rows: Vec<&str> = screen.lines().collect();
+    let find_row = |needle: &str| {
+        rows.iter()
+            .position(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("missing {needle:?} in:\n{screen}")) as u16
+    };
+
+    // 1. Earlier turn row (distance > 0 while un-scrolled) must not shift down.
+    let first_y = find_row("FIRST_ROW_ALPHA");
+    let (start, _) = app.pane.locate(0, first_y);
+    let (end, _) = app.pane.locate(14, first_y);
+    let mut sel = Selection::start(start);
+    sel.extend(end, None);
+    sel.finish();
+    app.selection = Some(sel);
+    assert!(app.copy_mouse_selection());
+    assert_eq!(app.take_copy().expect("copy").text, "FIRST_ROW_ALPHA");
+
+    // 2. Starting on the right half of wide Korean '가' (col 1..=5) keeps '가나다'.
+    let ko_y = find_row("가나다라마바");
+    let (start, _) = app.pane.locate(1, ko_y);
+    let (end, _) = app.pane.locate(5, ko_y);
+    let mut sel = Selection::start(start);
+    sel.extend(end, None);
+    sel.finish();
+    app.selection = Some(sel);
+    assert!(app.copy_mouse_selection());
+    assert_eq!(app.take_copy().expect("copy").text, "가나다");
+
+    // 3. NFD Hangul: cols 0..=1 keep full '한' (ᄒ+ᅡ+ᆫ); cols 2..=3 keep full '글' (ᄀ+ᅳ+ᆯ) with no orphan Jamo.
+    let nfd_y = find_row(".txt");
+    let (start, _) = app.pane.locate(0, nfd_y);
+    let (end, _) = app.pane.locate(1, nfd_y);
+    let mut sel = Selection::start(start);
+    sel.extend(end, None);
+    sel.finish();
+    app.selection = Some(sel);
+    assert!(app.copy_mouse_selection());
+    assert_eq!(app.take_copy().expect("copy").text, "\u{1112}\u{1161}\u{11AB}");
+
+    let (start, _) = app.pane.locate(2, nfd_y);
+    let (end, _) = app.pane.locate(3, nfd_y);
+    let mut sel = Selection::start(start);
+    sel.extend(end, None);
+    sel.finish();
+    app.selection = Some(sel);
+    assert!(app.copy_mouse_selection());
+    assert_eq!(app.take_copy().expect("copy").text, "\u{1100}\u{1173}\u{11AF}");
+}
+
 /// A writer that keeps what it was given where the test can read it.
 #[derive(Clone, Default)]
 struct Tap(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
@@ -295,8 +362,18 @@ fn a_frame_drawn_on_a_terminal_is_one_synchronized_update_of_the_same_screen() {
 
 #[test]
 fn model_preset_flag_applies_the_preset_before_the_goal_starts() {
-    let args = Args::parse(["--goal", "ship", "--goal-budget", "100", "--model-preset=focus"].map(String::from))
-        .expect("arguments");
+    let args = Args::parse(
+        [
+            "--goal",
+            "ship",
+            "--goal-budget",
+            "100",
+            "--model=m",
+            "--model-preset=focus",
+        ]
+        .map(String::from),
+    )
+    .expect("arguments");
     let commands = args.startup_commands();
     assert_eq!(
         commands.first(),
@@ -305,5 +382,6 @@ fn model_preset_flag_applies_the_preset_before_the_goal_starts() {
             arguments: vec!["apply".into(), "focus".into()],
         })
     );
-    assert_eq!(commands.len(), 2);
+    assert_eq!(commands.get(1), Some(&crate::sdk_bridge::Command::Model("m".into())));
+    assert_eq!(commands.len(), 3);
 }

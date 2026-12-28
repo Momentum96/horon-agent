@@ -40,6 +40,13 @@ fn an_address_is_what_a_person_means() {
     }
     for wrong in [
         "",
+        "http://",
+        "https://",
+        "http://bad host/",
+        "HTTP://bad host/",
+        "bad host/path",
+        "example.com:99999",
+        "[::1",
         "javascript:alert(1)",
         "data:text/html,x",
         "chrome://settings",
@@ -48,6 +55,23 @@ fn an_address_is_what_a_person_means() {
     ] {
         assert!(means(wrong).starts_with("refused: "), "{wrong:?}: {}", means(wrong));
     }
+}
+
+#[test]
+fn file_url_refuses_fifo_without_blocking() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let fifo = temp.path().join("pipe.fifo");
+    if !std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .is_ok_and(|status| status.success() && fifo.exists())
+    {
+        return;
+    }
+    let ctx = context("browser-fifo");
+    let url = format!("file://{}", fifo.display());
+    let err = address(&url, &ctx).expect_err("file:// FIFO must be refused");
+    assert!(err.to_string().contains("named pipe"), "{err}");
 }
 
 #[test]
@@ -81,6 +105,20 @@ async fn nothing_can_be_done_before_a_page_is_open() {
     let ctx = context("browser-none");
     let told = call(&ctx, json!({"action": "click", "target": "e1"})).await;
     assert_eq!(told, "refused: no page is open; begin with action open");
+}
+
+#[tokio::test]
+async fn invalid_arguments_surface_serde_detail_in_display_error() {
+    let ctx = context("browser-bad-args");
+    let err = BrowserTool
+        .execute(json!({"action": "bogus"}), ctx)
+        .await
+        .expect_err("unknown action variant must fail");
+    let display = err.to_string();
+    assert!(
+        display.contains("invalid browser arguments") && display.contains("bogus"),
+        "Display error must keep serde detail for the model: {display}"
+    );
 }
 
 const SHOP: &str = "<!doctype html><title>Shop</title><h1>Shop</h1>\

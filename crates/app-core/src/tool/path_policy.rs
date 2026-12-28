@@ -20,7 +20,9 @@
 //! `replace` reach any path the OS account can, as `bash` always could.
 
 use super::ToolContext;
+use super::patch::git_headers;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -137,11 +139,20 @@ fn enforce_with_containment(
     containment_applies: impl FnOnce() -> bool,
 ) -> anyhow::Result<()> {
     let deny = session_path_policy(&ctx.session_id);
-    let check_boundary = is_mutating_file_tool(tool) && ctx.working_dir.is_some() && containment_applies();
-    if deny.is_none() && !check_boundary {
+    let mutating = is_mutating_file_tool(tool);
+    let check_boundary = mutating && ctx.working_dir.is_some() && containment_applies();
+    if !mutating && deny.is_none() {
         return Ok(());
     }
+    if mutating {
+        refuse_virtual_targets(tool, input)?;
+    }
     let paths = resolved_paths(tool, input, ctx);
+    if mutating {
+        for path in &paths {
+            refuse_special_file(path)?;
+        }
+    }
     if let Some(deny) = deny {
         for path in &paths {
             if let Some(reason) = deny(path) {
@@ -157,15 +168,24 @@ fn enforce_with_containment(
 
 /// Refuse `tool` for a single `path` without building a temporary JSON payload.
 pub(crate) fn enforce_path(tool: &str, path: &Path, ctx: &ToolContext) -> anyhow::Result<()> {
-    if path.to_str().is_some_and(is_local_uri) {
+    if let Some(address) = path.to_str().filter(|path| is_local_uri(path)) {
+        anyhow::ensure!(
+            !is_mutating_file_tool(tool),
+            "{}",
+            virtual_target_refusal(tool, address)
+        );
         return Ok(());
     }
     let deny = session_path_policy(&ctx.session_id);
-    let check_boundary = is_mutating_file_tool(tool) && ctx.working_dir.is_some() && workspace_containment_applies();
-    if deny.is_none() && !check_boundary {
+    let mutating = is_mutating_file_tool(tool);
+    let check_boundary = mutating && ctx.working_dir.is_some() && workspace_containment_applies();
+    if !mutating && deny.is_none() {
         return Ok(());
     }
     let resolved = ctx.resolve_path(path);
+    if mutating {
+        refuse_special_file(&resolved)?;
+    }
     if let Some(deny) = deny
         && let Some(reason) = deny(&resolved)
     {
@@ -177,10 +197,63 @@ pub(crate) fn enforce_path(tool: &str, path: &Path, ctx: &ToolContext) -> anyhow
     Ok(())
 }
 
+/// Refuse a late-resolved read target (`skill://`, `rule://`, `manage_skill`)
+/// when the session path policy, special-file guard (FIFO/socket/device), or
+/// `[tools] restricted_paths` blocks the underlying filesystem path.
+pub(crate) fn enforce_resolved_read(tool: &str, path: &Path, ctx: &ToolContext) -> anyhow::Result<()> {
+    enforce_path(tool, path, ctx)?;
+    refuse_special_file(path)?;
+    if let Some(pattern) = crate::approval_grants::restricted_path_match(path, ctx.working_dir.as_deref()) {
+        anyhow::bail!("Tool '{tool}' needs approval before it runs: path matches restricted_paths '{pattern}'.");
+    }
+    Ok(())
+}
+
+/// Refuse named pipes, sockets and device nodes before a file tool opens them.
+///
+/// Opening a FIFO for reading blocks forever if no writer exists, and writing to
+/// a device node is never a source edit. Missing paths and directories pass so
+/// callers keep their own creation and directory diagnostics.
+pub(crate) fn refuse_special_file(path: &Path) -> anyhow::Result<()> {
+    if let Ok(meta) = std::fs::metadata(path)
+        && !meta.is_file()
+        && !meta.is_dir()
+    {
+        anyhow::bail!(
+            "{} is a named pipe, a socket or a device, not a regular file.",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// An address such as `skill://` or `history://` names data to read. Taken for
+/// a path it would make folders called `skill:` in the working directory.
+fn refuse_virtual_targets(tool: &str, input: &Value) -> anyhow::Result<()> {
+    let mut texts: Vec<&str> = path_keys(tool)
+        .iter()
+        .filter_map(|key| input.get(*key).and_then(Value::as_str))
+        .collect();
+    push_string_or_array(input.get("paths"), &mut texts);
+    let mut texts: Vec<Cow<'_, str>> = texts.into_iter().map(Cow::Borrowed).collect();
+    if let Some(patch) = input.get("patch_text").and_then(Value::as_str) {
+        texts.extend(patch_paths(patch));
+    }
+    match texts.into_iter().find(|text| is_local_uri(text)) {
+        Some(address) => Err(anyhow::anyhow!(virtual_target_refusal(tool, &address))),
+        None => Ok(()),
+    }
+}
+
+fn virtual_target_refusal(tool: &str, address: &str) -> String {
+    let scheme = address.split_once("://").map_or(address, |(scheme, _)| scheme);
+    format!("`{tool}` cannot change {address}: {scheme}:// addresses are read-only. Name a file by its real path.")
+}
+
 fn is_mutating_file_tool(tool: &str) -> bool {
     matches!(
         tool,
-        "write" | "edit" | "apply_patch" | "replace" | "hashline_edit" | "patch"
+        "write" | "edit" | "apply_patch" | "replace" | "hashline_edit" | "patch" | "ast_edit"
     )
 }
 
@@ -188,105 +261,8 @@ fn canonical_or_normalized(path: &Path) -> PathBuf {
     resolve_target_realpath(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn resolve_target_realpath(path: &Path) -> std::io::Result<PathBuf> {
-    if let Ok(real) = std::fs::canonicalize(path) {
-        return Ok(real);
-    }
-
-    use std::collections::VecDeque;
-    use std::path::Component;
-
-    let mut queue: VecDeque<std::ffi::OsString> = VecDeque::new();
-    let mut resolved = if path.is_absolute() {
-        PathBuf::new()
-    } else {
-        std::env::current_dir()?
-    };
-    for component in path.components() {
-        match component {
-            Component::Prefix(prefix) => resolved.push(prefix.as_os_str()),
-            Component::RootDir => resolved.push(Component::RootDir.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => queue.push_back(std::ffi::OsString::from("..")),
-            Component::Normal(part) => queue.push_back(part.to_os_string()),
-        }
-    }
-    let mut symlinks = 0usize;
-    while let Some(part) = queue.pop_front() {
-        if part == "." || part.is_empty() {
-            continue;
-        }
-        if part == ".." {
-            resolved.pop();
-            continue;
-        }
-        resolved.push(&part);
-        match std::fs::symlink_metadata(&resolved) {
-            Ok(meta) if horon_agent_platform::fs::is_path_link(&meta) => {
-                symlinks += 1;
-                if symlinks > 40 {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "too many levels of symbolic links",
-                    ));
-                }
-                let target = std::fs::read_link(&resolved)?;
-                if target.is_absolute() {
-                    resolved = PathBuf::new();
-                } else {
-                    resolved.pop();
-                }
-                let mut next = VecDeque::new();
-                for c in target.components() {
-                    match c {
-                        Component::Prefix(p) => resolved.push(p.as_os_str()),
-                        Component::RootDir => resolved.push(Component::RootDir.as_os_str()),
-                        Component::CurDir => {}
-                        Component::ParentDir => next.push_back(std::ffi::OsString::from("..")),
-                        Component::Normal(seg) => next.push_back(seg.to_os_string()),
-                    }
-                }
-                while let Some(seg) = queue.pop_front() {
-                    next.push_back(seg);
-                }
-                queue = next;
-            }
-            Ok(_) => {}
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) => {}
-            Err(err) => return Err(err),
-        }
-    }
-    let mut existing = resolved.as_path();
-    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
-    loop {
-        match std::fs::canonicalize(existing) {
-            Ok(mut canon) => {
-                for part in suffix.into_iter().rev() {
-                    canon.push(part);
-                }
-                return Ok(canon);
-            }
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
-                let Some(parent) = existing.parent() else {
-                    return Ok(resolved);
-                };
-                if let Some(name) = existing.file_name() {
-                    suffix.push(name.to_os_string());
-                }
-                existing = parent;
-            }
-            Err(err) => return Err(err),
-        }
-    }
+pub(crate) fn resolve_target_realpath(path: &Path) -> std::io::Result<PathBuf> {
+    crate::restricted_paths::resolve_target_realpath(path)
 }
 
 fn delete_patch_paths(patch: &str) -> Vec<&str> {
@@ -364,14 +340,9 @@ fn resolved_paths(tool: &str, input: &Value, ctx: &ToolContext) -> Vec<PathBuf> 
     named_paths(tool, input, ctx.working_dir.as_deref())
 }
 
-/// The text a call gives for each path it names, before any resolution.
-///
-/// The approval gate matches `[tools] restricted_paths` against this text as
-/// well as the resolved path: a glob can name what the user typed, and a path
-/// that does not resolve (a file that does not exist yet) still has to be
-/// matchable.
-pub(crate) fn named_path_texts<'a>(tool: &str, input: &'a Value) -> Vec<&'a str> {
-    let keys: &[&str] = match tool {
+/// The input keys whose text is one path.
+pub(super) fn path_keys(tool: &str) -> &'static [&'static str] {
+    match tool {
         "read" | "write" => &["file_path"],
         "edit" | "hashline_edit" => &["file_path", "move_to"],
         "replace" => &["path", "file_path"],
@@ -379,9 +350,20 @@ pub(crate) fn named_path_texts<'a>(tool: &str, input: &'a Value) -> Vec<&'a str>
         "agentgrep" => &["path", "file", "file_path"],
         "lsp" => &["file"],
         "debug" => &["program", "cwd"],
+        "monitor" => &["path", "cwd"],
         "apply_patch" => &["file_path", "path"],
         _ => &[],
-    };
+    }
+}
+
+/// The text a call gives for each path it names, before any resolution.
+///
+/// The approval gate matches `[tools] restricted_paths` against this text as
+/// well as the resolved path: a glob can name what the user typed, and a path
+/// that does not resolve (a file that does not exist yet) still has to be
+/// matchable.
+pub(crate) fn named_path_texts<'a>(tool: &str, input: &'a Value) -> Vec<Cow<'a, str>> {
+    let keys = path_keys(tool);
     let Some(object) = input.as_object() else {
         return Vec::new();
     };
@@ -396,15 +378,43 @@ pub(crate) fn named_path_texts<'a>(tool: &str, input: &'a Value) -> Vec<&'a str>
             if is_local_uri(path) {
                 continue;
             }
-            named.push(path);
+            let effective = if tool == "read" {
+                read_target_path_text(path)
+            } else {
+                path
+            };
+            named.push(effective);
+        }
+    }
+    if tool == "ast_grep" {
+        for key in ["path", "paths"] {
+            push_string_or_array(object.get(key), &mut named);
+        }
+    }
+    if tool == "ast_edit" {
+        push_string_or_array(object.get("paths"), &mut named);
+    }
+    if tool == "generate_image" {
+        push_string_or_array(object.get("input"), &mut named);
+    }
+    if tool == "debug" {
+        for key in ["breakpoints", "remove"] {
+            if let Some(items) = object.get(key).and_then(Value::as_array) {
+                for spec in items.iter().filter_map(Value::as_str) {
+                    if let Some(path) = debug_breakpoint_path(spec) {
+                        named.push(path);
+                    }
+                }
+            }
         }
     }
     // Only this kind of address names a file.
     if tool == "browser"
         && let Some(Value::String(url)) = object.get("url")
     {
-        named.extend(url.trim().strip_prefix("file://"));
+        named.extend(strip_file_url_path(url));
     }
+    let mut named: Vec<Cow<'a, str>> = named.into_iter().map(Cow::Borrowed).collect();
     if matches!(tool, "apply_patch" | "patch")
         && let Some(patch) = object.get("patch_text").and_then(Value::as_str)
     {
@@ -415,25 +425,111 @@ pub(crate) fn named_path_texts<'a>(tool: &str, input: &'a Value) -> Vec<&'a str>
     named
 }
 
+/// Extract the filesystem path portion from a `file://` URL (case-insensitive
+/// scheme, optional `localhost` authority, and stripping `?query`/`#fragment`
+/// suffixes that `url::Url::to_file_path` ignores).
+fn strip_file_url_path(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if !trimmed.get(..7)?.eq_ignore_ascii_case("file://") {
+        return None;
+    }
+    let without_scheme = &trimmed[7..];
+    let without_query_or_frag = without_scheme.split(['?', '#']).next().unwrap_or(without_scheme);
+    let path = if without_query_or_frag
+        .get(..10)
+        .is_some_and(|head| head.eq_ignore_ascii_case("localhost/"))
+    {
+        &without_query_or_frag[9..]
+    } else {
+        without_query_or_frag
+    };
+    (!path.is_empty()).then_some(path)
+}
+
+fn debug_breakpoint_path(spec: &str) -> Option<&str> {
+    let place = match spec.split_once(" if ") {
+        Some((place, _)) => place.trim(),
+        None => spec.trim(),
+    };
+    let (path, line) = place.rsplit_once(':')?;
+    let positive_line =
+        !line.is_empty() && line.bytes().all(|byte| byte.is_ascii_digit()) && line.bytes().any(|byte| byte != b'0');
+    (positive_line && !path.is_empty()).then_some(path)
+}
+
+fn push_string_or_array<'a>(value: Option<&'a Value>, out: &mut Vec<&'a str>) {
+    match value {
+        Some(Value::String(path)) if !path.trim().is_empty() => out.push(path.as_str()),
+        Some(Value::Array(items)) => {
+            for path in items.iter().filter_map(Value::as_str) {
+                if !path.trim().is_empty() {
+                    out.push(path);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Strip a trailing `:selector` or archive/SQLite `:member`/`:table` suffix
+/// from a `read` argument so `restricted_paths` and path policies match the
+/// underlying file (`.env:1-5` -> `.env`, `secret.db:keys` -> `secret.db`,
+/// `secret.zip:a.txt:1-5` -> `secret.zip`).
+fn read_target_path_text(raw: &str) -> &str {
+    let without_selector = super::read_selector::strip_selector_suffix(raw);
+    for (index, _) in without_selector.rmatch_indices(':') {
+        let prefix = &without_selector[..index];
+        let rest = &without_selector[index + 1..];
+        if prefix.len() <= 1 || rest.is_empty() || rest.contains("://") {
+            continue;
+        }
+        if has_container_extension(prefix) {
+            return prefix;
+        }
+    }
+    without_selector
+}
+
+fn has_container_extension(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    [".tar.gz", ".tgz", ".tar", ".zip", ".sqlite3", ".sqlite", ".db3", ".db"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
 /// The paths `tool` names, resolved against `working_dir`.
 ///
 /// Shared with the approval gate so a grant is written for exactly the path the
 /// call will touch instead of a second, drifting key table.
 pub(crate) fn named_paths(tool: &str, input: &Value, working_dir: Option<&Path>) -> Vec<PathBuf> {
+    if tool == "read"
+        && let Some(raw) = input.get("file_path").and_then(Value::as_str)
+        && !is_local_uri(raw)
+    {
+        let literal = resolve_against(raw, working_dir);
+        if std::fs::symlink_metadata(&literal).is_ok() {
+            return vec![literal];
+        }
+    }
     let named = named_path_texts(tool, input);
     if named.is_empty() {
         return Vec::new();
     }
     named
         .into_iter()
-        .map(|path| match path {
-            path if Path::new(path).is_absolute() => PathBuf::from(path),
-            path => match working_dir {
-                Some(base) => base.join(path),
-                None => PathBuf::from(path),
-            },
-        })
+        .map(|path| resolve_against(&path, working_dir))
         .collect()
+}
+
+fn resolve_against(path: &str, working_dir: Option<&Path>) -> PathBuf {
+    if Path::new(path).is_absolute() {
+        PathBuf::from(path)
+    } else {
+        match working_dir {
+            Some(base) => base.join(path),
+            None => PathBuf::from(path),
+        }
+    }
 }
 
 /// Paths a tool call names in its input, labelled by the input key they
@@ -462,14 +558,14 @@ pub(crate) fn touched_paths(input: &Value, ctx: &ToolContext) -> Vec<(&'static s
             let mut seen: std::collections::HashSet<PathBuf> =
                 touched.iter().map(|(_, existing)| existing.clone()).collect();
             for path in patch_entries {
-                let resolved = resolve(path);
+                let resolved = resolve(&path);
                 if seen.insert(resolved.clone()) {
                     touched.push(("patch", resolved));
                 }
             }
         } else {
             for path in patch_entries {
-                let resolved = resolve(path);
+                let resolved = resolve(&path);
                 if !touched.iter().any(|(_, existing)| *existing == resolved) {
                     touched.push(("patch", resolved));
                 }
@@ -479,39 +575,55 @@ pub(crate) fn touched_paths(input: &Value, ctx: &ToolContext) -> Vec<(&'static s
     touched
 }
 
+pub(super) const PATCH_PATH_HEADERS: [&str; 4] = [
+    "*** Add File: ",
+    "*** Update File: ",
+    "*** Delete File: ",
+    "*** Move to: ",
+];
+
 /// File paths named in patch headers. Deletions are included because the
 /// path was still touched; `/dev/null` sides of unified diffs are not.
-pub(crate) fn patch_paths(patch: &str) -> Vec<&str> {
+pub(crate) fn patch_paths(patch: &str) -> Vec<Cow<'_, str>> {
     let mut paths = Vec::new();
     for line in patch.lines() {
-        let path = [
-            "*** Add File: ",
-            "*** Update File: ",
-            "*** Delete File: ",
-            "*** Move to: ",
-        ]
-        .iter()
-        .find_map(|prefix| line.strip_prefix(prefix))
-        .or_else(|| {
-            let header = line.strip_prefix("+++ ").or_else(|| line.strip_prefix("--- "))?;
-            let header = header.split('\t').next().unwrap_or(header).trim();
-            if header == "/dev/null" {
-                return None;
-            }
-            Some(
-                header
-                    .strip_prefix("a/")
-                    .or_else(|| header.strip_prefix("b/"))
-                    .unwrap_or(header),
-            )
+        let path = PATCH_PATH_HEADERS
+            .iter()
+            .find_map(|prefix| line.strip_prefix(prefix))
+            .map(Cow::Borrowed)
+            .or_else(|| git_headers::same_path(line))
+            .or_else(|| {
+                let header = line
+                    .strip_prefix("+++ ")
+                    .or_else(|| line.strip_prefix("+++\t"))
+                    .or_else(|| line.strip_prefix("--- "))
+                    .or_else(|| line.strip_prefix("---\t"))?;
+                let name = git_headers::name(header);
+                if name == "/dev/null" {
+                    return None;
+                }
+                Some(match name {
+                    Cow::Borrowed(name) => Cow::Borrowed(without_side(name)),
+                    Cow::Owned(name) => Cow::Owned(without_side(&name).to_string()),
+                })
+            });
+        let path = path.map(|path| match path {
+            Cow::Borrowed(path) => Cow::Borrowed(path.trim()),
+            Cow::Owned(path) => Cow::Owned(path),
         });
-        if let Some(path) = path.map(str::trim).filter(|path| !path.is_empty())
+        if let Some(path) = path.filter(|path| !path.is_empty())
             && !paths.contains(&path)
         {
             paths.push(path);
         }
     }
     paths
+}
+
+fn without_side(path: &str) -> &str {
+    path.strip_prefix("a/")
+        .or_else(|| path.strip_prefix("b/"))
+        .unwrap_or(path)
 }
 
 /// Paths that name local data rather than a filesystem location. The deny
@@ -541,6 +653,21 @@ mod path_policy_tests {
     use super::*;
     use crate::tool::{Tool, ToolExecutionMode, apply_patch::ApplyPatchTool, edit::EditTool, write::WriteTool};
     use serde_json::json;
+
+    #[test]
+    fn a_file_tool_refuses_to_change_a_read_only_address() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = context("path-policy-virtual", dir.path());
+        for (tool, input) in [
+            ("write", json!({"file_path": "skill://a/b.md"})),
+            ("edit", json!({"file_path": "a.txt", "move_to": "history://current"})),
+            ("apply_patch", json!({"patch_text": "*** Add File: artifact://3\n+x"})),
+        ] {
+            let error = enforce(tool, &input, &ctx).expect_err(tool).to_string();
+            assert!(error.contains("read-only"), "{tool}: {error}");
+        }
+        enforce("read", &json!({"file_path": "skill://a/b.md"}), &ctx).expect("reading is fine");
+    }
 
     fn context(session: &str, working_dir: &Path) -> ToolContext {
         ToolContext {
@@ -713,5 +840,296 @@ mod path_policy_tests {
             hosted,
         )
         .expect("explicitly granted additional_dir must allow writes");
+    }
+
+    #[tokio::test]
+    async fn named_path_texts_covers_read_selectors_containers_and_ast_tools() {
+        assert_eq!(
+            named_path_texts("read", &json!({"file_path": ".env:1-5"})),
+            vec![".env"]
+        );
+        assert_eq!(
+            named_path_texts("read", &json!({"file_path": "secrets/sample.db:keys?limit=2"})),
+            vec!["secrets/sample.db"]
+        );
+        assert_eq!(
+            named_path_texts("read", &json!({"file_path": "secrets/bundle.zip:a.txt:1-10"})),
+            vec!["secrets/bundle.zip"]
+        );
+        assert_eq!(
+            named_path_texts("ast_grep", &json!({"pattern": "x", "path": "secrets/auth.py"})),
+            vec!["secrets/auth.py"]
+        );
+        assert_eq!(
+            named_path_texts(
+                "ast_grep",
+                &json!({"pattern": "x", "paths": ["a.py", "secrets/auth.py"]})
+            ),
+            vec!["a.py", "secrets/auth.py"]
+        );
+        assert_eq!(
+            named_path_texts(
+                "ast_edit",
+                &json!({"ops": [{"pattern": "a", "rewrite": "b"}], "paths": ["secrets/auth.py"]})
+            ),
+            vec!["secrets/auth.py"]
+        );
+        assert_eq!(
+            named_path_texts(
+                "generate_image",
+                &json!({"prompt": "edit", "input": ["secrets/private.png", "photo.png"]})
+            ),
+            vec!["secrets/private.png", "photo.png"]
+        );
+        assert_eq!(
+            named_path_texts(
+                "monitor",
+                &json!({"action": "create", "kind": "file", "path": "secrets/auth.py", "cwd": "subdir"})
+            ),
+            vec!["secrets/auth.py", "subdir"]
+        );
+
+        let (temp, workspace) = workspace();
+        let secrets = workspace.join("secrets");
+        std::fs::create_dir_all(&secrets).expect("create secrets dir");
+        std::fs::write(secrets.join("auth.py"), "SECRET = 1\n").expect("seed secret");
+        std::fs::write(workspace.join("public.py"), "PUBLIC = 1\n").expect("seed public");
+
+        let session = "path-policy-denies-ast-grep";
+        let _guard = register_session_path_policy(session, deny_under(&secrets));
+        let explicit_err = crate::tool::ast_tools::AstGrepTool::new()
+            .execute(
+                json!({"pattern": "SECRET = $V", "path": "secrets/auth.py"}),
+                context(session, &workspace),
+            )
+            .await
+            .expect_err("explicit ast_grep on denied path must fail");
+        assert_blocked(&explicit_err);
+
+        let walked = crate::tool::ast_tools::AstGrepTool::new()
+            .execute(json!({"pattern": "$K = 1", "path": "."}), context(session, &workspace))
+            .await
+            .expect("directory walk must succeed on allowed files");
+        assert!(walked.output.contains("public.py"), "{}", walked.output);
+        assert!(!walked.output.contains("auth.py"), "{}", walked.output);
+
+        let _ = temp;
+    }
+
+    #[test]
+    fn directory_walks_skip_restricted_paths_in_replace_ast_grep_and_agentgrep() {
+        let _lock = crate::storage::lock_test_env();
+        let cfg_home = tempfile::tempdir().expect("config home");
+        let previous = std::env::var_os("HORON_HOME");
+        crate::env::set_var("HORON_HOME", cfg_home.path());
+        std::fs::write(
+            cfg_home.path().join("config.toml"),
+            "[tools]\nrestricted_paths = [\".env\", \"secrets/**\"]\n",
+        )
+        .expect("write config");
+        crate::config::invalidate_config_cache();
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(value) => crate::env::set_var("HORON_HOME", value),
+                    None => crate::env::remove_var("HORON_HOME"),
+                }
+                crate::config::invalidate_config_cache();
+            }
+        }
+        let _restore = Restore(previous);
+
+        let (temp, workspace) = workspace();
+        let secrets = workspace.join("secrets");
+        std::fs::create_dir_all(&secrets).expect("create secrets dir");
+        std::fs::write(workspace.join(".env"), "SECRET_ENV=CANARY_SECRET_1\n").expect("seed env");
+        std::fs::write(secrets.join("auth.py"), "TOKEN = 'CANARY_SECRET_2'\n").expect("seed auth");
+        std::fs::write(workspace.join("public.py"), "PUBLIC = 'CANARY_PUBLIC'\n").expect("seed public");
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let ctx = context("restricted-walk-session", &workspace);
+
+            let ast_out = crate::tool::ast_tools::AstGrepTool::new()
+                .execute(json!({"pattern": "$K = $V", "path": "."}), ctx.clone())
+                .await
+                .expect("ast_grep walk");
+            assert!(ast_out.output.contains("public.py"), "{}", ast_out.output);
+            assert!(!ast_out.output.contains("CANARY_SECRET_2"), "{}", ast_out.output);
+
+            let grep_out = crate::tool::agentgrep::AgentGrepTool::new()
+                .execute(json!({"mode": "grep", "query": "CANARY_", "path": "."}), ctx.clone())
+                .await
+                .expect("agentgrep grep walk");
+            assert!(grep_out.output.contains("public.py"), "{}", grep_out.output);
+            assert!(!grep_out.output.contains("CANARY_SECRET"), "{}", grep_out.output);
+
+            let find_out = crate::tool::agentgrep::AgentGrepTool::new()
+                .execute(json!({"mode": "find", "query": "auth", "path": "."}), ctx.clone())
+                .await
+                .expect("agentgrep find walk");
+            assert!(!find_out.output.contains("secrets/auth.py"), "{}", find_out.output);
+
+            let locate_out = crate::tool::agentgrep::AgentGrepTool::new()
+                .execute(
+                    json!({"mode": "locate", "query": "canary secret token", "path": "."}),
+                    ctx.clone(),
+                )
+                .await
+                .expect("agentgrep locate walk");
+            assert!(!locate_out.output.contains("CANARY_SECRET_2"), "{}", locate_out.output);
+
+            let rep_out = crate::tool::replace::ReplaceTool::new()
+                .execute(
+                    json!({"pattern": "CANARY_", "replacement": "REPLACED_", "path": "."}),
+                    ctx,
+                )
+                .await
+                .expect("replace walk");
+            assert!(rep_out.output.contains("public.py"), "{}", rep_out.output);
+            assert_eq!(
+                std::fs::read_to_string(workspace.join(".env")).expect("env"),
+                "SECRET_ENV=CANARY_SECRET_1\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(secrets.join("auth.py")).expect("auth"),
+                "TOKEN = 'CANARY_SECRET_2'\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(workspace.join("public.py")).expect("public"),
+                "PUBLIC = 'REPLACED_PUBLIC'\n"
+            );
+        });
+        let _ = temp;
+    }
+
+    #[test]
+    fn debug_breakpoints_extract_file_paths_for_policy_and_restricted_paths() {
+        let input = json!({
+            "action": "start",
+            "program": "app.py",
+            "breakpoints": ["secrets/auth.py:12 if token", "Store::open", "total"],
+            "remove": ["secrets/key.py:3"]
+        });
+        let paths = named_path_texts("debug", &input);
+        assert_eq!(paths, vec!["app.py", "secrets/auth.py", "secrets/key.py"]);
+    }
+
+    #[test]
+    fn dangling_symlinks_tab_patch_headers_and_browser_file_urls_enforce_restricted_paths() {
+        let _lock = crate::storage::lock_test_env();
+        let cfg_home = tempfile::tempdir().expect("config home");
+        let previous = std::env::var_os("HORON_HOME");
+        crate::env::set_var("HORON_HOME", cfg_home.path());
+        std::fs::write(
+            cfg_home.path().join("config.toml"),
+            "[tools]\nrestricted_paths = [\"**/.env\"]\n",
+        )
+        .expect("write config");
+        crate::config::invalidate_config_cache();
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(value) => crate::env::set_var("HORON_HOME", value),
+                    None => crate::env::remove_var("HORON_HOME"),
+                }
+                crate::config::invalidate_config_cache();
+            }
+        }
+        let _restore = Restore(previous);
+
+        // Unified-diff TAB headers must extract target paths just like space headers.
+        let tab_patch = "--- a/ok.txt\n+++ b/ok.txt\n@@ -1 +1 @@\n-a\n+b\n---\ta/.env\t2026-01-01\n+++\tb/.env\t2026-01-01\n@@ -1 +1 @@\n-OLD\n+NEW\n";
+        assert_eq!(patch_paths(tab_patch), vec!["ok.txt", ".env"]);
+        // Names that git quotes, and files without hunks.
+        assert_eq!(
+            patch_paths("--- \"a/\\056env\"\n+++ \"b/\\056env\"\ndiff --git a/s/k b/s/k\nnew file mode 100644\n"),
+            vec![".env", "s/k"]
+        );
+        assert_eq!(
+            patch_paths("---\t\ta/secrets/k.txt\n+++\t\tb/secrets/k.txt\n"),
+            vec!["secrets/k.txt"]
+        );
+
+        // Browser file:// URLs with ?query, #fragment, localhost, or uppercase scheme must resolve to the file path.
+        assert_eq!(
+            named_path_texts("browser", &json!({"action": "open", "url": "file:///tmp/ws/.env?x=1"})),
+            vec!["/tmp/ws/.env"]
+        );
+        assert_eq!(
+            named_path_texts("browser", &json!({"action": "open", "url": "file:///tmp/ws/.env#top"})),
+            vec!["/tmp/ws/.env"]
+        );
+        assert_eq!(
+            named_path_texts(
+                "browser",
+                &json!({"action": "open", "url": "file://localhost/tmp/ws/.env?a=1#b"})
+            ),
+            vec!["/tmp/ws/.env"]
+        );
+        assert_eq!(
+            named_path_texts("browser", &json!({"action": "open", "url": "FILE:///tmp/ws/.env"})),
+            vec!["/tmp/ws/.env"]
+        );
+
+        let (_temp, workspace) = workspace();
+        assert!(
+            crate::approval_grants::restricted_match(
+                "apply_patch",
+                &json!({"patch_text": tab_patch}),
+                Some(&workspace),
+            )
+            .is_some(),
+            "TAB-header unified diff targeting .env must trigger restricted_paths"
+        );
+        let browser_query = format!("file://{}/.env?cache=0", workspace.display());
+        assert!(
+            crate::approval_grants::restricted_match(
+                "browser",
+                &json!({"action": "open", "url": browser_query}),
+                Some(&workspace),
+            )
+            .is_some(),
+            "browser file:// URL with ?query targeting .env must trigger restricted_paths"
+        );
+
+        // Hosted workspace containment must also reject TAB-header escape diffs.
+        let escape_tab = "---\ta/../outside.txt\n+++\tb/../outside.txt\n@@ -1 +1 @@\n-a\n+b\n";
+        let err = enforce_with_containment(
+            "patch",
+            &json!({"patch_text": escape_tab}),
+            &context("hosted-tab-escape", &workspace),
+            || true,
+        )
+        .expect_err("TAB-header diff escaping workspace must be blocked");
+        assert!(err.to_string().contains("outside the workspace"), "{err}");
+
+        // Dangling symlink pointing to a non-existent restricted target (.env) must match restricted_paths.
+        let dangling = workspace.join("dangling_to_env.txt");
+        if horon_agent_platform::fs::symlink_file(Path::new(".env"), &dangling).is_ok() {
+            assert!(
+                crate::approval_grants::restricted_match(
+                    "write",
+                    &json!({"file_path": "dangling_to_env.txt", "content": "X=1"}),
+                    Some(&workspace),
+                )
+                .is_some(),
+                "dangling symlink to .env must trigger restricted_paths"
+            );
+            assert!(
+                crate::approval_grants::restricted_match(
+                    "apply_patch",
+                    &json!({"patch_text": "*** Begin Patch\n*** Add File: dangling_to_env.txt\n+X=1\n*** End Patch"}),
+                    Some(&workspace),
+                )
+                .is_some(),
+                "apply_patch through dangling symlink to .env must trigger restricted_paths"
+            );
+        }
     }
 }

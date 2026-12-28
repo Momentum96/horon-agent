@@ -190,7 +190,21 @@ assert(list[2].id == 'horon' and list[2].command == 'sh' and list[2].args[1] == 
 commands.ask(cx)
 assert(submitted.prompt == input and submitted.command == 'tern acp horon')
 assert(submitted.cwd == '/folder with spaces')
-list[2].command = 'unrelated'
+list[2] = {id = 'horon', name = 'Horon', command = '/opt/horon/bin/horon-agent', args = {'acp'}}
+assert(hooks.window_start(cx) == nil and message == nil)
+list[2] = {id = 'horon', name = 'Horon', command = 'C:\\Program Files\\Horon\\horon.exe', args = {'acp'}}
+commands.chat(cx)
+assert(opened.command == 'tern acp horon' and message == nil)
+opened = nil
+list[2] = {id = 'horon', name = 'Horon', command = 'hrn.cmd', args = {'acp'}}
+commands.chat(cx)
+assert(opened.command == 'tern acp horon' and message == nil)
+opened = nil
+list[2] = {id = 'horon', name = 'Bad Sh', command = 'sh'}
+commands.chat(cx)
+assert(not opened and message == 'error')
+message = nil
+list[2] = {id = 'horon', name = 'My Agent', command = 'unrelated', args = {'--serve'}}
 commands.chat(cx)
 assert(not opened and message == 'error' and list[2].command == 'unrelated')
 commands.terminal(cx)
@@ -229,6 +243,10 @@ assert(opened.command == 'tern plain horon' and opened.cwd == '/folder with spac
                     (['--resume'], {}, True, ['tern', 'acp', 'horon', '--sessions']),
                     (['--resume', 'abc', '--model', 'a b'], {}, True,
                      ['tern', 'acp', 'horon', '--resume', 'abc', '--model', 'a b']),
+                    (['--cwd=' + tmp, '--model=test-b', '--add-dir=a b', '--resume=abc'],
+                     {'TERM_PROGRAM': '', 'TERN_WINDOW_PANE': '2'}, True,
+                     ['tern', 'acp', 'horon', '--model', 'test-b', '--add-dir', 'a b', '--resume', 'abc']),
+                    ([], {'HORON_NO_TERN': '1'}, True, ['horon']),
                     (['run', '$(exit 1)'], {}, True, ['horon', 'run', '$(exit 1)']),
                     (['acp'], {}, False, ['horon', 'acp']),
                     ([], {}, False, ['horon']),
@@ -249,6 +267,62 @@ assert(opened.command == 'tern plain horon' and opened.cwd == '/folder with spac
                                          capture_output=True, timeout=3)
                 self.assertEqual(missing.returncode, 127)
                 self.assertIn(b'@horon-ai/horon', missing.stderr)
+
+                # Opt-outs in Tern settings.json fall back to the underlying CLI instead of tern acp.
+                for label, payload, expect_acp in [
+                    ('native_surfaces_false', b'{"native_surfaces": false}', False),
+                    ('auto_acp_false', b'\xef\xbb\xbf{"agents": {"auto_acp": false}}', False),
+                    ('keep_tui_horon', b'{"agents": {"keep_tui": ["claude", "horon"]}}', False),
+                    ('keep_tui_other', b'{"agents": {"keep_tui": ["claude"]}}', True),
+                    ('malformed_json', b'{not valid json', True),
+                ]:
+                    with self.subTest(opt_out=label):
+                        cfg_dir = Path(tmp) / f'cfg_{label}'
+                        cfg_dir.mkdir()
+                        (cfg_dir / 'settings.json').write_bytes(payload)
+                        proc = subprocess.run(
+                            ['horon'],
+                            stdin=slave,
+                            stdout=slave,
+                            timeout=3,
+                            env=dict(PATH=path, RESULT=str(result), TERM_PROGRAM='tern', TERN_CONFIG_DIR=str(cfg_dir)),
+                        )
+                        self.assertEqual(proc.returncode, 17)
+                        want = ['tern', 'acp', 'horon'] if expect_acp else ['horon']
+                        self.assertEqual(result.read_bytes().split(b'\0'), [s.encode() for s in want] + [b''])
+                        result.unlink()
+
+                # Exercise the POSIX fallback path (when python3 is absent) directly.
+                launch_text = (ROOT / 'launch.sh').read_text(encoding='utf-8')
+                no_py_script = launch_text.replace(
+                    'py=$(command -v python3 2>/dev/null || true)\n    if [ -z "$py" ] && [ -x /usr/bin/python3 ]; then\n        py=/usr/bin/python3\n    fi',
+                    'py=',
+                )
+                self.assertNotEqual(no_py_script, launch_text)
+                no_py_path = Path(tmp) / 'launch_no_py.sh'
+                no_py_path.write_text(no_py_script, encoding='utf-8')
+                os.chmod(no_py_path, 0o755)
+                for label, payload, expect_acp in [
+                    ('nopy_native_surfaces_false', b'{"native_surfaces": false}', False),
+                    ('nopy_auto_acp_false', b'{\n  "agents": {\n    "auto_acp": false\n  }\n}', False),
+                    ('nopy_keep_tui_horon', b'{"agents": {"keep_tui": ["claude", "horon"]}}', False),
+                    ('nopy_keep_tui_other', b'{"agents": {"keep_tui": ["claude"]}}', True),
+                ]:
+                    with self.subTest(opt_out=label):
+                        cfg_dir = Path(tmp) / f'cfg_{label}'
+                        cfg_dir.mkdir()
+                        (cfg_dir / 'settings.json').write_bytes(payload)
+                        proc = subprocess.run(
+                            ['/bin/sh', str(no_py_path), str(ROOT / 'bin' / 'horon')],
+                            stdin=slave,
+                            stdout=slave,
+                            timeout=3,
+                            env=dict(PATH=path, RESULT=str(result), TERM_PROGRAM='tern', TERN_CONFIG_DIR=str(cfg_dir)),
+                        )
+                        self.assertEqual(proc.returncode, 17)
+                        want = ['tern', 'acp', 'horon'] if expect_acp else ['horon']
+                        self.assertEqual(result.read_bytes().split(b'\0'), [s.encode() for s in want] + [b''])
+                        result.unlink()
             finally:
                 os.close(master)
                 os.close(slave)

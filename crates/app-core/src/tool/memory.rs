@@ -7,6 +7,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 
 pub struct MemoryTool {
     manager: MemoryManager,
@@ -52,6 +53,7 @@ impl MemoryTool {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct MemoryInput {
     action: String,
     #[serde(default)]
@@ -99,10 +101,17 @@ struct MemoryInput {
     /// serde ignores fields it does not know.
     #[serde(default)]
     lesson: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    intent: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    accept_large_output: Option<bool>,
 }
 
 /// The optional managed-skill write of a `learn` call (issue #61).
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct LearnSkillInput {
     /// `create` or `update`, with the same meaning as in `manage_skill`.
     action: String,
@@ -112,6 +121,34 @@ struct LearnSkillInput {
     description: Option<String>,
     #[serde(default)]
     body: Option<String>,
+}
+
+/// Active memories that contain a word of `query`, most words first, then newest.
+///
+/// Words of one or two letters are in almost every memory, so they count only
+/// when the query has no longer one.
+fn keyword_recall(manager: &MemoryManager, query: &str, limit: usize, scope: MemoryScope) -> Result<Vec<MemoryEntry>> {
+    let mut words: Vec<&str> = query.split_whitespace().filter(|word| word.len() > 2).collect();
+    if words.is_empty() {
+        words.push(query);
+    }
+    let mut hits: HashMap<String, (usize, MemoryEntry)> = HashMap::new();
+    for word in words {
+        for entry in manager.search_scoped(word, scope)? {
+            if entry.active {
+                hits.entry(entry.id.clone()).or_insert((0, entry)).0 += 1;
+            }
+        }
+    }
+    let mut ranked: Vec<(usize, MemoryEntry)> = hits.into_values().collect();
+    ranked.sort_by(|(left_words, left), (right_words, right)| {
+        right_words
+            .cmp(left_words)
+            .then_with(|| right.updated_at.cmp(&left.updated_at))
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    ranked.truncate(limit);
+    Ok(ranked.into_iter().map(|(_, entry)| entry).collect())
 }
 
 /// Longest lesson one `learn` call stores. A lesson is a procedure, not a
@@ -191,6 +228,9 @@ impl Tool for MemoryTool {
         match input.action.as_str() {
             "remember" => {
                 let raw_content = input.content.ok_or_else(|| anyhow::anyhow!("content required"))?;
+                if raw_content.trim().is_empty() {
+                    return Err(anyhow::anyhow!("content cannot be empty"));
+                }
                 let content = crate::message::redact_secrets(&raw_content);
                 let category: MemoryCategory = input
                     .category
@@ -198,7 +238,15 @@ impl Tool for MemoryTool {
                     .unwrap_or("fact")
                     .parse()
                     .map_err(|err| anyhow::anyhow!("invalid memory category: {}", err))?;
-                let scope = input.scope.as_deref().unwrap_or("project");
+                let scope = match input.scope.as_deref() {
+                    None | Some("project") => "project",
+                    Some("global") => "global",
+                    Some(other) => {
+                        return Err(anyhow::anyhow!(
+                            "Unknown scope: {other}. remember stores to project or global"
+                        ));
+                    }
+                };
                 memory::set_state(MemoryState::ToolAction {
                     action: "remember".into(),
                     detail: truncate_for_widget(&content, 40),
@@ -309,10 +357,12 @@ impl Tool for MemoryTool {
             "recall" => {
                 let limit = input.limit.unwrap_or(10);
                 let scope = Self::parse_scope(input.scope.as_deref(), MemoryScope::All)?;
-                let mode = input
-                    .mode
-                    .as_deref()
-                    .unwrap_or_else(|| if input.query.is_some() { "jev" } else { "recent" });
+                let mode = match input.mode.as_deref() {
+                    Some(mode) => mode,
+                    None if input.query.is_none() => "recent",
+                    None if memory::memory_runtime_active() => "jev",
+                    None => "keyword",
+                };
 
                 match mode {
                     "recent" => {
@@ -339,6 +389,29 @@ impl Tool for MemoryTool {
                         };
                         memory::set_state(MemoryState::Idle);
                         result
+                    }
+                    "keyword" => {
+                        let query = input.query.ok_or_else(|| anyhow::anyhow!("query required"))?;
+                        let results = keyword_recall(&manager, &query, limit, scope)?;
+                        memory::add_event(MemoryEventKind::ToolRecalled {
+                            query: truncate_for_widget(&query, 40),
+                            count: results.len(),
+                        });
+                        if results.is_empty() {
+                            return Ok(ToolOutput::new(format!(
+                                "No memories contain a word of '{query}'. Try recall without query to see recent memories."
+                            )));
+                        }
+                        // No relevance judge has a key here, so the answer says
+                        // what the order means.
+                        let mut out = format!(
+                            "Found {} memories that contain words of '{query}', most words first (keyword match):\n\n",
+                            results.len()
+                        );
+                        for entry in results {
+                            out.push_str(&format!("- [{}] {}\n  id: {}\n\n", entry.category, entry.content, entry.id));
+                        }
+                        Ok(ToolOutput::new(out))
                     }
                     "jev" | "semantic" | "cascade" => {
                         let query = match &input.query {
@@ -396,7 +469,7 @@ impl Tool for MemoryTool {
                         }
                     }
                     other => Err(anyhow::anyhow!(
-                        "Unknown mode: {}. Use recent or jev (semantic/cascade are Jev aliases)",
+                        "Unknown mode: {}. Use recent, keyword or jev (semantic/cascade are Jev aliases)",
                         other
                     )),
                 }
@@ -409,6 +482,10 @@ impl Tool for MemoryTool {
                     detail: truncate_for_widget(&query, 40),
                 });
                 let mut results = manager.search_scoped(&query, scope)?;
+                let by_words = results.is_empty();
+                if by_words {
+                    results = keyword_recall(&manager, &query, input.limit.unwrap_or(10), scope)?;
+                }
                 if let Some(limit) = input.limit {
                     results.truncate(limit);
                 }
@@ -420,7 +497,14 @@ impl Tool for MemoryTool {
                 if results.is_empty() {
                     Ok(ToolOutput::new(format!("No memories matching '{}'", query)))
                 } else {
-                    let mut out = format!("Found {} memories:\n\n", results.len());
+                    let mut out = if by_words {
+                        format!(
+                            "No memory has all of '{query}'. {} contain words of it, most words first:\n\n",
+                            results.len()
+                        )
+                    } else {
+                        format!("Found {} memories:\n\n", results.len())
+                    };
                     for e in results {
                         out.push_str(&format!("- [{}] {}\n  id: {}\n\n", e.category, e.content, e.id));
                     }
@@ -461,11 +545,17 @@ impl Tool for MemoryTool {
                 if found {
                     Ok(ToolOutput::new(format!("Forgot: {}", id)))
                 } else {
-                    Ok(ToolOutput::new(format!("Not found: {}", id)))
+                    Ok(ToolOutput::new(format!("Not found: {}", id))
+                        .with_verdict(horon_agent_tool_types::ToolVerdict::Failed))
                 }
             }
             "update" => {
                 let id = input.id.ok_or_else(|| anyhow::anyhow!("id required"))?;
+                if let Some(content) = input.content.as_deref()
+                    && content.trim().is_empty()
+                {
+                    return Err(anyhow::anyhow!("content cannot be empty"));
+                }
                 let category = input.category.as_deref().map(crate::memory_inspect::parse_category);
                 let update = crate::memory_inspect::MemoryUpdate {
                     content: input.content.map(|c| crate::message::redact_secrets(&c)),
@@ -498,7 +588,8 @@ impl Tool for MemoryTool {
                                 id, entry.category, entry.content, tags_str, entry.id
                             )))
                         }
-                        None => Ok(ToolOutput::new(format!("Not found: {}", id))),
+                        None => Ok(ToolOutput::new(format!("Not found: {}", id))
+                            .with_verdict(horon_agent_tool_types::ToolVerdict::Failed)),
                     }
                 }
             }
@@ -732,6 +823,16 @@ mod tests {
                 }
             }
         }
+
+        // Nothing holds the whole query, but one memory holds both of its words.
+        let input = json!({"action":"search", "query":"alpha local-probe"});
+        let output = tool.execute(input, ctx()).await.unwrap().output;
+        assert!(output.starts_with("No memory has all of"), "{output}");
+        let first = output.split("- [").nth(1).unwrap_or_default();
+        assert!(first.contains("project alpha"), "{output}");
+        let input = json!({"action":"search", "query":"nothing"});
+        let output = tool.execute(input, ctx()).await.unwrap().output;
+        assert_eq!(output, "No memories matching 'nothing'");
 
         for mode in [None, Some("recent")] {
             let mut input = json!({"action":"recall", "scope":"project", "limit":1});

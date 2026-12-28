@@ -161,7 +161,13 @@ impl App {
                 // A daemon-owned value stays authoritative until readback.
                 Outcome::DaemonChange(change) => {
                     if self.disconnected {
-                        overlay.notice("Not connected to the daemon; no setting was saved.".into());
+                        overlay.notice(
+                            crate::i18n::session_format::localize_daemon_reason(
+                                self.language,
+                                "Not connected to the daemon; no setting was saved.",
+                            )
+                            .into_owned(),
+                        );
                         self.overlay = Some(overlay);
                         return None;
                     }
@@ -178,7 +184,8 @@ impl App {
             }
             return None;
         }
-        if let Some(prompt) = self.prompt.as_mut() {
+        let typing = self.still_typing(&key);
+        if !typing && let Some(prompt) = self.prompt.as_mut() {
             match prompt.on_key_with(&self.bindings, key) {
                 Some(Response::Approval {
                     request_id,
@@ -199,7 +206,7 @@ impl App {
                     self.transcript.decide_request(&request_id, decision);
                     self.scroll.reflow();
                     self.transcript
-                        .push_notice(approval_answer_line(&covered, approved, always));
+                        .push_notice(approval_answer_line(&covered, approved, always, self.language));
                     return Some(Action::Approval {
                         request_id,
                         approved,
@@ -208,8 +215,12 @@ impl App {
                 }
                 Some(Response::Ask { ask_id, answers }) => {
                     let covered = answers.len();
-                    self.take_prompt();
-                    self.transcript.push_notice(ask_answer_line(covered));
+                    let answered = self.take_prompt();
+                    // A provider switch reports its own outcome.
+                    if !matches!(answered, Some(Prompt::Ask(ask)) if ask.is_failover()) {
+                        self.locally_answered_asks = self.locally_answered_asks.saturating_add(1);
+                        self.transcript.push_notice(ask_answer_line(covered, self.language));
+                    }
                     return Some(Action::Ask { ask_id, answers });
                 }
                 None => {
@@ -491,7 +502,10 @@ impl App {
             }
             Some(keys::ids::APP_PLAN_MODE) => {
                 if self.disconnected {
-                    self.warn("the harness connection is gone; plan mode cannot change");
+                    self.warn(crate::i18n::action(
+                        self.language,
+                        crate::i18n::ActionKey::PlanDisconnected,
+                    ));
                     return None;
                 }
                 return Some(Action::Runtime {
@@ -628,7 +642,8 @@ impl App {
         // paste of nothing but blanks stays text, so it never sends a blank
         // message.
         if crate::attachments::collapses(&text) && !text.trim().is_empty() {
-            let kept: String = text
+            let stripped = crate::look::strip_ansi_escapes(&text);
+            let kept: String = stripped
                 .replace("\r\n", "\n")
                 .replace('\r', "\n")
                 .chars()
@@ -653,8 +668,8 @@ impl App {
             keys::ids::APP_SCROLL_UP => self.scroll.up(1),
             keys::ids::APP_SCROLL_DOWN => self.scroll.down(1),
             keys::ids::APP_SCROLL_BOTTOM => self.scroll.to_bottom(),
-            // The next frame clamps the offset to the first row.
-            keys::ids::APP_SCROLL_TOP => self.scroll.up(usize::MAX),
+            // Exact top offset when measured, else clamped on the next draw.
+            keys::ids::APP_SCROLL_TOP => self.scroll.to_top(self.page_rows()),
             _ => return false,
         }
         self.select_tool_in_view();
@@ -728,7 +743,7 @@ impl App {
     ///
     /// A held view spends the pane's bottom row on the follow indicator, so a
     /// page is never taller than the rows it can actually move.
-    fn page_rows(&self) -> usize {
+    pub(super) fn page_rows(&self) -> usize {
         usize::from(self.viewport_height.unwrap_or(24).saturating_sub(1).max(1))
     }
 
@@ -770,7 +785,11 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.input.place_caret(mouse.column, mouse.row);
                 self.vim.settle(&mut self.input);
-                self.selection = (mouse.row < self.pane.top + u16::try_from(self.pane.rows).unwrap_or(u16::MAX))
+                let bottom = self
+                    .pane
+                    .top
+                    .saturating_add(u16::try_from(self.pane.rows).unwrap_or(u16::MAX));
+                self.selection = (self.pane.rows > 0 && mouse.row >= self.pane.top && mouse.row < bottom)
                     .then(|| crate::selection::Selection::start(self.pane.locate(mouse.column, mouse.row).0));
                 return;
             }
@@ -854,16 +873,22 @@ fn continued_draft(draft: &str) -> Option<String> {
 /// `allow_always` is not a rule either: the daemon has no persistent always
 /// store, and records the answer as one approval
 /// (`crates/app-core/src/server/client_ask.rs`).
-fn approval_answer_line(covered: &Option<Prompt>, approved: bool, always: bool) -> String {
+fn approval_answer_line(
+    covered: &Option<Prompt>,
+    approved: bool,
+    always: bool,
+    language: horon_agent_tool_types::Language,
+) -> String {
     let action = match covered {
         Some(Prompt::Approval(approval)) => approval.action.as_str(),
         Some(Prompt::Ask(_)) | None => "the call",
     };
-    match (approved, always) {
-        (true, true) => format!("you always allowed {action} in this workspace; continuing"),
-        (true, false) => format!("you allowed {action}; continuing"),
-        (false, _) => format!("you denied {action}: the call will not run"),
-    }
+    let key = match (approved, always) {
+        (true, true) => crate::i18n::ScreenKey::NoticeApprovalAllowedAlways,
+        (true, false) => crate::i18n::ScreenKey::NoticeApprovalAllowed,
+        (false, _) => crate::i18n::ScreenKey::NoticeApprovalDenied,
+    };
+    crate::i18n::screen(language, key).replace("{action}", action)
 }
 
 /// The line the transcript keeps after a question set is answered.
@@ -871,13 +896,13 @@ fn approval_answer_line(covered: &Option<Prompt>, approved: bool, always: bool) 
 /// The ask tool waits for the answer on the connection that advertised
 /// `supports_ask_requests`, so an answer releases the call rather than being
 /// remembered for a retry (`crates/app-core/src/server/client_ask.rs`).
-fn ask_answer_line(answers: usize) -> String {
+fn ask_answer_line(answers: usize, language: horon_agent_tool_types::Language) -> String {
     let counted = if answers == 1 {
-        "1 answer".to_string()
+        crate::i18n::screen(language, crate::i18n::ScreenKey::AskAnswerCountOne).to_string()
     } else {
-        format!("{answers} answers")
+        crate::i18n::screen(language, crate::i18n::ScreenKey::AskAnswerCountMany).replace("{n}", &answers.to_string())
     };
-    format!("you answered the ask tool ({counted}): the call resumes")
+    crate::i18n::screen(language, crate::i18n::ScreenKey::NoticeAskAnswered).replace("{counted}", &counted)
 }
 
 /// The daemon command a confirmed daemon-owned row sends.

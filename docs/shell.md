@@ -22,9 +22,12 @@
 | `run_in_background` | Return at once; the task id is in the result |
 | `name` | 1–48 chars of `a-z0-9._-`. Naming always runs in the background and ignores `timeout`. `""` counts as omitted |
 | `ready` | For a named service: `log` regex and/or `port` to wait for, `timeout_secs` (default 30) |
+| `notify`, `wake` | When a background task ends: `notify` (default) shows the user a notice, `wake` goes on with the result: in the running turn at its next step, else in a new turn |
 | `notify_pattern` | Regex on output lines of a background task; a match notifies the session. `""` counts as omitted |
 
+- Stopping the turn ends a command it still waits for: SIGTERM to all of its processes, and SIGKILL one second later. So does stopping a turn whose subagent runs the command. A background task goes on.
 - Output over 30,000 bytes becomes head, tail and the lines that mention errors, with the full text at an `artifact://` address.
+- Output that is not UTF-8 is kept, with undecodable bytes shown as `�`. A shell that a signal killed ends with `Signal: <name>`.
 - `HORON_AGENT_SCRATCH_DIR` and `TMPDIR` point at the session's scratch folder; `eval` cells get the same variables.
 - In a session of the daemon (the TUI, an editor, an SDK), a command has what your login files set up: the variables, functions and aliases of `~/.bash_profile` or `~/.profile`. A change to those files counts from the next command.
 - A command that looks destructive (for example `rm -rf` of a broad path) goes through the destructive-command gate ([safety.md](safety.md)).
@@ -38,14 +41,29 @@
 | `list`, `status` | What is running |
 | `output`, `tail` | Read output so far |
 | `cancel` | Stop a task (`task_id` or the `name` of a named service) |
-| `watch` / `delivery` / `subscribe` | Get a notice when it ends |
+| `watch` / `delivery` / `subscribe` | Change what happens when it ends (`notify`, `wake`) |
 | `cleanup` (`dry_run`, `max_age_hours`), `retention` | Reclaim old task artifacts |
+
+`horon run` ends with its answer, so it stays open only for work that still has to wake the agent, and then goes on with the result:
+
+| Work that is still going | What a run does when the answer ends |
+| --- | --- |
+| A task with `wake: true`, a `swarm` plan or `await_members` | Waits for its end |
+| A task with only `stall_wake_seconds` | Waits until it ends or goes quiet for that long |
+| A `monitor` | Waits for its command to end, or for the first change of its file |
+| Anything else, such as a server started with `run_in_background` | Does not wait. The work stops with the run, and so do the processes it started |
+
+A run waits up to 30 minutes in all, or as long as `--max-time` allows, and says on stderr what it waits for. Ctrl-C ends it. A run with `--output-schema` ends when the value is submitted. `horon repl` shows its prompt meanwhile and starts the turn when the result comes; at the end of piped input it waits as a run does.
+
+Task output lives in a folder of your user only, `horon-agent-bg-tasks-<user id>` in the system's temporary folder. When that folder cannot be used, a background task is refused instead of started.
 
 When the artifact budget is full, `HORON_AGENT_JOBS_ARTIFACT_RETENTION=rotate` (default) deletes the oldest; `preserve` refuses new tasks.
 
 ## `monitor`
 
-`action: create` with `kind: file` (absolute `path`) or `kind: command` (`command`, `cwd`); `list`, `inspect`, `cancel`, `rearm`. A restored session marks monitors `needs_rearm` instead of restarting processes.
+`action: create` with `kind: file` (absolute `path`) or `kind: command` (`command`, `cwd`); `list`, `inspect`, `cancel`, `rearm`. A command monitor needs the same approval as `bash`, and so does `rearm`. A restored session marks command monitors that were still running `needs_rearm` instead of restarting processes.
+
+A change wakes you with one line that says what changed, at most every 30 seconds for one monitor; what happens in between is counted in the next wake. A monitor is `stopped` once its command ended, and its last wake gives the exit status and the last line of output.
 
 ## `eval`
 

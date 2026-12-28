@@ -31,7 +31,11 @@ A `base_url` that already ends with the wire's path is used as it is, so a gatew
 
 `type` defaults the credential header, and an explicit `auth` always wins. With `auth` omitted, the two OpenAI kinds send `Authorization: Bearer <key>`, `anthropic-compatible` sends `x-api-key`, and `gemini-compatible` sends `x-goog-api-key`. `auth = "header"` without `auth_header` sends `api-key` for the OpenAI kinds, `x-api-key` for Anthropic, and `x-goog-api-key` for Gemini. `auth = "none"` sends no key. A profile written before these wires existed keeps working unchanged, because `openai-compatible` is the default and its defaults did not move.
 
-Effort maps per wire. `openai-compatible` sends `reasoning_effort`, and `openai-responses` sends `reasoning.effort`. `anthropic-compatible` sends `output_config.effort` with adaptive thinking for models that accept it, or `thinking.budget_tokens` for models that take a manual budget (low 4096, medium 10000, high, xhigh and max 32000), and nothing for a non-Claude model. `gemini-compatible` sends `generationConfig.thinkingConfig` with `thinkingBudget` for a `gemini-2.5*` model (minimal 512, low 1024, medium 8192, high and xhigh 24576) and `thinkingLevel` (`MINIMAL` through `XHIGH`) for the rest, always with `includeThoughts: true`.
+Effort maps per wire. `openai-compatible` sends `reasoning_effort`, and `openai-responses` sends `reasoning.effort`. `anthropic-compatible` sends `output_config.effort` with adaptive thinking for models that accept it, or `thinking.budget_tokens` for models that take a manual budget (low 4096, medium 10000, high, xhigh and max 32000), and nothing for a non-Claude model. `gemini-compatible` sends `generationConfig.thinkingConfig` with `thinkingBudget` for a `gemini-2.5*` model (minimal 512, low 1024, medium 8192, high and xhigh 24576) and `thinkingLevel` for the rest, always with `includeThoughts: true`. A model documented without `XHIGH` (generation 3 and `gemini-4-argon`) gets `HIGH` for `xhigh` and `max`, and one documented without `MINIMAL` (3.8 Flash, the 3.x Pro models, `gemini-4-argon` and `gemini-4-neon`) gets `LOW` for `minimal`.
+
+Gemini reads PNG, JPEG, WebP, HEIC and HEIF images. An image of another type, such as a GIF, is replaced by a line that says so.
+
+A thinking block an Anthropic endpoint returned is sent back unchanged and in its place, and only to the model that signed it. The signature covers the system prompt, the tools and the messages before the block, so a compaction, an edited `AGENTS.md`, a new skill or another persona can make a current model refuse it. The request is then sent once more without the thinking blocks of that history, and they stay out for as long as the process runs.
 
 Each wire appears in the model routes under its own `api_method` value from the table above. The runtime identity stays `openai-compatible` or `openai-compatible:<profile>` for all four, so stored sessions, the harness API and the SDK see one provider name.
 
@@ -133,6 +137,8 @@ A single `default_model` line is enough to make calls. The `models` array tells 
 
 A model's `reasoning_effort` is applied when that model becomes active. The session reports the level before the first request and the request carries it, so the status line draws `provider/model · high` without anyone running `/effort`, and the field is filled on whichever wire the profile speaks (the second column of [Wire protocols](#wire-protocols)). An explicit `/effort`, `shift+tab`, or a client `set_reasoning_effort` overrides the configured level and stays in force; a switch to another model then adopts the level that model declares, and a model that declares none keeps the effort already in force. A session restored from storage keeps the effort it recorded even when the configuration names a different level.
 
+`--resume <id>` and `--continue` go on with the model the session last used. `--model` or `--provider-profile` on the same command switches the session to that model, in `run` and in the interactive client. The client also gives that model to a new session when the daemon was already running.
+
 `horon run --thinking <effort>` overrides the selected model's effort for the run. `--service-tier <tier>` applies to OpenAI Chat Completions and Responses. Use `priority` (also `fast`), `off` to omit the request field, or `ultrafast` for a supported model. The command rejects unsupported values before sending the prompt. These flags leave the profile configuration unchanged.
 
 ## Session model presets
@@ -169,7 +175,7 @@ The session stores the preset's name. Subagent entries are read when a subagent 
 | `/modelpreset delete <name>` | Remove it, and the default that names it |
 | `/modelpreset default <name\|off>` | Set or clear the preset new sessions start with |
 
-`save`, `delete` and `default` rewrite `config.toml` without its comments.
+`save`, `delete` and `default` change only their own keys in `config.toml`.
 
 To start with a preset, set `[agents] model_preset = "focus"` (or `HORON_AGENT_MODEL_PRESET`) for every new top-level session, or pass `--model-preset focus` to `run`, `repl` or the interactive client. A resumed session keeps the preset it had unless `--model-preset` names another. A model named for the launch (`--model` or `--role default=`) wins over the default preset's model and over `--model-preset` in `run` and `repl`, and `run --thinking` wins over its effort. A default preset that does not fit the active profile is skipped with a warning in the log; `--model-preset` fails instead. No preset is built in, because model ids depend on the provider profile.
 
@@ -235,16 +241,24 @@ Every auxiliary workload resolves its model inside the profile the session runs 
 `fallback_models = ["m2", "m3"]` lives on `[providers.<name>]`, not on a role, and it applies to whichever model the role resolved to. Recovery enters these steps in this fixed order, and each is entered only after the one before it is exhausted.
 
 1. Model fallback: the next entry of `fallback_models`, once per entry, after the retry budget for a retryable error is spent.
-2. Same-provider account failover (`same_provider_account_failover`, default `true`).
-3. Cross-provider failover (`cross_provider_failover`, default `countdown`; unattended runs need `autonomous_failover`, default `false`).
+2. Same-provider account failover (`same_provider_account_failover`, default `true`): another profile with the same `type` and `base_url` and a different credential.
+3. Cross-provider failover: any other usable profile, one that lists the model in use first, then by profile name.
 
-The switch lasts for the rest of the turn and the next turn starts again from the role's model. Non-retryable errors (401, invalid request, context overflow) never start the chain. Reason: the steps differ in what they cost to take. A model switch keeps the endpoint, the credential, and the cache host; an account switch changes the credential; a provider switch changes the endpoint. Cheapest first means a rate limit is absorbed without losing prompt-cache locality, and putting the list on the profile keeps it from naming a model on another endpoint, which the placement rule above forbids.
+Steps 2 and 3 send the conversation to a profile the user did not pick for it, so they follow the same consent:
+
+- `cross_provider_failover = "manual"` allows neither, unattended runs included. The turn ends with the error.
+- `countdown`, the default: when a client that can show questions is attached (`horon-tui`, an ACP editor with form elicitation, an SDK client that sets `supports_ask_requests`), it shows where the prompt would go and about how many tokens, and three seconds to refuse. Refusing, dismissing or cancelling keeps the error. An attached client that cannot show questions gets the error at once, because its user would never see the countdown.
+- A turn nobody watches (`horon run`, `horon repl`, a subagent, a turn whose client left) switches without asking only with `autonomous_failover = true` (default `false`), at most `autonomous_failover_max_attempts` times per prompt.
+
+Only `[providers.<name>]` profiles are candidates, never a built-in profile that merely finds a key in the environment. A profile is passed over when it already failed in this turn, shares the endpoint and credential of one that did, names no model, lacks its credential, has a name a built-in provider prefix shadows, or is not what `managed.toml` fixed. The failures that start steps 2 and 3 are the provider's own: a rate limit, quota, billing or credential refusal, 5xx, an overloaded server, and an endpoint no connection could be made to (`provider_cannot_serve` in `crates/provider-core/src/failover.rs`). An invalid request, an unknown model, a context overflow and a connection lost halfway end the turn. Text a failed attempt already streamed is rolled back (`retry_rollback`) before the resend.
+
+A model fallback lasts for the rest of the turn, and the next turn starts again from the role's model. A profile switch stays: the session goes on at the new profile until `/model` or another failure moves it. Invalid requests and context overflow never start the chain, and a 401 skips step 1, because every model of the profile shares the credential. Reason: the steps differ in what they cost to take. A model switch keeps the endpoint, the credential, and the cache host; an account switch changes the credential; a provider switch changes the endpoint. Cheapest first means a rate limit is absorbed without losing prompt-cache locality, and putting the list on the profile keeps it from naming a model on another endpoint, which the placement rule above forbids.
 
 ### Previewing the failover order
 
-`horon provider failover [--json]` prints the order the current configuration produces: the retry budget, then same-provider account failover, cross-provider failover and the unattended switch. A step that cannot run says which setting excludes it. The command reads configuration only. It sends no model request, changes no account, quota or provider selection, and prints no credential.
+`horon provider failover [--json]` prints the retry budget, then same-provider account failover, cross-provider failover and the unattended switch. Each switch is reported as on, with the profile it would go to first, or off, with the reason. The other profiles follow in the order a failure of the default profile (or the one `--provider-profile` names) tries them, each excluded one with its reason. `--json` carries them as `from` and `profiles`. The command reads configuration only. It sends no model request, changes no account, quota or provider selection, and prints no credential.
 
-This build assigns no accounts across a set of inputs, so there is no distribution to preview. The preview shows the real failover order instead. Quota cooldowns and which saved accounts are available at this moment are held in memory by a running daemon, so the preview does not show them. Per-profile `fallback_models` (`crates/config-types/src/model_roles.rs`) is an in-profile model step inspected via `get_runtime_info` rather than `provider failover`.
+This build assigns no accounts across a set of inputs, so there is no distribution to preview. The preview shows the failover steps instead, starting from a first failure: which profiles a running turn already gave up on is that turn's own state. Per-profile `fallback_models` (`crates/config-types/src/model_roles.rs`) is an in-profile model step inspected via `get_runtime_info` rather than `provider failover`.
 
 ### Implementation
 
@@ -276,7 +290,7 @@ The role is named `judge` and the `/judge` command is a different workload: `/ju
 
 `ModelRoleConfig::fallback_models()` in `crates/config-types/src/model_roles.rs` trims each entry and drops blanks, so an empty string never becomes an attempt.
 
-Only the active named profile has a list this step may spend. `active_profile_fallback_models()` in `crates/app-core/src/agent/model_fallback.rs` resolves the profile from `HORON_AGENT_NAMED_PROVIDER_PROFILE`, then `HORON_AGENT_PROVIDER_PROFILE_NAME`, and returns the entries only when they are non-empty. A session that is not on a named profile behaves exactly as it did before this step existed.
+Only the active named profile has a list this step may spend. `profile_fallback_models()` in `crates/app-core/src/agent/model_fallback.rs` asks the session's provider which profile it runs on, so a session that moved to another profile uses that one's list; only a provider that names none falls back to `HORON_AGENT_NAMED_PROVIDER_PROFILE`, then `HORON_AGENT_PROVIDER_PROFILE_NAME`. It returns the entries only when they are non-empty. A session that is not on a named profile behaves exactly as it did before this step existed.
 
 `Agent::try_model_fallback` records an entry in the turn state before applying it, so a switch the provider refuses still spends that entry; otherwise the same refusal could be retried without a bound. `restore_model_fallback` puts the session's own model back at the next turn start (through `begin_turn_state`), on an interrupt, and on a failed turn. The switch never reaches `session.model`, so a reload or a client that reads the session sees the selection the user made.
 
@@ -363,7 +377,7 @@ printf '%s' "$MY_GW_KEY" | horon provider add my-gw \
   --set-default
 ```
 
-`--type` takes `openai-compatible`, `openai-responses`, `anthropic-compatible`, or `gemini-compatible` and defaults to `openai-compatible`. Without `--auth` the command writes no `auth` line, so the type's default credential header applies. `--set-default` writes `[provider] default_provider = "my-gw"` and `[provider] default_model` together. To change an existing name, pass `--overwrite`. For a local endpoint that needs no key, use `--auth none`.
+`--type` takes `openai-compatible`, `openai-responses`, `anthropic-compatible`, or `gemini-compatible` and defaults to `openai-compatible`. Without `--auth` the command writes no `auth` line, so the type's default credential header applies. `--set-default` writes `[provider] default_provider = "my-gw"` and `[provider] default_model` together. The first profile gets both without the flag when no default is configured and no administrator fixed another, and the output then reads `default: yes`. To change an existing name, pass `--overwrite`. For a local endpoint that needs no key, use `--auth none`.
 
 Profiles are added through the CLI and the configuration file. Headless mode and TUI mode read the same profiles, and no provider settings screen exists in either.
 

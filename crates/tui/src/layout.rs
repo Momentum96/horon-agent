@@ -44,10 +44,11 @@ pub(crate) fn render(frame: &mut ratatui::Frame<'_>, app: &mut App) {
     const MIN_HEIGHT: u16 = 6;
     app.input_blocked = frame.area().width < MIN_WIDTH || frame.area().height < MIN_HEIGHT;
     if app.input_blocked {
-        frame.render_widget(
-            Paragraph::new(i18n::ui(app.language, i18n::UiKey::TerminalTooSmall)),
-            frame.area(),
+        let lines = crate::wrap::wrap_line(
+            &Line::from(Span::raw(i18n::ui(app.language, i18n::UiKey::TerminalTooSmall))),
+            usize::from(frame.area().width).max(1),
         );
+        frame.render_widget(Paragraph::new(lines), frame.area());
         return;
     }
     // The popup and the local suggestion are read from the draft on screen,
@@ -60,7 +61,7 @@ pub(crate) fn render(frame: &mut ratatui::Frame<'_>, app: &mut App) {
     let theme: &Theme = &app.theme;
     let symbols = app.symbols;
     let boxed = dock_frame::is_boxed(frame.area());
-    let prompt_rows = dock::prompt_rows(app, frame.area().width);
+    let prompt_rows = dock::prompt_rows(app, frame.area().width, frame.area().height);
     // The popup lists the same commands the hint names, with their
     // descriptions, so the hint is only the fallback for a popup `esc` closed.
     let popup = if app.slash.is_open() {
@@ -101,22 +102,32 @@ pub(crate) fn render(frame: &mut ratatui::Frame<'_>, app: &mut App) {
     if let Some(prompts::Prompt::Approval(approval)) = &app.prompt
         && fixed >= frame.area().height
     {
-        // A pending event names only the tool. Without a matching argument line,
-        // hiding the transcript would hide the command the user is approving.
-        if prompt_rows.len() > usize::from(frame.area().height)
-            || app
-                .transcript
-                .argument_summary_for_request(&approval.request_id)
-                .is_none()
-        {
+        // The card of a request whose call is unknown names only the tool: hiding
+        // the transcript would then hide the command the user is approving.
+        if prompt_rows.len() > usize::from(frame.area().height) || app.transcript.approval_target(approval).is_none() {
             app.input_blocked = true;
-            frame.render_widget(
-                Paragraph::new(i18n::ui(app.language, i18n::UiKey::ApprovalPausedEnlarge)),
-                frame.area(),
-            );
+            let width = usize::from(frame.area().width).max(1);
+            let lines: Vec<Line<'static>> = i18n::ui(app.language, i18n::UiKey::ApprovalPausedEnlarge)
+                .lines()
+                .flat_map(|line| crate::wrap::wrap_line(&Line::from(Span::raw(line)), width))
+                .collect();
+            frame.render_widget(Paragraph::new(lines), frame.area());
         } else {
             frame.render_widget(Paragraph::new(prompt_rows), frame.area());
         }
+        return;
+    }
+    // A structured question owns every key while open, so on a short pane it
+    // takes the frame rather than letting the transcript and dock chop off its
+    // options or answer hint.
+    if matches!(app.prompt, Some(prompts::Prompt::Ask(_)))
+        && app.side.is_none()
+        && app.info.is_none()
+        && app.picker.is_none()
+        && app.overlay.is_none()
+        && fixed >= frame.area().height
+    {
+        frame.render_widget(Paragraph::new(prompt_rows), frame.area());
         return;
     }
     let popup_rows = match popup {
@@ -239,10 +250,13 @@ pub(crate) fn render(frame: &mut ratatui::Frame<'_>, app: &mut App) {
 
     if panel_rows > 0 {
         frame.render_widget(
-            Paragraph::new(
-                app.attachments
-                    .band_lines(app.input.numbers(), areas[index].width, symbols, theme),
-            ),
+            Paragraph::new(app.attachments.band_lines(
+                app.input.numbers(),
+                areas[index].width,
+                symbols,
+                theme,
+                app.language,
+            )),
             areas[index],
         );
         index += 1;

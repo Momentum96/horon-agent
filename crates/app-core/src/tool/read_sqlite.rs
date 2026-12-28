@@ -7,16 +7,21 @@
 //! never writes to the database.
 //!
 //! `?limit=` and `?offset=` page the rows. Both are part of the path, so the
-//! query string is stripped before the member name is looked up and the same
-//! grammar stays available to a future `read` form.
+//! query string is stripped before the member name is looked up. A line selector
+//! (`app.db:users:5-6`) and the `limit`, `offset`, `start_line` and `end_line`
+//! parameters count rows the same way.
 
-use super::ReadInput;
+use super::{ReadInput, normalize_read_range};
+use crate::tool::read_selector::{Selector, split_member_and_selector};
 use crate::tool::{ToolContext, ToolOutput};
 use anyhow::{Result, anyhow, bail};
+use horon_agent_base::sqlite_read::{ReadOnlyDb, RowCount, TableInfo, TableSchema};
 use std::path::{Path, PathBuf};
 
 /// Default rows per page when the call names no `limit`.
 const DEFAULT_ROW_LIMIT: usize = 50;
+/// Maximum rows returned for one page so huge or wrapping limits stay bounded.
+const MAX_ROW_LIMIT: usize = 500;
 /// Longest table list rendered; the rest is a count, so a huge schema cannot
 /// spend a whole context window.
 const MAX_LISTED_TABLES: usize = 200;
@@ -27,9 +32,12 @@ const MAX_CELLS_PER_ROW: usize = 24;
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct SqliteTarget {
     pub path: PathBuf,
+    /// The database as the call wrote it, without the table and the page.
+    pub address: String,
     pub table: Option<String>,
-    pub limit: usize,
-    pub offset: usize,
+    pub selector: Selector,
+    /// The text after `?`.
+    pub query: Option<String>,
 }
 
 /// Whether `path` is a SQLite database: extension plus the 16-byte header.
@@ -42,6 +50,10 @@ pub(super) fn is_sqlite(path: &Path) -> bool {
             matches!(extension.as_str(), "sqlite" | "sqlite3" | "db" | "db3")
         });
     if !has_extension {
+        return false;
+    }
+    // Opening a named pipe would wait for a writer.
+    if !path.is_file() {
         return false;
     }
     let mut file = match std::fs::File::open(path) {
@@ -61,15 +73,16 @@ pub(super) fn is_sqlite(path: &Path) -> bool {
 /// An existing file named exactly `raw` always wins, so a file whose name
 /// contains a colon still reads as a file. Otherwise each colon is tried from
 /// the right and the first prefix that is a SQLite database names the database.
-pub(super) fn resolve(raw: &str, cwd: &Path) -> Option<SqliteTarget> {
+pub(super) fn resolve(raw: &str, cwd: &Path) -> Result<Option<SqliteTarget>> {
     let whole = absolute(raw, cwd);
     if is_sqlite(&whole) {
-        return Some(SqliteTarget {
+        return Ok(Some(SqliteTarget {
             path: whole,
+            address: raw.to_string(),
             table: None,
-            limit: DEFAULT_ROW_LIMIT,
-            offset: 0,
-        });
+            selector: Selector::None,
+            query: None,
+        }));
     }
     for (index, _) in raw.rmatch_indices(':') {
         let (prefix, rest) = (&raw[..index], &raw[index + 1..]);
@@ -80,22 +93,23 @@ pub(super) fn resolve(raw: &str, cwd: &Path) -> Option<SqliteTarget> {
         if !is_sqlite(&candidate) {
             continue;
         }
-        let (table, query) = match rest.split_once('?') {
-            Some((table, query)) => (table, Some(query)),
+        let (name, query) = match rest.split_once('?') {
+            Some((name, query)) => (name, Some(query)),
             None => (rest, None),
         };
+        let (table, selector) = split_member_and_selector(name)?;
         if table.is_empty() {
             continue;
         }
-        let (limit, offset) = parse_page(query);
-        return Some(SqliteTarget {
+        return Ok(Some(SqliteTarget {
             path: candidate,
-            table: Some(table.to_string()),
-            limit,
-            offset,
-        });
+            address: prefix.to_string(),
+            table: Some(table),
+            selector,
+            query: query.map(str::to_string),
+        }));
     }
-    None
+    Ok(None)
 }
 
 fn absolute(raw: &str, cwd: &Path) -> PathBuf {
@@ -112,7 +126,7 @@ fn absolute(raw: &str, cwd: &Path) -> PathBuf {
 /// A value that is not a positive number leaves that field at its default
 /// rather than failing: a wrong page hint should not cost the caller the read,
 /// and the rendered header always states the page that was actually used.
-pub(super) fn parse_page(query: Option<&str>) -> (usize, usize) {
+fn parse_page(query: Option<&str>) -> (usize, usize) {
     let mut limit = DEFAULT_ROW_LIMIT;
     let mut offset = 0usize;
     let Some(query) = query else {
@@ -122,7 +136,7 @@ pub(super) fn parse_page(query: Option<&str>) -> (usize, usize) {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
         let parsed = value.parse::<usize>();
         match (key, parsed) {
-            ("limit", Ok(value)) if value > 0 => limit = value,
+            ("limit", Ok(value)) if value > 0 => limit = value.min(MAX_ROW_LIMIT),
             ("offset", Ok(value)) => offset = value,
             ("limit" | "offset", Err(_)) => {}
             _ => {}
@@ -131,23 +145,55 @@ pub(super) fn parse_page(query: Option<&str>) -> (usize, usize) {
     (limit, offset)
 }
 
+/// The `(limit, offset)` of the rows a request names, out of `total` rows.
+fn requested_rows(params: &ReadInput, target: &SqliteTarget, total: i64) -> Result<(usize, usize)> {
+    let by_params =
+        params.start_line.is_some() || params.end_line.is_some() || params.offset.is_some() || params.limit.is_some();
+    let by_selector = !matches!(target.selector, Selector::None);
+    if usize::from(by_params) + usize::from(by_selector) + usize::from(target.query.is_some()) > 1 {
+        bail!(
+            "Name the rows one way: `?limit=&offset=`, a selector (`table:N-M`), or start_line/end_line/offset/limit."
+        );
+    }
+    if by_params {
+        let range = normalize_read_range(params)?;
+        let bounded = params.limit.is_some() || params.end_line.is_some();
+        let limit = if bounded { range.limit } else { DEFAULT_ROW_LIMIT };
+        return Ok((limit.clamp(1, MAX_ROW_LIMIT), range.offset));
+    }
+    let (limit, offset) = match &target.selector {
+        Selector::None => parse_page(target.query.as_deref()),
+        Selector::Lines { ranges, raw: false } if ranges.len() == 1 => {
+            let (start, end) = ranges[0];
+            let limit = end.map_or(DEFAULT_ROW_LIMIT, |end| end - start + 1);
+            (limit, start - 1)
+        }
+        Selector::Tail {
+            count,
+            ranges,
+            raw: false,
+        } if ranges.is_empty() => (*count, usize::try_from(total)?.saturating_sub(*count)),
+        _ => bail!("A table takes one range of rows: `table:N-M`, `table:N-`, or `table:-N` for the last N."),
+    };
+    Ok((limit.clamp(1, MAX_ROW_LIMIT), offset))
+}
+
 /// Reads one SQLite request end to end.
 pub(super) fn read_sqlite(params: &ReadInput, ctx: &ToolContext, cwd: &Path) -> Result<ToolOutput> {
-    let target = resolve(&params.file_path, cwd).ok_or_else(|| anyhow!("not a SQLite read: {}", params.file_path))?;
+    let target = resolve(&params.file_path, cwd)?.ok_or_else(|| anyhow!("not a SQLite read: {}", params.file_path))?;
     // The policy judged the raw argument, which still carries a table name.
     crate::tool::path_policy::enforce_path("read", &target.path, ctx)?;
 
-    let db = horon_agent_base::sqlite_read::ReadOnlyDb::open(&target.path)
-        .map_err(|error| anyhow!("{}: {error}", params.file_path))?;
+    let db = ReadOnlyDb::open(&target.path).map_err(|error| anyhow!("{}: {error}", params.file_path))?;
 
-    let Some(table) = target.table else {
+    let Some(table) = target.table.as_deref() else {
         let tables = db.tables()?;
         return Ok(
             ToolOutput::new(render_table_listing(&params.file_path, &tables)).with_title(params.file_path.clone())
         );
     };
 
-    if !db.has_table(&table)? {
+    if !db.has_table(table)? {
         let available = db.tables()?;
         let names: Vec<&str> = available
             .iter()
@@ -161,27 +207,42 @@ pub(super) fn read_sqlite(params: &ReadInput, ctx: &ToolContext, cwd: &Path) -> 
         );
     }
 
-    let schema = db.schema(&table)?;
-    let columns = db.columns(&table)?;
-    let rows = db.rows(&table, target.limit, target.offset)?;
-    let total = db.count_rows(&table)?;
+    let schema = db.schema(table)?;
+    let columns = db.columns(table)?;
+    let total = db.count_rows(table)?;
+    let (limit, offset) = requested_rows(params, &target, total)?;
+    let rows = db.rows(table, limit, offset)?;
 
     Ok(ToolOutput::new(render_table(
-        &params.file_path,
-        &table,
+        &target.address,
+        table,
         &schema,
         &columns,
         &rows,
         total,
-        (target.limit, target.offset),
+        (limit, offset),
     ))
-    .with_title(format!("{}:{table}", params.file_path)))
+    .with_title(format!("{}:{table}", target.address)))
 }
 
-fn render_table_listing(requested: &str, tables: &[horon_agent_base::sqlite_read::TableInfo]) -> String {
-    let mut out = format!("SQLite database: {requested}\n{} tables:\n", tables.len());
+fn render_table_listing(requested: &str, tables: &[TableInfo]) -> String {
+    let views = tables.iter().filter(|table| table.rows == RowCount::View).count();
+    let views_note = match views {
+        0 => String::new(),
+        1 => " and 1 view".to_string(),
+        views => format!(" and {views} views"),
+    };
+    let mut out = format!(
+        "SQLite database: {requested}\n{} tables{views_note}:\n",
+        tables.len() - views
+    );
     for table in tables.iter().take(MAX_LISTED_TABLES) {
-        out.push_str(&format!("- {} ({} rows)\n", table.name, table.rows));
+        let rows = match &table.rows {
+            RowCount::Counted(rows) => format!("{rows} rows"),
+            RowCount::View => "view".to_string(),
+            RowCount::Unreadable(reason) => format!("cannot be read: {reason}"),
+        };
+        out.push_str(&format!("- {} ({rows})\n", table.name));
     }
     if tables.len() > MAX_LISTED_TABLES {
         out.push_str(&format!("- … {} more tables\n", tables.len() - MAX_LISTED_TABLES));
@@ -193,15 +254,15 @@ fn render_table_listing(requested: &str, tables: &[horon_agent_base::sqlite_read
 }
 
 fn render_table(
-    requested: &str,
+    address: &str,
     table: &str,
-    schema: &horon_agent_base::sqlite_read::TableSchema,
+    schema: &TableSchema,
     columns: &[String],
     rows: &[Vec<String>],
     total: i64,
     (limit, offset): (usize, usize),
 ) -> String {
-    let mut out = format!("Table: {requested}:{table}\n");
+    let mut out = format!("Table: {address}:{table}\n");
     match &schema.sql {
         Some(sql) => out.push_str(&format!("\nSchema:\n{sql}\n")),
         None => out.push_str("\nSchema: (no stored CREATE TABLE statement)\n"),
@@ -252,7 +313,7 @@ fn render_table(
     out.push_str(&format!("{shown_end} of {total} rows shown.\n"));
     if (shown_end as i64) < total {
         out.push_str(&format!(
-            "Next page: {requested}:{table}?limit={limit}&offset={shown_end}\n"
+            "Next page: {address}:{table}?limit={limit}&offset={shown_end}\n"
         ));
     }
     out

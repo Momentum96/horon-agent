@@ -22,13 +22,16 @@
 
 use crate::chat::transport::snippet;
 use crate::wire::sse::WireParser;
+use crate::wire::tolerance::{CallIds, DONE_SENTINEL};
 use horon_agent_message_types::degradation::{DegradationKind, DegradationReceipt};
-use horon_agent_message_types::{ContentBlock, Message, Role, StreamEvent, ToolDefinition, sanitize_tool_id};
+use horon_agent_message_types::{
+    ContentBlock, Message, Role, StreamEvent, ToolDefinition, sanitize_tool_id, sanitize_tool_name,
+};
 use horon_agent_provider_core::retry_after::retry_after_body_seconds;
 use horon_agent_schema_dialect::{DropLog, normalize, normalize_reporting, registry};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 /// Prefix of a call id this wire invents for a `functionCall` the server sent
 /// without one.
@@ -49,6 +52,16 @@ pub const THINKING_BUDGET_LOW: u64 = 1024;
 pub const THINKING_BUDGET_MEDIUM: u64 = 8192;
 /// `thinkingBudget` for effort `high` (and above) on a Gemini 2.5 model.
 pub const THINKING_BUDGET_HIGH: u64 = 24_576;
+
+/// Stands in for the signature of a call another model made.
+///
+/// Gemini 3 and later refuse a request whose current turn holds a function call
+/// without a signature, which is what a turn handed over from another model
+/// looks like. The API documents this value for such a history.
+const FOREIGN_CALL_SIGNATURE: &str = "skip_thought_signature_validator";
+
+/// Image types the API reads.
+const IMAGE_MIME_TYPES: [&str; 5] = ["image/png", "image/jpeg", "image/webp", "image/heic", "image/heif"];
 
 /// `finishReason` value that means "the model has not stopped yet".
 const FINISH_REASON_UNSPECIFIED: &str = "FINISH_REASON_UNSPECIFIED";
@@ -77,7 +90,7 @@ pub fn build_generate_content_request(
         );
     }
 
-    let contents = build_contents(messages);
+    let contents = build_contents(messages, signs_calls(model));
     if !contents.is_empty() {
         request.insert("contents".to_string(), Value::Array(contents));
     }
@@ -94,12 +107,55 @@ pub fn build_generate_content_request(
     Value::Object(request)
 }
 
+/// Whether `model` signs its function calls and checks the signatures, as every
+/// generation from 3 on does. A name without a number, such as
+/// `gemini-helium`, belongs to a later one.
+fn signs_calls(model: &str) -> bool {
+    let stem = stem(model);
+    let Some(version) = stem.strip_prefix("gemini-") else {
+        return false;
+    };
+    let digits = version.find(|c: char| !c.is_ascii_digit()).unwrap_or(version.len());
+    !version[..digits].parse::<u32>().is_ok_and(|major| major < 3)
+}
+
+/// The effort words `model` tells apart.
+///
+/// The documentation names the models that refuse `MINIMAL` or `XHIGH`; a model
+/// it does not name is offered every level.
+pub fn efforts(model: &str) -> Vec<&'static str> {
+    let stem = stem(model);
+    let no_minimal = ["gemini-3.8", "gemini-4-argon", "gemini-4-neon"]
+        .iter()
+        .any(|prefix| stem.starts_with(prefix))
+        || (stem.starts_with("gemini-3") && stem.contains("-pro"));
+    let no_xhigh = ["gemini-2.5", "gemini-3", "gemini-4-argon"]
+        .iter()
+        .any(|prefix| stem.starts_with(prefix));
+    let mut efforts = vec!["minimal", "low", "medium", "high", "xhigh"];
+    efforts.retain(|effort| !(no_minimal && *effort == "minimal" || no_xhigh && *effort == "xhigh"));
+    efforts
+}
+
+/// `model` in lower case and without the `models/` prefix.
+fn stem(model: &str) -> String {
+    let model = model.trim().to_ascii_lowercase();
+    model.strip_prefix("models/").unwrap_or(&model).to_string()
+}
+
 /// The `contents` array: one entry per non-empty turn, merged by role.
-fn build_contents(messages: &[Message]) -> Vec<Value> {
+fn build_contents(messages: &[Message], signs_calls: bool) -> Vec<Value> {
     let names = tool_call_names(messages);
     let mut contents: Vec<Value> = Vec::with_capacity(messages.len());
     for message in messages {
-        let parts = convert_parts(message, &names);
+        let mut parts = convert_parts(message, &names);
+        // Only the first call of a step carries a signature.
+        if signs_calls
+            && let Some(call) = parts.iter_mut().find(|part| part.get("functionCall").is_some())
+            && call.get("thoughtSignature").is_none()
+        {
+            call["thoughtSignature"] = json!(FOREIGN_CALL_SIGNATURE);
+        }
         if parts.is_empty() {
             continue;
         }
@@ -156,6 +212,13 @@ fn convert_parts(message: &Message, names: &HashMap<String, String>) -> Vec<Valu
                     parts.push(json!({ "text": summary }));
                 }
             }
+            // One image the API cannot read makes it refuse every request that
+            // still holds the image.
+            ContentBlock::Image { media_type, .. } if !IMAGE_MIME_TYPES.contains(&media_type.as_str()) => {
+                parts.push(json!({
+                    "text": format!("[{media_type} image not sent: this model reads PNG, JPEG, WebP, HEIC and HEIF]")
+                }));
+            }
             ContentBlock::Image { media_type, data } => {
                 parts.push(json!({ "inlineData": { "mimeType": media_type, "data": data } }));
             }
@@ -166,7 +229,7 @@ fn convert_parts(message: &Message, names: &HashMap<String, String>) -> Vec<Valu
                 thought_signature,
             } => {
                 let mut call = Map::new();
-                call.insert("name".to_string(), json!(name));
+                call.insert("name".to_string(), json!(sanitize_tool_name(name)));
                 call.insert(
                     "args".to_string(),
                     if input.is_object() { input.clone() } else { json!({}) },
@@ -193,7 +256,7 @@ fn convert_parts(message: &Message, names: &HashMap<String, String>) -> Vec<Valu
                     continue;
                 };
                 let mut response = Map::new();
-                response.insert("name".to_string(), json!(name));
+                response.insert("name".to_string(), json!(sanitize_tool_name(name)));
                 let body = if matches!(is_error, Some(true)) {
                     json!({ "error": content })
                 } else {
@@ -292,12 +355,7 @@ fn declares_properties(schema: &Value) -> bool {
 /// sending one to a model that does not think is an error rather than a hint.
 fn thinking_config(model: &str, effort: Option<&str>) -> Option<Value> {
     let effort = effort?.trim().to_ascii_lowercase();
-    let stem = model
-        .trim()
-        .to_ascii_lowercase()
-        .strip_prefix("models/")
-        .map(str::to_string)
-        .unwrap_or_else(|| model.trim().to_ascii_lowercase());
+    let stem = stem(model);
 
     if stem.starts_with("gemini-2.5") {
         let budget = match effort.as_str() {
@@ -310,12 +368,13 @@ fn thinking_config(model: &str, effort: Option<&str>) -> Option<Value> {
         return Some(json!({ "thinkingBudget": budget, "includeThoughts": true }));
     }
 
+    let efforts = efforts(model);
     let level = match effort.as_str() {
-        "minimal" => "MINIMAL",
-        "low" => "LOW",
+        "minimal" if efforts.contains(&"minimal") => "MINIMAL",
+        "minimal" | "low" => "LOW",
         "medium" => "MEDIUM",
-        "high" => "HIGH",
-        "xhigh" | "max" => "XHIGH",
+        "xhigh" | "max" if efforts.contains(&"xhigh") => "XHIGH",
+        "high" | "xhigh" | "max" => "HIGH",
         _ => return None,
     };
     Some(json!({ "thinkingLevel": level, "includeThoughts": true }))
@@ -340,39 +399,26 @@ pub struct GeminiParser {
     thinking_started: Option<Instant>,
     finish_reason: Option<String>,
     finished: bool,
-    /// Namespace for the ids this parser invents, so two streams cannot collide.
-    stamp: u128,
-    next_call: u32,
+    call_ids: CallIds,
 }
 
 impl GeminiParser {
     /// A parser for one stream.
     pub fn new() -> Self {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_nanos());
         Self {
             text_open: false,
             thinking_open: false,
             thinking_started: None,
             finish_reason: None,
             finished: false,
-            stamp,
-            next_call: 0,
+            call_ids: CallIds::new(SYNTHETIC_CALL_ID_PREFIX),
         }
-    }
-
-    /// An id for a call the server sent without one.
-    fn synthesize_id(&mut self) -> String {
-        let id = format!("{SYNTHETIC_CALL_ID_PREFIX}{:x}_{}", self.stamp, self.next_call);
-        self.next_call = self.next_call.saturating_add(1);
-        id
     }
 
     /// One `GenerateContentResponse`, either a bare object or one element of a
     /// gateway's array wrapper.
     fn handle_chunk(&mut self, chunk: &Value, retry_body: &str, out: &mut VecDeque<StreamEvent>) {
-        if let Some(error) = chunk.get("error") {
+        if let Some(error) = chunk.get("error").filter(|error| !error.is_null()) {
             close_thinking(self, out);
             close_text(self, out);
             out.push_back(StreamEvent::Error {
@@ -428,11 +474,16 @@ impl GeminiParser {
         if let Some(call) = part.get("functionCall").filter(|call| call.is_object()) {
             close_thinking(self, out);
             close_text(self, out);
-            let name = call.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-            let id = match call.get("id").and_then(Value::as_str).filter(|id| !id.is_empty()) {
-                Some(id) => sanitize_tool_id(id),
-                None => self.synthesize_id(),
-            };
+            let name = call.get("name").and_then(Value::as_str).unwrap_or("").trim();
+            // Gemini at times calls a tool through the namespace its own Python
+            // rendering of the declarations gives it.
+            let name = name
+                .strip_prefix("default_api.")
+                .or_else(|| name.strip_prefix("default_api:"))
+                .unwrap_or(name)
+                .to_string();
+            let given = call.get("id").and_then(Value::as_str).filter(|id| !id.is_empty());
+            let id = self.call_ids.take(given.map(sanitize_tool_id));
             out.push_back(StreamEvent::ToolUseStart { id: id.clone(), name });
             // The signature belongs to the part, not to the call, and the turn
             // loop has to store it so the next request can replay it.
@@ -447,9 +498,10 @@ impl GeminiParser {
                 });
             }
             let args = match call.get("args") {
-                Some(args) if args.is_object() => args.clone(),
-                _ => json!({}),
+                Some(Value::String(args)) => serde_json::from_str(args).unwrap_or(Value::Null),
+                args => args.cloned().unwrap_or(Value::Null),
             };
+            let args = if args.is_object() { args } else { json!({}) };
             out.push_back(StreamEvent::ToolInputDeltaFor {
                 id: id.clone(),
                 delta: args.to_string(),
@@ -495,7 +547,7 @@ impl WireParser for GeminiParser {
             return;
         }
         let payload = data.trim();
-        if payload.is_empty() {
+        if payload.is_empty() || payload == DONE_SENTINEL {
             return;
         }
         let value: Value = match serde_json::from_str(payload) {
@@ -525,6 +577,18 @@ impl WireParser for GeminiParser {
             }
             chunk => self.handle_chunk(&chunk, payload, out),
         }
+    }
+
+    fn parse_whole(&mut self, document: &Value, out: &mut VecDeque<StreamEvent>) -> bool {
+        let first = document.get(0).unwrap_or(document);
+        if ["candidates", "error", "promptFeedback"]
+            .iter()
+            .all(|key| first.get(key).is_none())
+        {
+            return false;
+        }
+        self.parse(&document.to_string(), out);
+        true
     }
 
     fn finish(&mut self, out: &mut VecDeque<StreamEvent>) {
@@ -559,7 +623,7 @@ fn push_usage(chunk: &Value, out: &mut VecDeque<StreamEvent>) {
     // separately; a missing one simply contributes nothing.
     let output_tokens = match (candidates, thoughts) {
         (None, None) => None,
-        (candidates, thoughts) => Some(candidates.unwrap_or(0) + thoughts.unwrap_or(0)),
+        (candidates, thoughts) => Some(candidates.unwrap_or(0).saturating_add(thoughts.unwrap_or(0))),
     };
     if input_tokens.is_none() && output_tokens.is_none() && cache_read_input_tokens.is_none() {
         return;

@@ -49,10 +49,11 @@ use render::redact_json_value;
 mod resume_marker;
 mod storage_paths;
 mod streaming_guard;
+mod transfer;
 mod visibility;
 pub use crash::{
-    CrashedSessionsInfo, detect_crashed_sessions, find_recent_crashed_sessions, find_session_by_name_or_id,
-    recover_crashed_sessions, recover_crashed_sessions_by_ids,
+    CrashedSessionsInfo, detect_crashed_sessions, find_one_session, find_recent_crashed_sessions,
+    find_session_by_name_or_id, recover_crashed_sessions, recover_crashed_sessions_by_ids, require_one_session,
 };
 pub use horon_agent_session_store::{MemoryOffRange, WorkingDirEpoch};
 pub use horon_agent_session_types::{
@@ -75,7 +76,6 @@ pub use render::{
     reasoning_line_markup, render_images, render_messages, render_messages_and_images,
     render_messages_and_images_with_compacted_history, split_rendered_reasoning, summarize_tool_calls,
 };
-pub use storage_paths::session_journal_path_from_snapshot;
 pub use storage_paths::{discard_session_original, session_exists, session_journal_path, session_path, store_paths};
 use storage_paths::{estimate_json_bytes, persist_vector_mode_label};
 pub use streaming_guard::StreamingGuard;
@@ -818,10 +818,7 @@ impl Session {
     /// the session's display title everywhere sessions are listed.
     pub fn mark_saved(&mut self, label: Option<String>) {
         self.saved = true;
-        let label = label.and_then(|label| {
-            let label = label.trim();
-            (!label.is_empty()).then(|| label.to_string())
-        });
+        let label = label.as_deref().and_then(sanitize_session_title);
         if let Some(label) = label {
             self.custom_title = Some(label.clone());
             self.save_label = Some(label);
@@ -840,10 +837,7 @@ impl Session {
     /// This intentionally does not change the immutable session id, memorable
     /// short name, generated title, provider session id, or saved/bookmark label.
     pub fn rename_title(&mut self, title: Option<String>) {
-        self.custom_title = title.and_then(|title| {
-            let title = title.trim();
-            (!title.is_empty()).then(|| title.to_string())
-        });
+        self.custom_title = title.as_deref().and_then(sanitize_session_title);
         self.updated_at = Timestamp::now();
     }
 
@@ -927,6 +921,13 @@ impl Session {
     /// prompt does.
     pub fn take_pending_additional_dirs_reminder(&mut self) -> Option<String> {
         self.pending_additional_dirs_reminder.take()
+    }
+
+    /// Whether this history was written by another agent and imported as text.
+    ///
+    /// A live Claude Code takeover has an ordinary id, so its key counts too.
+    pub fn is_imported_transcript(&self) -> bool {
+        self.id.starts_with("imported_") || self.provider_key.as_deref() == Some("claude-code")
     }
 
     pub fn has_session_context_message(&self) -> bool {
@@ -1767,6 +1768,24 @@ impl Session {
     pub fn inherit_cache_root(&mut self, parent: &Session) {
         self.cache_root_id = parent.cache_root_id.clone();
     }
+}
+
+/// Normalize a user-supplied session title or bookmark label: strip terminal
+/// escape sequences (CSI/OSC/C1), collapse control characters and whitespace
+/// runs into single spaces, and return `None` when nothing printable remains.
+pub fn sanitize_session_title(raw: &str) -> Option<String> {
+    let stripped = crate::message::strip_ansi_escape_sequences(raw);
+    let mut out = String::with_capacity(stripped.len());
+    for word in stripped
+        .split(|ch: char| ch.is_whitespace() || ch.is_control())
+        .filter(|part| !part.is_empty())
+    {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 #[cfg(test)]

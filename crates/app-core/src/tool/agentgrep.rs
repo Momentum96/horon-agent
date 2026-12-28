@@ -3,14 +3,14 @@ use crate::message::{ContentBlock, ToolCall};
 use crate::session::Session;
 use crate::storage;
 use crate::{logging, util};
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use horon_agent_grep::args::{FindArgs, FullRegionMode, GrepArgs, OutlineArgs, SmartArgs};
-use horon_agent_grep::find::run_find;
+use horon_agent_grep::find::run_find_filtered;
 use horon_agent_grep::outline::run_outline;
-use horon_agent_grep::search::{GrepResult, run_grep};
+use horon_agent_grep::search::{GrepResult, run_grep_filtered};
 use horon_agent_grep::smart_dsl::{SmartQuery, parse_smart_query};
-use horon_agent_grep::smart_engine::run_smart;
+use horon_agent_grep::smart_engine::run_smart_filtered;
 use horon_agent_time::Timestamp;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -34,7 +34,12 @@ use self::context::maybe_write_context_json;
 use horon_agent_grep::render::{render_find_output, render_grep_output, render_outline_output, render_smart_output};
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AgentGrepInput {
+    #[serde(default, rename = "intent")]
+    _intent: Option<String>,
+    #[serde(default, rename = "accept_large_output")]
+    _accept_large_output: Option<bool>,
     #[serde(default = "default_agentgrep_mode")]
     mode: String,
     // `pattern` accepted for legacy grep-tool calls aliased to agentgrep.
@@ -82,8 +87,10 @@ struct AgentGrepInput {
     debug_score: Option<bool>,
     #[serde(default)]
     paths_only: Option<bool>,
-    #[serde(flatten)]
-    grep_context: args::GrepContext,
+    #[serde(default)]
+    before: usize,
+    #[serde(default)]
+    after: usize,
 }
 
 /// Default cap on rendered grep matches.
@@ -402,8 +409,8 @@ fn run_agentgrep_blocking(params: &AgentGrepInput, ctx: &ToolContext) -> Result<
         }
         Err(err) => {
             let request = summarize_agentgrep_request(params, ctx, context_path.as_deref());
-            let detail = err.to_string();
-            let detail = util::truncate_str(detail.trim(), 600);
+            let error = util::format_error_chain(&err);
+            let detail = util::truncate_str(&error, 600);
             logging::warn(&format!(
                 "agentgrep failure mode={} elapsed_ms={} request={} error={}",
                 params.mode, elapsed_ms, request, detail
@@ -412,7 +419,7 @@ fn run_agentgrep_blocking(params: &AgentGrepInput, ctx: &ToolContext) -> Result<
                 "agentgrep {} failed after {}ms: {}",
                 params.mode,
                 elapsed_ms,
-                err
+                error
             ))
         }
     }
@@ -448,16 +455,39 @@ fn cap_line_lengths(mut output: ToolOutput) -> ToolOutput {
     output
 }
 
+fn walk_path_allowed(path: &Path, ctx: &ToolContext, skip_restricted: bool) -> bool {
+    if super::path_policy::enforce_path("read", path, ctx).is_err() {
+        return false;
+    }
+    if skip_restricted && crate::approval_grants::restricted_path_match(path, ctx.working_dir.as_deref()).is_some() {
+        return false;
+    }
+    true
+}
+
 fn execute_linked_agentgrep(
     params: &AgentGrepInput,
     ctx: &ToolContext,
     context_json_path: Option<&Path>,
 ) -> Result<ToolOutput> {
+    // The walk skips what it cannot read; for the one file a call names, that
+    // would read as the text not being there.
+    if let Some(named) = params.path.as_deref().or(params.file.as_deref()) {
+        let named = resolve_path_arg(ctx, named);
+        if named.is_file() {
+            std::fs::File::open(&named).with_context(|| format!("cannot read {}", named.display()))?;
+        }
+    }
     match params.mode.as_str() {
         "grep" => {
             let (args, regex_note) = build_grep_args_with_note(params, ctx)?;
             let root = resolve_search_root(ctx, args.path.as_deref())?;
-            let result = run_grep(&root, &args)?;
+            let skip_restricted = args.file.is_none();
+            let mut result = run_grep_filtered(&root, &args, &|path| walk_path_allowed(path, ctx, skip_restricted))?;
+            let shown = ShownPaths::new(&root, ctx);
+            for file in &mut result.files {
+                shown.apply(&mut file.path);
+            }
             // Bound the rendered matches by default. `find` and `outline` already
             // default to 5 files / 6 regions, but grep passed `None` straight
             // through, so one unscoped query over a repo containing large data
@@ -465,11 +495,14 @@ fn execute_linked_agentgrep(
             // benchmark transcripts produced 923k chars in a single call. The
             // header still reports the true total, so the caller sees that more
             // matches exist and can raise the cap deliberately.
-            let max_regions = params.max_regions.unwrap_or(DEFAULT_GREP_MAX_REGIONS);
-            let (before, after) = params.grep_context.bounded();
+            let max_regions = params.max_regions.unwrap_or(DEFAULT_GREP_MAX_REGIONS).max(1);
+            let (before, after) = (
+                params.before.min(args::MAX_GREP_CONTEXT_LINES),
+                params.after.min(args::MAX_GREP_CONTEXT_LINES),
+            );
             let with_context = !args.paths_only && (before, after) != (0, 0);
             let rendered = if with_context {
-                render_grep_context(&root, &result, max_regions, before, after)?
+                render_grep_context(&ctx.resolve_path(Path::new(".")), &result, max_regions, before, after)?
             } else {
                 render_grep_output(&result, &args, Some(max_regions))
             };
@@ -483,19 +516,32 @@ fn execute_linked_agentgrep(
         "find" => {
             let args = build_find_args(params, ctx)?;
             let root = resolve_search_root(ctx, args.path.as_deref())?;
-            let result = run_find(&root, &args)?;
+            let skip_restricted = args.file.is_none();
+            let mut result = run_find_filtered(&root, &args, &|path| walk_path_allowed(path, ctx, skip_restricted))?;
+            let shown = ShownPaths::new(&root, ctx);
+            for file in &mut result.files {
+                shown.apply(&mut file.path);
+            }
             Ok(ToolOutput::new(render_find_output(&result, &args)).with_title("agentgrep find"))
         }
         "outline" => {
             let args = build_outline_args(params, ctx, context_json_path)?;
             let root = resolve_search_root(ctx, args.path.as_deref())?;
-            let result = run_outline(&root, &args)?;
+            let mut result = run_outline(&root, &args)?;
+            ShownPaths::new(&root, ctx).apply(&mut result.path);
             Ok(ToolOutput::new(render_outline_output(&result)).with_title("agentgrep outline"))
         }
         "trace" | "smart" => {
             let (args, query) = build_smart_args_and_query(params, ctx, context_json_path)?;
             let root = resolve_search_root(ctx, args.path.as_deref())?;
-            let result = run_smart(&root, &query, &args)?;
+            let skip_restricted = args.file.is_none();
+            let mut result = run_smart_filtered(&root, &query, &args, &|path| {
+                walk_path_allowed(path, ctx, skip_restricted)
+            })?;
+            let shown = ShownPaths::new(&root, ctx);
+            for path in (result.files.iter_mut().map(|file| &mut file.path)).chain(&mut result.summary.best_file) {
+                shown.apply(path);
+            }
             Ok(ToolOutput::new(render_smart_output(&result, &args)).with_title(format!("agentgrep {}", params.mode)))
         }
         "locate" => {
@@ -505,7 +551,16 @@ fn execute_linked_agentgrep(
                 .filter(|query| !query.trim().is_empty())
                 .ok_or_else(|| anyhow::anyhow!("locate requires a query describing the behavior to find"))?;
             let root = resolve_search_root(ctx, params.path.as_deref())?;
-            let rendered = locate::run_locate(&root, query, params.max_regions, params.max_files)?;
+            let skip_restricted = !root.is_file();
+            let shown = ShownPaths::new(&root, ctx);
+            let rendered = locate::run_locate_filtered(
+                &root,
+                query,
+                params.max_regions,
+                params.max_files,
+                &|path| walk_path_allowed(path, ctx, skip_restricted),
+                &|path| shown.apply(path),
+            )?;
             Ok(ToolOutput::new(rendered).with_title("agentgrep locate"))
         }
         _ => Err(anyhow::anyhow!(
@@ -515,8 +570,35 @@ fn execute_linked_agentgrep(
     }
 }
 
+/// How a result names a file it found under the searched root: relative to the
+/// workspace, or absolute outside it, so that the path works in the next call.
+struct ShownPaths(PathBuf);
+
+impl ShownPaths {
+    fn new(root: &Path, ctx: &ToolContext) -> Self {
+        let folder = if root.is_file() {
+            root.parent().unwrap_or(root)
+        } else {
+            root
+        };
+        let shown =
+            (ctx.working_dir.as_deref()).map_or(folder, |workspace| folder.strip_prefix(workspace).unwrap_or(folder));
+        Self(shown.to_path_buf())
+    }
+
+    fn apply(&self, path: &mut String) {
+        if !self.0.as_os_str().is_empty() {
+            *path = self
+                .0
+                .join(path.as_str())
+                .to_string_lossy()
+                .replace(std::path::MAIN_SEPARATOR, "/");
+        }
+    }
+}
+
 fn render_grep_context(
-    root: &Path,
+    workspace: &Path,
     result: &GrepResult,
     max_regions: usize,
     before: usize,
@@ -558,7 +640,7 @@ fn render_grep_context(
         // The join allocates, so it is built only on the route that reads the
         // file; a match already carrying its own line text needs no path at all.
         let has_text = if file.path_bytes.is_none() && read_bytes_left != 0 {
-            let path = root.join(&file.path);
+            let path = workspace.join(&file.path);
             let bytes_limit = read_bytes_left.min(FILE_BYTES);
             file_bytes.clear();
             if let Ok(opened) = std::fs::File::open(&path)

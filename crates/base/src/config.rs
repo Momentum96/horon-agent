@@ -32,6 +32,8 @@ use std::path::PathBuf;
 use std::sync::{LazyLock, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
+mod acp;
+pub use acp::AcpConfig;
 mod artifact_output;
 pub use artifact_output::ArtifactOutputConfig;
 pub use config_file::managed::{Managed, worker_model_key};
@@ -39,7 +41,7 @@ mod edit_mode;
 pub use edit_mode::{EditMode, FORMER_HASHLINE_EDIT_TOOL};
 mod tool_surface;
 use tool_surface::is_core_discoverable;
-pub use tool_surface::{CORE_DISCOVERABLE_TOOLS, CORE_TOOLS, ESSENTIAL_TOOLS};
+pub use tool_surface::{CORE_DISCOVERABLE_TOOLS, CORE_TOOLS, ESSENTIAL_TOOLS, parse_tool_profile};
 
 const CONFIG_CACHE_CHECK_INTERVAL: Duration = if cfg!(test) {
     Duration::ZERO
@@ -144,7 +146,7 @@ pub fn config() -> &'static Config {
                 &cache.fingerprint,
                 &fingerprint,
             ));
-            cache.config = leak_config(Config::load_counted());
+            cache.config = change_report::reload(cache.config, cache.fingerprint.path == fingerprint.path);
             // Re-fingerprint after the load so the next check compares against
             // the state this reload actually observed.
             cache.fingerprint = ConfigCacheFingerprint::current();
@@ -474,34 +476,6 @@ impl WakeMode {
             "internal" => Some(Self::Internal),
             "external" => Some(Self::External),
             _ => None,
-        }
-    }
-}
-
-/// Agent Client Protocol adapter configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct AcpConfig {
-    /// Client compatibility profile: "standard" (default), "extended", or "full".
-    pub profile: String,
-    /// Tool profile to request when `horon-agent acp` starts a daemon itself.
-    pub tool_profile: String,
-    /// Answer ACP protocol version 2 to a client that asks for it. Off answers
-    /// every client exactly as protocol version 1 does.
-    #[serde(default = "acp_protocol_v2_default")]
-    pub protocol_v2: bool,
-}
-
-fn acp_protocol_v2_default() -> bool {
-    true
-}
-
-impl Default for AcpConfig {
-    fn default() -> Self {
-        Self {
-            profile: "standard".to_string(),
-            tool_profile: "acp".to_string(),
-            protocol_v2: acp_protocol_v2_default(),
         }
     }
 }

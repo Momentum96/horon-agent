@@ -24,9 +24,13 @@ mod a2ui_ops;
 mod activity;
 #[path = "transcript_changed.rs"]
 mod changed;
+#[path = "transcript_cleared.rs"]
+mod cleared;
 #[path = "transcript_phase.rs"]
 mod phase;
 pub use phase::{TURN_ENDED, TURN_STOPPED};
+#[path = "transcript_stream.rs"]
+mod stream;
 
 use crate::tool_expand::{self, ExpandState};
 use crate::tool_line::{self, DEFAULT_OUTPUT_LINES, OutputHead};
@@ -309,8 +313,13 @@ pub struct Transcript {
     /// [`Transcript::push_item`] and [`Transcript::remove_item`] so the two
     /// vectors cannot drift apart.
     stored: Vec<Option<String>>,
+    /// The messages `/clear` took off the pane, oldest first.
+    cleared: Vec<(Item, Option<String>)>,
     streaming: Streaming,
     reasoned: Reasoned,
+    /// The committed block that is still streaming, when a line was drawn
+    /// under it meanwhile.
+    growing: Option<stream::Growing>,
     /// The value `transcript.show_reasoning` last resolved to.
     setting_show_reasoning: bool,
     /// A choice made for this session, by `--hide-thinking` or the toggle key.
@@ -384,8 +393,10 @@ impl Default for Transcript {
         Self {
             items: Vec::new(),
             stored: Vec::new(),
+            cleared: Vec::new(),
             streaming: Streaming::default(),
             reasoned: Reasoned::default(),
+            growing: None,
             setting_show_reasoning: false,
             session_show_reasoning: None,
             show_reasoning: false,
@@ -503,6 +514,7 @@ impl Transcript {
         self.stored.remove(index);
         self.stamps.remove(index);
         self.items_generation = next_items_generation();
+        self.growing = self.growing.take().and_then(|block| block.after_removal(index));
         self.mark_changed(index);
         self.items.remove(index)
     }
@@ -523,7 +535,7 @@ impl Transcript {
 
     /// The newest assistant answers, including any text still streaming.
     pub(crate) fn recent_assistant_text(&self, messages: usize) -> impl Iterator<Item = &str> {
-        let committed = self.items.iter().rev().filter_map(|item| match item {
+        let committed = self.conversation().rev().filter_map(|(item, _)| match item {
             Item::Assistant(text) => Some(text.as_str()),
             _ => None,
         });
@@ -566,9 +578,11 @@ impl Transcript {
         self.items_generation = next_items_generation();
         self.changed_from = None;
         self.stored.clear();
+        self.cleared.clear();
         self.stamps.clear();
         self.streaming = Streaming::default();
         self.reasoned = Reasoned::default();
+        self.growing = None;
         self.starts.clear();
         // The kept outputs belong to the calls just removed: a later call can
         // reuse an id, and text from the old conversation must not be drawn
@@ -586,8 +600,7 @@ impl Transcript {
 
     /// Record an informational line.
     pub fn push_notice(&mut self, text: impl Into<String>) {
-        self.finish_stream();
-        self.push_item(Item::Notice(text.into()), None);
+        self.push_aside(Item::Notice(text.into()));
     }
 
     /// Display a live notice immediately before any open streaming message.
@@ -600,8 +613,7 @@ impl Transcript {
     /// One item rather than a notice per row: the rows are one block, they are
     /// measured together, and a held view scrolls past them as one unit.
     pub fn push_context(&mut self, report: crate::context::ContextReport) {
-        self.finish_stream();
-        self.push_item(Item::Context(Box::new(report)), None);
+        self.push_aside(Item::Context(Box::new(report)));
     }
 
     /// Record another runtime command's answer.
@@ -609,14 +621,12 @@ impl Transcript {
     /// One item for the same reasons as [`Transcript::push_context`]: the rows
     /// are one block, measured together and scrolled past as one unit.
     pub fn push_report(&mut self, report: crate::report::Report) {
-        self.finish_stream();
-        self.push_item(Item::Report(Box::new(report)), None);
+        self.push_aside(Item::Report(Box::new(report)));
     }
 
     /// Record a warning line.
     pub fn push_warning(&mut self, text: impl Into<String>) {
-        self.finish_stream();
-        self.push_item(Item::Warning(text.into()), None);
+        self.push_aside(Item::Warning(text.into()));
     }
 
     /// Record an avoidable cache miss at the boundary of the request it belongs
@@ -645,8 +655,7 @@ impl Transcript {
     /// It is a line of its own rather than a warning, because it is not a
     /// problem: the text is already accepted and will be sent.
     pub fn push_queued(&mut self, text: impl Into<String>) {
-        self.finish_stream();
-        self.push_item(Item::Queued(text.into()), None);
+        self.push_aside(Item::Queued(text.into()));
     }
 
     /// Turn the oldest queued line for `text` into the message that was sent.
@@ -705,54 +714,6 @@ impl Transcript {
         }
     }
 
-    /// Append streamed assistant text.
-    ///
-    /// A delta that carries a different message id than the open message starts
-    /// a new one, which is how one turn's several messages stay separate
-    /// without waiting for `TextDone`.
-    pub fn text_delta(&mut self, message_id: Option<&str>, text: &str) {
-        self.finish_reasoning();
-        if self.streaming.message_id.as_deref() != message_id {
-            if self.streaming.open {
-                self.finish_stream();
-            }
-            self.streaming.message_id = message_id.map(str::to_string);
-        }
-        self.streaming.open = true;
-        self.streaming.text.push_str(text);
-    }
-
-    /// Replace the open message's text.
-    ///
-    /// An empty replacement retracts it, including one that was already
-    /// completed: providers retry, and the client must not keep text the model
-    /// withdrew.
-    pub fn text_replace(&mut self, message_id: Option<&str>, text: &str) {
-        if self.streaming.open && self.streaming.message_id.as_deref() != message_id {
-            self.finish_stream();
-        }
-        if text.is_empty() {
-            let retracts_open = self.streaming.open && self.streaming.message_id.as_deref() == message_id;
-            if retracts_open {
-                self.streaming = Streaming::default();
-                return;
-            }
-            if let Some(index) = self.last_assistant_index() {
-                self.remove_item(index);
-            }
-            return;
-        }
-        self.streaming.open = true;
-        self.streaming.message_id = message_id.map(str::to_string);
-        self.streaming.text.clear();
-        self.streaming.text.push_str(text);
-    }
-
-    /// A message ended; the next delta starts a new one.
-    pub fn text_done(&mut self) {
-        self.finish_stream();
-    }
-
     /// Split a rendered history body into its reasoning and its answer.
     ///
     /// The daemon re-renders persisted reasoning with the markup the live
@@ -766,44 +727,12 @@ impl Transcript {
         }
     }
 
-    /// Reasoning text arrived for the message being assembled.
-    ///
-    /// Dropped when the setting is off, and dropped rather than buffered: a
-    /// client that keeps it anyway pays for tokens it will never draw.
-    pub fn reasoning_delta(&mut self, text: &str) {
-        if !self.show_reasoning {
-            return;
-        }
-        // Accumulate. Reasoning commits at a boundary (`reasoning_done`, a tool
-        // call, or the first answer delta), never on the next delta: a provider
-        // streams a thought as many deltas, and committing each one would leave
-        // one item per chunk instead of one per thought.
-        self.reasoned.text.push_str(text);
-        self.reasoned.open = true;
-    }
-
-    /// Reasoning ended for the current step.
-    pub fn reasoning_done(&mut self) {
-        self.finish_reasoning();
-    }
-
     /// Reasoning still streaming, for the renderer to draw dimmed.
     pub fn open_reasoning(&self) -> Option<&str> {
         if !self.reasoned.open || self.reasoned.text.trim().is_empty() {
             return None;
         }
         Some(&self.reasoned.text)
-    }
-
-    /// Commit the open reasoning, dropping an empty one.
-    fn finish_reasoning(&mut self) {
-        if !self.reasoned.open {
-            return;
-        }
-        let reasoned = std::mem::take(&mut self.reasoned);
-        if !reasoned.text.trim().is_empty() {
-            self.push_item(Item::Reasoning(reasoned.text), None);
-        }
     }
 
     /// A tool call started.
@@ -878,8 +807,9 @@ impl Transcript {
 
     /// The argument summary of the call the request `request_id` is asking about.
     ///
-    /// An approval arrives with the tool name alone, so a prompt that named only
-    /// the name could not tell two parallel `bash` calls apart — and pairing by
+    /// An approval of a daemon older than protocol 1.34 arrives with the tool
+    /// name alone, so a prompt that named only the name could not tell two
+    /// parallel `bash` calls apart — and pairing by
     /// name alone showed a prompt the arguments of an unrelated call from an
     /// earlier turn, which is worse than showing nothing. The refusal the gate
     /// writes into the tool line carries the request id
@@ -958,12 +888,28 @@ impl Transcript {
     }
 
     /// The decision already recorded for `request_id`, if any.
-    fn decided_decision(&self, request_id: &str) -> Option<Decision> {
+    pub(crate) fn decided_decision(&self, request_id: &str) -> Option<Decision> {
         self.decided
             .iter()
             .rev()
             .find(|(id, _)| id == request_id)
             .map(|(_, decision)| *decision)
+    }
+
+    /// Resolve the failure message for a finished tool call from its explicit
+    /// error text or a failing verdict (`failed`/`rejected`/`withheld`/`interrupted`).
+    pub(crate) fn failure_for_done<'a>(
+        output: &'a str,
+        error: Option<&'a str>,
+        verdict: Option<horon_agent_tool_types::ToolVerdict>,
+    ) -> Option<&'a str> {
+        if let Some(msg) = error.filter(|msg| !msg.is_empty()) {
+            return Some(msg);
+        }
+        verdict.filter(|v| v.is_failure()).map(|v| {
+            let trimmed = output.trim();
+            if trimmed.is_empty() { v.as_str() } else { trimmed }
+        })
     }
 
     /// Resolve a finished call's state from its error text and any recorded gate decision.
@@ -1162,18 +1108,6 @@ impl Transcript {
         })?;
         let start = self.starts.remove(index);
         tool_line::elapsed_since(Some(start.at))
-    }
-
-    /// Commit the open streaming message, dropping an empty one.
-    pub fn finish_stream(&mut self) {
-        self.finish_reasoning();
-        if !self.streaming.open {
-            return;
-        }
-        let streaming = std::mem::take(&mut self.streaming);
-        if !streaming.text.trim().is_empty() {
-            self.push_item(Item::Assistant(streaming.text), None);
-        }
     }
 
     fn last_assistant_index(&self) -> Option<usize> {

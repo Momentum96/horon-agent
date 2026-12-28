@@ -239,18 +239,51 @@ pub(crate) fn truncate_spans(spans: Vec<Span<'static>>, width: usize, ellipsis: 
     out
 }
 
-/// `text` cut to `width` columns with `ellipsis`, borrowed when it fits.
-pub(crate) fn truncate_text<'a>(text: &'a str, width: usize, ellipsis: &'static str) -> Cow<'a, str> {
-    if wrap::drawn_width(text) <= width {
+/// Strip ANSI escape sequences and flatten control characters into single
+/// inline spaces so multi-line or escape-bearing text never drives the terminal.
+pub(crate) fn sanitize_inline<'a>(text: &'a str) -> Cow<'a, str> {
+    let has_control = if text.is_ascii() {
+        text.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
+    } else {
+        text.chars().any(char::is_control)
+    };
+    if !has_control {
         return Cow::Borrowed(text);
+    }
+    let stripped = strip_ansi_escapes(text);
+    let mut flat = String::with_capacity(stripped.len());
+    let mut prev_space = false;
+    for ch in stripped.chars() {
+        if matches!(ch, '\n' | '\r' | '\t') {
+            if !prev_space && !flat.is_empty() {
+                flat.push(' ');
+                prev_space = true;
+            }
+        } else if ch.is_control() {
+            continue;
+        } else {
+            flat.push(ch);
+            prev_space = false;
+        }
+    }
+    Cow::Owned(flat.trim_end().to_string())
+}
+
+/// `text` cut to `width` columns with `ellipsis`, borrowed when it fits.
+///
+/// Any ANSI escape sequences are stripped whole (rather than dropping only
+/// `ESC` and leaving parameter bytes like `[31m` behind) and control
+/// characters are collapsed so single-line callers never leak raw escapes or
+/// embedded newlines into the terminal.
+pub(crate) fn truncate_text<'a>(text: &'a str, width: usize, ellipsis: &'static str) -> Cow<'a, str> {
+    let sanitized = sanitize_inline(text);
+    if wrap::drawn_width(&sanitized) <= width {
+        return sanitized;
     }
     let budget = width.saturating_sub(ellipsis.width());
     let mut used = 0;
-    let mut out = String::with_capacity(text.len().min(width * 4) + ellipsis.len());
-    for character in text.chars() {
-        if character.is_control() {
-            continue;
-        }
+    let mut out = String::with_capacity(sanitized.len().min(width * 4) + ellipsis.len());
+    for character in sanitized.chars() {
         let cell = unicode_width::UnicodeWidthChar::width(character).unwrap_or(0);
         if used + cell > budget {
             break;
@@ -286,6 +319,25 @@ pub(crate) fn key_names<'a>(text: &'a str, symbols: &Symbols) -> Cow<'a, str> {
     Cow::Owned(out)
 }
 
+/// Adapt formatted UI chrome (` · `, `…`, ` ⏎ `) to the active symbol preset
+/// when ASCII symbols are active, leaving Unicode mode unchanged.
+pub(crate) fn adapt_chrome<'a>(text: &'a str, symbols: &Symbols) -> Cow<'a, str> {
+    if !symbols.separator.is_ascii() || (!text.contains(" · ") && !text.contains('…') && !text.contains(" ⏎ ")) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = text.to_string();
+    if out.contains(" · ") {
+        out = out.replace(" · ", &format!(" {} ", symbols.separator));
+    }
+    if out.contains('…') {
+        out = out.replace('…', symbols.ellipsis);
+    }
+    if out.contains(" ⏎ ") {
+        out = out.replace(" ⏎ ", " / ");
+    }
+    Cow::Owned(out)
+}
+
 /// A thin progress bar `cells` wide, `done` of `total` filled.
 pub(crate) fn progress_bar(
     done: usize,
@@ -304,6 +356,102 @@ pub(crate) fn progress_bar(
         Span::styled(symbols.progress_full.repeat(filled), full),
         Span::styled(symbols.progress_empty.repeat(cells - filled), empty),
     ]
+}
+
+fn next_escape_start(bytes: &[u8], from: usize) -> Option<usize> {
+    let mut i = from;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0x1b || (b == 0xc2 && i + 1 < bytes.len() && (0x80..=0x9f).contains(&bytes[i + 1])) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn consume_csi_bytes(bytes: &[u8], i: &mut usize) {
+    while *i < bytes.len() && (0x20..=0x3f).contains(&bytes[*i]) {
+        *i += 1;
+    }
+    if *i < bytes.len() && (0x40..=0x7e).contains(&bytes[*i]) {
+        *i += 1;
+    }
+}
+
+fn consume_string_bytes(bytes: &[u8], i: &mut usize, allow_bel: bool) {
+    while *i < bytes.len() {
+        if allow_bel && bytes[*i] == 0x07 {
+            *i += 1;
+            break;
+        }
+        if bytes[*i] == 0x1b && *i + 1 < bytes.len() && bytes[*i + 1] == b'\\' {
+            *i += 2;
+            break;
+        }
+        if bytes[*i] == 0xc2 && *i + 1 < bytes.len() && bytes[*i + 1] == 0x9c {
+            *i += 2;
+            break;
+        }
+        *i += 1;
+    }
+}
+
+/// Remove 7-bit and 8-bit ANSI CSI/OSC/DCS/2-byte escape sequences without
+/// leaving parameter bytes like `[32m`, `31m`, or `]0;title` behind.
+/// Fast-paths escape-free text (including UTF-8 punctuation like `·`) with
+/// zero allocation.
+pub(crate) fn strip_ansi_escapes(text: &str) -> std::borrow::Cow<'_, str> {
+    let bytes = text.as_bytes();
+    let Some(first) = next_escape_start(bytes, 0) else {
+        return std::borrow::Cow::Borrowed(text);
+    };
+    let mut out = String::with_capacity(text.len());
+    out.push_str(&text[..first]);
+    let mut i = first;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0x1b {
+            i += 1;
+            if i >= bytes.len() {
+                break;
+            }
+            match bytes[i] {
+                b'[' => {
+                    i += 1;
+                    consume_csi_bytes(bytes, &mut i);
+                }
+                b']' => {
+                    i += 1;
+                    consume_string_bytes(bytes, &mut i, true);
+                }
+                b'P' | b'X' | b'^' | b'_' => {
+                    i += 1;
+                    consume_string_bytes(bytes, &mut i, false);
+                }
+                b if (0x20..=0x7e).contains(&b) => {
+                    i += 1;
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if b == 0xc2 && i + 1 < bytes.len() && (0x80..=0x9f).contains(&bytes[i + 1]) {
+            let c1 = bytes[i + 1];
+            i += 2;
+            match c1 {
+                0x9b => consume_csi_bytes(bytes, &mut i),
+                0x9d => consume_string_bytes(bytes, &mut i, true),
+                0x90 | 0x98 | 0x9e | 0x9f => consume_string_bytes(bytes, &mut i, false),
+                _ => {}
+            }
+            continue;
+        }
+        let next = next_escape_start(bytes, i).unwrap_or(bytes.len());
+        out.push_str(&text[i..next]);
+        i = next;
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 #[cfg(test)]
@@ -391,5 +539,33 @@ mod tests {
         assert_eq!(text(&bar), "━─────");
         let empty = progress_bar(0, 0, 4, &symbols, Style::default(), Style::default());
         assert_eq!(text(&empty), "────");
+    }
+
+    #[test]
+    fn strip_ansi_escapes_removes_csi_and_osc_while_keeping_korean_text() {
+        assert_eq!(
+            strip_ansi_escapes("\x1b[32m초록한글\x1b[0m \x1b]8;;https://example.com\x07링크\x1b]8;;\x1b\\"),
+            "초록한글 링크"
+        );
+        assert_eq!(
+            strip_ansi_escapes("\u{9b}31m팔비트\u{9b}0m \u{9d}8;;https://example.com\u{9c}링크\u{9d}8;;\u{9c} 끝"),
+            "팔비트 링크 끝"
+        );
+        assert!(matches!(
+            strip_ansi_escapes("idle · mock-fast"),
+            std::borrow::Cow::Borrowed("idle · mock-fast")
+        ));
+    }
+
+    #[test]
+    fn truncate_text_strips_ansi_and_collapses_newlines_on_both_paths() {
+        assert_eq!(truncate_text("\x1b[31m오류\x1b[0m\n둘째줄", 20, "…"), "오류 둘째줄");
+        assert_eq!(truncate_text("\x1b[31m오류메시지\x1b[0m", 5, "…"), "오류…");
+
+        let mut input = crate::input::Input::new();
+        input.insert_text("\x1b[32m붙여넣기한글\x1b[0m");
+        assert_eq!(input.text(), "붙여넣기한글");
+        input.replace_range(0, 6, "\x1b[33m교체\x1b[0m", 0);
+        assert_eq!(input.text(), "교체");
     }
 }

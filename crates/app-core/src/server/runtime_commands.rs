@@ -108,6 +108,33 @@ fn review_prompt(request: &str) -> String {
     )
 }
 
+/// Runs `command` for a session whose clients can be shown an approval it needs,
+/// also before the first turn has made the session reachable.
+pub(super) async fn execute_reachable(
+    agent: &mut Agent,
+    command: RuntimeCommand,
+    args: &[String],
+    swarm_enabled: bool,
+    members: &std::sync::Arc<tokio::sync::RwLock<std::collections::HashMap<String, super::SwarmMember>>>,
+) -> Result<(Value, String)> {
+    let session_id = agent.session_id().to_string();
+    if super::state::session_event_sink(&session_id).is_none() {
+        super::session_event_fanout_sender(session_id, std::sync::Arc::clone(members));
+    }
+    execute(agent, command, args, swarm_enabled, Value::Null).await
+}
+
+/// No turn waits for this approval, so the answer alone starts nothing.
+fn ask_then_repeat(error: anyhow::Error) -> anyhow::Error {
+    match error.downcast_ref::<crate::tool::approval_subject::QueuedToolApproval>() {
+        Some(queued) => anyhow::anyhow!(
+            "Approval mode asks before a helper session starts. Allow request {}, then send the command again. Nothing was started.",
+            queued.request_id
+        ),
+        None => error,
+    }
+}
+
 pub(super) async fn execute(
     agent: &mut Agent,
     command: RuntimeCommand,
@@ -141,6 +168,8 @@ pub(super) async fn execute(
                 _ => agent.subagent_model().or(config.agents.swarm_model.clone()),
             };
             let model = explicit_model.or_else(|| agent.session_for_split().effective_agent_model(role, global));
+            // Before the spawn: a short job can end before its id is known here.
+            let events = crate::bus::Bus::global().subscribe();
             let output = agent
                 // The spawn runs for this session, so the overflow guard must
                 // read the session's budget, not a fresh clone's default one.
@@ -158,13 +187,27 @@ pub(super) async fn execute(
                         execution_mode: crate::tool::ToolExecutionMode::Direct,
                     },
                 )
-                .await?;
+                .await
+                .map_err(ask_then_repeat)?;
             let metadata = output
                 .metadata
                 .ok_or_else(|| anyhow::anyhow!("Spawn returned no structured session metadata"))?;
+            if let Some(child) = metadata["session_id"].as_str() {
+                let title = match command {
+                    RuntimeCommand::Review => "Review",
+                    RuntimeCommand::Judge => "Judgement",
+                    _ => "Work",
+                };
+                tokio::spawn(super::child_reports::report_back(
+                    events,
+                    agent.session_id().to_string(),
+                    child.to_string(),
+                    title,
+                ));
+            }
             return Ok((
                 json!({"spawned_session_id": metadata["session_id"], "role": role, "model": model}),
-                output.output,
+                format!("{}. Its report comes here when it is done.", output.output),
             ));
         }
         RuntimeCommand::RefreshModelList
@@ -315,14 +358,20 @@ pub(super) async fn execute(
                 }
                 _ => bail!("Usage: /dirs [list | add <path> | remove <path>]"),
             };
-            for target in targets {
-                match action {
-                    "add" => {
-                        agent.add_additional_dir(target)?;
-                    }
-                    _ => {
-                        agent.remove_additional_dir(target)?;
-                    }
+            // The words of a path with spaces arrive apart, quoted or not.
+            let whole = targets.join(" ");
+            let whole = whole.trim_matches(['"', '\'']).to_string();
+            let known = agent.additional_dirs();
+            let targets = if std::path::Path::new(&whole).is_dir() || known.contains(&whole) {
+                vec![whole]
+            } else {
+                targets.to_vec()
+            };
+            for target in &targets {
+                if action == "add" {
+                    agent.add_additional_dir(target)?;
+                } else if !agent.remove_additional_dir(target)? {
+                    bail!("{target} is not one of this session's additional directories. `/dirs` lists them.");
                 }
             }
             let data = json!({"working_dir": agent.working_dir(), "additional_dirs": agent.additional_dirs()});
@@ -381,21 +430,23 @@ fn role_args(args: &[String], default_label: &str) -> Result<(Option<String>, St
     let mut label = default_label.to_string();
     let mut index = 0;
     if let Some(first) = args.first()
-        && let Some((provider, _)) = first.split_once(':')
-        && matches!(
-            provider,
-            "openai"
-                | "openai-api"
-                | "claude"
-                | "anthropic"
-                | "openrouter"
-                | "gemini"
-                | "copilot"
-                | "cursor"
-                | "bedrock"
-                | "azure"
-                | "grok"
-        )
+        && let Some((provider, name)) = first.split_once(':')
+        && !name.is_empty()
+        && (crate::config::config().providers.contains_key(provider)
+            || crate::provider_catalog::openai_compatible_profile_by_id(provider).is_some()
+            || matches!(
+                provider,
+                "openai"
+                    | "claude"
+                    | "anthropic"
+                    | "openrouter"
+                    | "gemini"
+                    | "copilot"
+                    | "cursor"
+                    | "bedrock"
+                    | "azure"
+                    | "grok"
+            ))
     {
         model = Some(first.clone());
         index = 1;
@@ -682,6 +733,7 @@ mod tests {
                 assert!(tokens["system"]["total"].as_u64().unwrap_or(0) > 0, "{tokens}");
                 assert!(tokens["tools"]["count"].as_u64().unwrap_or(0) > 0, "{tokens}");
                 assert!(tokens["tools"]["total"].as_u64().unwrap_or(0) > 0, "{tokens}");
+                assert_eq!(tokens["tools"]["total"], tokens["tools"]["eager"], "{tokens}");
                 assert_eq!(tokens["messages"]["count"].as_u64(), Some(0), "{tokens}");
                 assert_eq!(tokens["messages"]["total"].as_u64(), Some(0), "{tokens}");
                 assert_eq!(tokens["context_window"], data["context_window"], "{tokens}");
@@ -803,6 +855,25 @@ mod tests {
         .await
         .expect_err("a missing directory must be refused");
         assert!(error.to_string().contains("no such directory"), "{error}");
+
+        // A client splits the command at its spaces.
+        let spaced = workspace.path().join("my library");
+        std::fs::create_dir(&spaced).expect("spaced");
+        let spaced = std::fs::canonicalize(&spaced).expect("canonical spaced");
+        let words = |verb: &str| -> Vec<String> {
+            format!("{verb} \"{}\"", spaced.display())
+                .split_whitespace()
+                .map(str::to_string)
+                .collect()
+        };
+        for (verb, count) in [("add", 2), ("remove", 1)] {
+            let (data, _) = execute(&mut agent, RuntimeCommand::Dirs, &words(verb), false, Value::Null)
+                .await
+                .unwrap();
+            assert_eq!(data["additional_dirs"].as_array().map(Vec::len), Some(count));
+        }
+        let gone = execute(&mut agent, RuntimeCommand::Dirs, &words("remove"), false, Value::Null).await;
+        assert!(gone.is_err(), "nothing was removed");
 
         let (data, _) = execute(
             &mut agent,

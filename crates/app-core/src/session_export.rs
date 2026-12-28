@@ -14,6 +14,7 @@
 //! ([`crate::session_export_html`]) shows exactly the text the Markdown export
 //! does, escaped for its own format instead of turned into Markdown.
 
+use std::borrow::Cow;
 use std::io::Write as _;
 
 use crate::message::{ContentBlock, Role};
@@ -47,7 +48,10 @@ impl serde::Serialize for RedactedJson<'_> {
             serde_json::Value::Null => serializer.serialize_unit(),
             serde_json::Value::Bool(value) => serializer.serialize_bool(*value),
             serde_json::Value::Number(value) => value.serialize(serializer),
-            serde_json::Value::String(text) => serializer.serialize_str(&crate::message::redact_secrets(text)),
+            serde_json::Value::String(text) => {
+                let clean = strip_export_ansi(text);
+                serializer.serialize_str(&crate::message::redact_secrets(&clean))
+            }
             serde_json::Value::Array(items) => {
                 let mut seq = serializer.serialize_seq(Some(items.len()))?;
                 for item in items {
@@ -58,7 +62,8 @@ impl serde::Serialize for RedactedJson<'_> {
             serde_json::Value::Object(fields) => {
                 let mut map = serializer.serialize_map(Some(fields.len()))?;
                 for (key, value) in fields {
-                    map.serialize_entry(key, &RedactedJson(value))?;
+                    let clean_key = strip_export_ansi(key);
+                    map.serialize_entry(&crate::message::redact_secrets(&clean_key), &RedactedJson(value))?;
                 }
                 map.end()
             }
@@ -103,14 +108,19 @@ impl ExportSink for MarkdownSink {
     }
 
     fn tool_result(&mut self, label: &'static str, content: &str, truncated_total: Option<usize>) {
+        let fence_len = markdown_fence_len(content);
         self.0.extend_from_slice(b"**");
         self.0.extend_from_slice(label.as_bytes());
-        self.0.extend_from_slice(b":**\n```\n");
+        self.0.extend_from_slice(b":**\n");
+        self.0.resize(self.0.len() + fence_len, b'`');
+        self.0.push(b'\n');
         self.0.extend_from_slice(content.as_bytes());
         if let Some(total) = truncated_total {
             let _write_res = write!(self.0, "\n… (truncated, {total} bytes total)");
         }
-        self.0.extend_from_slice(b"\n```\n\n");
+        self.0.push(b'\n');
+        self.0.resize(self.0.len() + fence_len, b'`');
+        self.0.extend_from_slice(b"\n\n");
     }
 
     fn placeholder(&mut self, label: &'static str) {
@@ -122,8 +132,8 @@ impl ExportSink for MarkdownSink {
 
 /// Render visible history as a Markdown transcript.
 ///
-/// Each message becomes a `### User` or `### Assistant` heading followed by
-/// its content blocks. Text is redacted, a tool call is shown as a fenced JSON
+/// Each message becomes a `### User`, `### Assistant` or `### Tool` heading
+/// followed by its content blocks. Text is redacted, a tool call is shown as a fenced JSON
 /// block, and a tool result is shown as a fenced block truncated at
 /// [`MAX_TOOL_RESULT_BYTES`].
 pub fn render_markdown(messages: &[StoredMessage]) -> String {
@@ -137,25 +147,140 @@ pub fn export_session_markdown(session: &Session) -> Result<String> {
     Ok(render_markdown(&session.history_messages()?))
 }
 
+/// Strip leading and trailing harness-injected `<system-reminder>...</system-reminder>`
+/// blocks from user-role text, returning `None` when nothing user-authored remains.
+fn visible_user_text(text: &str) -> Option<&str> {
+    if !text.contains("<system-reminder>") {
+        return Some(text);
+    }
+    let mut rest = text.trim();
+    while let Some(after_open) = rest.strip_prefix("<system-reminder>") {
+        let end = after_open.find("</system-reminder>")?;
+        rest = after_open[end + "</system-reminder>".len()..].trim_start();
+    }
+    while let Some(before_close) = rest.strip_suffix("</system-reminder>") {
+        let Some(open) = before_close.rfind("<system-reminder>") else {
+            break;
+        };
+        if before_close[open + "<system-reminder>".len()..].contains("</system-reminder>") {
+            break;
+        }
+        let prefix = &before_close[..open];
+        if !prefix.is_empty() && !prefix.ends_with('\n') {
+            break;
+        }
+        rest = prefix.trim_end();
+    }
+    (!rest.is_empty()).then_some(rest)
+}
+
+/// True when a user-role text block is purely an internal `<system-reminder>`
+/// payload injected by the harness rather than user-authored conversation text.
+fn is_internal_system_reminder_block(role: &Role, block: &ContentBlock) -> bool {
+    *role == Role::User
+        && matches!(
+            block,
+            ContentBlock::Text { text, .. } if visible_user_text(text).is_none()
+        )
+}
+
+fn block_renders(role: &Role, block: &ContentBlock) -> bool {
+    if is_internal_system_reminder_block(role, block) {
+        return false;
+    }
+    match block {
+        ContentBlock::ToolReference { .. } | ContentBlock::ProviderNative { .. } => false,
+        ContentBlock::OpenAIReasoning { summary, .. } => !summary.is_empty(),
+        a2ui @ ContentBlock::A2ui { .. } => a2ui.a2ui_text_card().is_some(),
+        _ => true,
+    }
+}
+
+/// Strip terminal escape sequences before secret redaction and rendering so
+/// exported Markdown and HTML transcripts never contain raw ESC/CSI/OSC bytes.
+fn strip_export_ansi(text: &str) -> Cow<'_, str> {
+    let bytes = text.as_bytes();
+    let needs_strip = bytes.iter().enumerate().any(|(index, &byte)| {
+        byte == 0x1b || (byte == 0xc2 && bytes.get(index + 1).is_some_and(|&next| (0x80..=0x9f).contains(&next)))
+    });
+    if needs_strip {
+        Cow::Owned(crate::message::strip_ansi_escape_sequences(text))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+/// Fence width for a Markdown fenced block that safely encloses `content` even
+/// when `content` itself contains triple backticks (e.g. `write`/`edit` diffs).
+fn markdown_fence_len(content: &str) -> usize {
+    let mut longest = 0usize;
+    let mut run = 0usize;
+    for byte in content.bytes() {
+        if byte == b'`' {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    longest.saturating_add(1).max(3)
+}
+
+/// Who a message is from. The wire format carries tool results in the user's
+/// role, and a message of nothing else is not something the user said.
+fn heading(message: &StoredMessage) -> &'static str {
+    let shown = || {
+        message
+            .content
+            .iter()
+            .filter(|block| block_renders(&message.role, block))
+    };
+    match message.role {
+        Role::Assistant => "Assistant",
+        Role::User
+            if shown().any(|block| matches!(block, ContentBlock::ToolResult { .. }))
+                && !shown().any(|block| matches!(block, ContentBlock::Text { .. })) =>
+        {
+            "Tool"
+        }
+        Role::User => "User",
+    }
+}
+
 /// Stream the redacted, truncated transcript directly into `sink`.
 pub(crate) fn stream_export(messages: &[StoredMessage], sink: &mut impl ExportSink) {
     let mut summary_scratch = String::new();
     for message in messages {
-        let role = match message.role {
-            Role::User => "User",
-            Role::Assistant => "Assistant",
-        };
-        sink.begin_message(role);
+        if !message.content.iter().any(|block| block_renders(&message.role, block)) {
+            continue;
+        }
+        sink.begin_message(heading(message));
         for block in &message.content {
+            if is_internal_system_reminder_block(&message.role, block) {
+                continue;
+            }
             match block {
-                ContentBlock::Text { text, .. }
-                | ContentBlock::Reasoning { text }
-                | ContentBlock::ReasoningTrace { text } => {
-                    let redacted = crate::message::redact_secrets(text);
+                ContentBlock::Text { text, .. } => {
+                    let text = if message.role == Role::User {
+                        let Some(visible) = visible_user_text(text) else {
+                            continue;
+                        };
+                        visible
+                    } else {
+                        text.as_str()
+                    };
+                    let clean = strip_export_ansi(text);
+                    let redacted = crate::message::redact_secrets(&clean);
+                    sink.text(&redacted);
+                }
+                ContentBlock::Reasoning { text } | ContentBlock::ReasoningTrace { text } => {
+                    let clean = strip_export_ansi(text);
+                    let redacted = crate::message::redact_secrets(&clean);
                     sink.text(&redacted);
                 }
                 ContentBlock::AnthropicThinking { thinking, .. } => {
-                    let redacted = crate::message::redact_secrets(thinking);
+                    let clean = strip_export_ansi(thinking);
+                    let redacted = crate::message::redact_secrets(&clean);
                     sink.thinking(&redacted);
                 }
                 ContentBlock::OpenAIReasoning { summary, .. } => {
@@ -164,18 +289,21 @@ pub(crate) fn stream_export(messages: &[StoredMessage], sink: &mut impl ExportSi
                         if index > 0 {
                             summary_scratch.push('\n');
                         }
-                        summary_scratch.push_str(&crate::message::redact_secrets(item));
+                        let clean = strip_export_ansi(item);
+                        summary_scratch.push_str(&crate::message::redact_secrets(&clean));
                     }
                     if !summary_scratch.is_empty() {
                         sink.thinking(&summary_scratch);
                     }
                 }
                 ContentBlock::ToolUse { name, input, .. } => {
-                    sink.tool_call(name, input);
+                    let clean_name = strip_export_ansi(name);
+                    sink.tool_call(&clean_name, input);
                 }
                 ContentBlock::ToolResult { content, .. } => {
                     let label = if block.tool_result_failed() { "Error" } else { "Result" };
-                    let redacted = crate::message::redact_secrets(content);
+                    let clean = strip_export_ansi(content);
+                    let redacted = crate::message::redact_secrets(&clean);
                     if redacted.len() > MAX_TOOL_RESULT_BYTES {
                         sink.tool_result(
                             label,
@@ -192,7 +320,8 @@ pub(crate) fn stream_export(messages: &[StoredMessage], sink: &mut impl ExportSi
                 ContentBlock::ToolReference { .. } | ContentBlock::ProviderNative { .. } => {}
                 a2ui @ ContentBlock::A2ui { .. } => {
                     if let Some(card) = a2ui.a2ui_text_card() {
-                        sink.text(&crate::message::redact_secrets(&card));
+                        let clean = strip_export_ansi(&card);
+                        sink.text(&crate::message::redact_secrets(&clean));
                     }
                 }
             }

@@ -27,6 +27,7 @@ fn default_wait_return_on_progress() -> bool {
 
 const DEFAULT_WAIT_SECONDS: u64 = 60;
 const MAX_WAIT_SECONDS: u64 = 60 * 60;
+const MAX_GRACEFUL_TIMEOUT_MS: u64 = 30_000;
 const DEFAULT_TAIL_LINES: usize = 80;
 const DEFAULT_WAIT_PREVIEW_LINES: usize = 40;
 const MAX_OUTPUT_BYTES: usize = 50_000;
@@ -43,7 +44,10 @@ impl BgTool {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BgInput {
+    #[serde(default, rename = "accept_large_output")]
+    _accept_large_output: Option<bool>,
     /// Action to perform: list, status, output, tail, cancel, cleanup, watch, delivery, subscribe, wait
     #[serde(default)]
     action: Option<String>,
@@ -261,7 +265,7 @@ fn format_task_details(task: &background::TaskStatusFile) -> String {
         task.task_id,
         crate::message::background_task_display_label(&task.tool_name, task.display_name.as_deref()),
         task.tool_name,
-        status_label(&task.status),
+        task.label(),
         task.session_id,
         task.started_at,
     );
@@ -612,10 +616,10 @@ impl Tool for BgTool {
                         task.task_id,
                         crate::util::truncate_str(&display_name, 28),
                         task.tool_name,
-                        status_label(&task.status),
+                        task.label(),
                         duration,
                         crate::util::truncate_str(&progress, 28),
-                        &task.session_id[..8.min(task.session_id.len())]
+                        crate::util::truncate_str(&task.session_id, 8)
                     ));
                 }
 
@@ -688,7 +692,8 @@ impl Tool for BgTool {
                 let task_id = resolve_task_ids(manager, &ctx, &params, "cancel", false)
                     .await?
                     .remove(0);
-                let grace = Duration::from_millis(params.graceful_timeout_ms.unwrap_or(400));
+                let grace =
+                    Duration::from_millis(params.graceful_timeout_ms.unwrap_or(400).min(MAX_GRACEFUL_TIMEOUT_MS));
                 match manager.cancel_with_grace(&task_id, grace).await? {
                     true => Ok(ToolOutput::new(format!("Task {} cancelled.", task_id))
                         .with_title(format!("wait cancel {}", task_id))
@@ -760,7 +765,7 @@ impl Tool for BgTool {
                         Ok(ToolOutput::new(format!(
                             "Updated background task delivery for {}.\nStatus: {}\nNotify: {}\nWake: {}{}",
                             task_id,
-                            status_label(&task.status),
+                            task.label(),
                             task.notify,
                             task.wake,
                             stall_line
@@ -882,7 +887,7 @@ impl Tool for BgTool {
                                 &task.tool_name,
                                 task.display_name.as_deref()
                             ),
-                            status_label(&task.status)
+                            task.label()
                         ));
                     }
                     return Ok(ToolOutput::new(output)

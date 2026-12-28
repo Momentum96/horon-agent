@@ -8,6 +8,7 @@
 //! its original are both stored, so returning is an ordinary attach.
 
 use super::{Action, App};
+use crate::i18n::{ScreenKey, screen};
 use crate::overlays::picker::{Kind, Picker, Row};
 use crate::sdk_bridge::ForkRow;
 
@@ -24,12 +25,6 @@ pub(crate) struct ForkOrigin {
     pub label: String,
 }
 
-/// What the fork list is drawn with.
-const TITLE: &str = "Fork from a message";
-
-/// What the list says when the session has no recorded user message.
-const EMPTY: &str = "no recorded messages to fork from";
-
 /// Prefix a return row's value with, so the picker can tell a session id from a
 /// stored message id. Session ids never contain this punctuation.
 pub(super) const RETURN_TO: &str = "session:";
@@ -42,39 +37,57 @@ impl App {
     /// events belong to the one being left.
     pub(crate) fn open_forks(&mut self) -> Option<Action> {
         if self.session_id.is_none() {
-            self.warn("there is no session to fork");
+            self.warn(crate::i18n::action(
+                self.language,
+                crate::i18n::ActionKey::ForkNoSession,
+            ));
             return None;
         }
         if !self.session_change_allowed("fork") {
             return None;
         }
-        self.picker = Some(Picker::loading(Kind::Forks, TITLE, EMPTY));
+        let title = crate::i18n::ui(self.language, crate::i18n::UiKey::PickerTitleFork);
+        let empty = screen(self.language, ScreenKey::PickerEmptyForks);
+        self.picker = Some(Picker::loading(Kind::Forks, title, empty).with_language(self.language));
         Some(Action::Forks)
     }
 
     /// Fill the open fork list: the way back first, then the newest boundary.
     ///
-    /// The preview is built by the bridge; only the message text is searchable,
-    /// because the rest of the preview repeats the same two sentences on every
-    /// row and a filter on them would keep the whole list.
+    /// Only the message text is searchable, because the rest of the preview
+    /// repeats the same two sentences on every row and a filter on them would
+    /// keep the whole list.
     pub fn show_forks(&mut self, rows: Vec<ForkRow>) {
         let mut listed: Vec<Row> = Vec::with_capacity(rows.len() + 1);
         if let Some(back) = self.return_row() {
             listed.push(back);
         }
+        let lang = self.language;
         for row in rows {
             let ForkRow {
                 boundary,
                 label,
                 detail,
-                preview,
+                message_text,
+                kept,
             } = row;
-            let search = preview.get(1).cloned().into_iter().collect();
+            let body = if message_text.is_empty() {
+                screen(lang, ScreenKey::ForkPreviewNoText)
+            } else {
+                message_text.as_str()
+            };
+            let quoted = screen(lang, ScreenKey::ForkPreviewYou).replace("{text}", body);
+            let preview = vec![
+                screen(lang, ScreenKey::ForkPreviewTitle).to_string(),
+                quoted.clone(),
+                screen(lang, ScreenKey::ForkPreviewKept).replace("{n}", &kept.to_string()),
+                screen(lang, ScreenKey::ForkPreviewOriginal).to_string(),
+            ];
             listed.push(
                 Row::new(label, boundary)
                     .with_detail(detail)
                     .with_preview(preview)
-                    .with_search(search),
+                    .with_search(vec![quoted]),
             );
         }
         self.fill(Kind::Forks, listed);
@@ -88,7 +101,9 @@ impl App {
     /// origin the client never moved to.
     pub(super) fn choose_fork(&mut self, value: &str, row_label: &str) -> Option<Action> {
         if let Some(origin) = value.strip_prefix(RETURN_TO) {
-            self.transcript.push_notice(format!("attaching to {origin}"));
+            self.transcript.push_notice(
+                crate::i18n::action(self.language, crate::i18n::ActionKey::AttachingTo).replace("{target}", origin),
+            );
             return Some(Action::Attach(origin.to_string()));
         }
         let origin = self.session_id.clone()?;
@@ -99,7 +114,9 @@ impl App {
             .filter(|title| !title.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| origin.clone());
-        self.transcript.push_notice(format!("forking before {row_label}"));
+        self.transcript.push_notice(
+            crate::i18n::action(self.language, crate::i18n::ActionKey::ForkingBefore).replace("{label}", row_label),
+        );
         self.fork_pending = Some(ForkOrigin {
             session_id: origin,
             label,
@@ -129,16 +146,17 @@ impl App {
         if self.session_id.as_deref() == Some(origin.session_id.as_str()) {
             return None;
         }
+        let lang = self.language;
         Some(
             Row::new(
-                format!("back to {}", origin.label),
+                screen(lang, ScreenKey::ForkReturnLabel).replace("{label}", &origin.label),
                 format!("{RETURN_TO}{}", origin.session_id),
             )
-            .with_detail("original")
+            .with_detail(screen(lang, ScreenKey::ForkReturnDetail))
             .with_preview(vec![
-                "return to the session this branch came from".to_string(),
-                format!("session {}", origin.session_id),
-                "both this branch and the original stay stored".to_string(),
+                screen(lang, ScreenKey::ForkReturnPreviewTitle).to_string(),
+                screen(lang, ScreenKey::ForkReturnPreviewSession).replace("{id}", &origin.session_id),
+                screen(lang, ScreenKey::ForkReturnPreviewKept).to_string(),
             ]),
         )
     }

@@ -50,7 +50,10 @@ impl App {
     /// owns persistence, session inheritance, and locale resolution.
     fn reply_language(&mut self, value: &str) -> Option<Action> {
         if self.disconnected {
-            self.warn("Reply language requires a daemon connection.");
+            self.warn(crate::i18n::action(
+                self.language,
+                crate::i18n::ActionKey::ReplyLanguageDisconnected,
+            ));
             return None;
         }
         let arguments = if value.is_empty() {
@@ -141,7 +144,11 @@ impl App {
         } else {
             i18n::ui(self.language, UiKey::SourceUser)
         };
-        self.transcript.push_notice(format!("language: {value} ({source})"));
+        self.transcript.push_notice(
+            i18n::session(self.language, i18n::SessionKey::LanguageChanged)
+                .replace("{value}", &value)
+                .replace("{source}", source),
+        );
     }
 }
 

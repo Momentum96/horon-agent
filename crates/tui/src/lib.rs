@@ -163,11 +163,7 @@ where
     // on a file on the machine, and a broken settings file is not a reason to
     // hide the renderer.
     if let Some(scene) = args.gallery.as_deref() {
-        return if args.no_title {
-            gallery::run_with_title(scene, false)
-        } else {
-            gallery::run(scene)
-        };
+        return gallery::run_with_options(scene, !args.no_title, args.language);
     }
     // Settings load before the connection so a broken settings file is
     // reported even when the daemon is unreachable.
@@ -210,7 +206,19 @@ where
     let runtime = match sdk_bridge::connect(connect_options(args.socket), args.session, working_dir) {
         Ok(runtime) => runtime,
         Err(error) => {
-            show_failure(&format!("could not start the harness bridge thread: {error}"));
+            let lang_setting = match reloader
+                .settings()
+                .text("language")
+                .map(horon_agent_tool_types::LanguageSetting::parse_strict)
+            {
+                Some(Ok(setting)) => setting,
+                Some(Err(_)) | None => horon_agent_tool_types::LanguageSetting::Auto,
+            };
+            let detected = horon_agent_sdk::api::detect_system_language();
+            show_failure(
+                &format!("could not start the harness bridge thread: {error}"),
+                lang_setting.resolve(detected),
+            );
             return 1;
         }
     };
@@ -277,11 +285,13 @@ fn run_interactive(
         // rebound `app.toggle_thinking` has to be the key it tells the user to
         // press.
         let shows = match app.bindings.first_key(keys::ids::APP_TOGGLE_THINKING) {
-            Some(key) => format!("{key} shows it for this session"),
-            None => "no key is bound to show it; /help lists the keys in force".to_string(),
+            Some(key) => {
+                i18n::detail(app.language, i18n::DetailKey::HideThinkingKeyShows).replace("{key}", &key.to_string())
+            }
+            None => i18n::detail(app.language, i18n::DetailKey::HideThinkingUnbound).to_string(),
         };
         app.transcript
-            .push_notice(format!("reasoning hidden by --hide-thinking; {shows}"));
+            .push_notice(i18n::detail(app.language, i18n::DetailKey::HideThinkingNotice).replace("{shows}", &shows));
     }
     if let Some(profile) = std::env::var_os("HORON_PROFILE").filter(|name| !name.is_empty()) {
         app.transcript
@@ -332,6 +342,7 @@ fn run_interactive(
         app.warn(format!("keyboard: {error}"));
     }
     let mut title = title::WindowTitle::stdout(title_enabled);
+    title.set_ascii(app.symbols.separator.is_ascii());
     // Decided once: the terminal's answer about its own title handling does not
     // change while the client runs, and a terminal that has none is left as it
     // was before `title.state` existed.
@@ -378,7 +389,7 @@ fn run_interactive(
     if let Some(message) = app.take_connect_failure() {
         // An ordinary state, not a crash: the banner is drawn once, and the
         // sentence stays on stderr with a code a script can see.
-        show_failure(&message);
+        show_failure(&message, app.language);
         return 1;
     }
     // Back on the shell's own screen: leave the command that reopens this
@@ -578,6 +589,7 @@ where
         // Titles can change on either a daemon event or local input.
         let state = window::state(app, state_supported);
         if channels.title.enabled() && (changed || state != shown_state) {
+            channels.title.set_ascii(app.symbols.separator.is_ascii());
             shown_state = state;
             let label = window::label(app, state_supported);
             if let Err(error) = channels.title.show(&label) {

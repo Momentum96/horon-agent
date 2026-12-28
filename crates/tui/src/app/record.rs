@@ -14,6 +14,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use horon_agent_sdk::api::ApiEvent;
 
 use super::App;
+use crate::i18n::{self, DetailKey};
 use crate::recording::{self, Event, Outcome, Player, Recorder, Recording};
 use crate::transcript::{ToolState, Transcript};
 
@@ -37,16 +38,18 @@ impl App {
     /// Start a recording at `path`, or say why it cannot.
     pub(crate) fn start_recording(&mut self, path: PathBuf) {
         if self.recorder.is_some() {
-            self.warn("a recording is already running; /record stop ends it");
+            self.warn(crate::i18n::screen(
+                self.language,
+                crate::i18n::ScreenKey::NoticeRecordAlreadyRunning,
+            ));
             return;
         }
         match Recorder::create(&path, recording::MAX_BYTES) {
             Ok(recorder) => {
                 self.recorder = Some(recorder);
                 let shown = path.display().to_string();
-                self.transcript.push_notice(format!(
-                    "recording to {shown}; approval answers, unsent drafts and tool bodies stay out; /record stop ends it"
-                ));
+                self.transcript
+                    .push_notice(i18n::detail(self.language, DetailKey::RecordStarted).replace("{path}", &shown));
                 let live = self.replay.as_ref().map_or(&self.transcript, |replay| &replay.live);
                 let published = live
                     .items()
@@ -63,24 +66,28 @@ impl App {
     /// Stop the recording in force and say where it went.
     pub(crate) fn stop_recording(&mut self) {
         let Some(recorder) = self.recorder.take() else {
-            self.transcript.push_notice("no recording is running");
+            self.transcript.push_notice(crate::i18n::screen(
+                self.language,
+                crate::i18n::ScreenKey::NoticeRecordNone,
+            ));
             return;
         };
         let path = recorder.path().display().to_string();
         let events = recorder.events();
-        self.transcript
-            .push_notice(format!("recording saved to {path} ({events} events)"));
+        self.transcript.push_notice(
+            crate::i18n::screen(self.language, crate::i18n::ScreenKey::NoticeRecordSaved)
+                .replace("{path}", &path)
+                .replace("{events}", &events.to_string()),
+        );
     }
 
     /// Answer the recorder's questions: what it is writing, or that nothing is.
     fn recording_status(&mut self) {
         let status = match &self.recorder {
-            Some(recorder) => format!(
-                "recording to {} ({} events)",
-                recorder.path().display(),
-                recorder.events()
-            ),
-            None => "no recording is running".to_string(),
+            Some(recorder) => i18n::detail(self.language, DetailKey::RecordStatusLine)
+                .replace("{path}", &recorder.path().display().to_string())
+                .replace("{events}", &recorder.events().to_string()),
+            None => crate::i18n::screen(self.language, crate::i18n::ScreenKey::NoticeRecordNone).to_string(),
         };
         self.transcript.push_notice(status);
     }
@@ -106,7 +113,12 @@ impl App {
             let path = recorder.path().display().to_string();
             let events = recorder.events();
             self.recorder = None;
-            self.warn(format!("recording stopped at {path} ({events} events): {error}"));
+            self.warn(
+                i18n::detail(self.language, DetailKey::RecordStopped)
+                    .replace("{path}", &path)
+                    .replace("{events}", &events.to_string())
+                    .replace("{error}", &error.to_string()),
+            );
         }
     }
 
@@ -118,7 +130,8 @@ impl App {
     /// replaces the conversation, and a count that went down is a retraction,
     /// not new text. Reading the new answers back is what keeps a recorded
     /// answer the text the screen showed, including a message the provider
-    /// split in two.
+    /// split in two. One that still grows above a line drawn meanwhile is
+    /// published when it ends.
     ///
     /// A replay owns the transcript while it runs, so its scratch conversation
     /// never moves the count: the live conversation is the one being recorded.
@@ -137,7 +150,7 @@ impl App {
         let mut seen = 0usize;
         let mut failed = None;
         if let Some(recorder) = self.recorder.as_mut() {
-            for item in self.transcript.items() {
+            for item in self.transcript.settled_items() {
                 let crate::transcript::Item::Assistant(text) = item else {
                     continue;
                 };
@@ -156,7 +169,12 @@ impl App {
         self.record_scan = (revision, seen);
         if let Some((path, events, error)) = failed {
             self.recorder = None;
-            self.warn(format!("recording stopped at {path} ({events} events): {error}"));
+            self.warn(
+                i18n::detail(self.language, DetailKey::RecordStopped)
+                    .replace("{path}", &path)
+                    .replace("{events}", &events.to_string())
+                    .replace("{error}", &error.to_string()),
+            );
             self.record_generation = self.transcript.items_generation();
         }
     }
@@ -179,19 +197,28 @@ impl App {
             return;
         }
         if self.replay.is_some() {
-            self.warn("a replay is already playing; /replay stop ends it");
+            self.warn(crate::i18n::screen(
+                self.language,
+                crate::i18n::ScreenKey::NoticeReplayAlreadyPlaying,
+            ));
             return;
         }
         // A turn that is still running would end the replay on its first event,
         // which reads as a failure rather than as "not now".
         if self.pending_turn {
-            self.warn("the turn is still running; /replay works once it ends");
+            self.warn(crate::i18n::screen(
+                self.language,
+                crate::i18n::ScreenKey::NoticeReplayTurnRunning,
+            ));
             return;
         }
         // A prompt is a decision about the live session: a replay that covered it
         // would leave it unanswered and unreachable until the replay stopped.
         if self.prompt.is_some() {
-            self.warn("answer the prompt before replaying a recording");
+            self.warn(crate::i18n::screen(
+                self.language,
+                crate::i18n::ScreenKey::NoticeReplayPromptOpen,
+            ));
             return;
         }
         let path = if argument.is_empty() {
@@ -199,7 +226,10 @@ impl App {
                 Some(path) => path,
                 None => {
                     let dir = recording::recordings_dir();
-                    self.warn(format!("no recordings under {}", dir.display()));
+                    self.warn(
+                        i18n::detail(self.language, DetailKey::ReplayNoRecordings)
+                            .replace("{dir}", &dir.display().to_string()),
+                    );
                     return;
                 }
             }
@@ -219,18 +249,19 @@ impl App {
             }
         };
         if recording.events.is_empty() {
-            self.warn(format!("replay: {} holds no events", path.display()));
+            self.warn(
+                i18n::detail(self.language, DetailKey::ReplayEmptyFile).replace("{path}", &path.display().to_string()),
+            );
             return;
         }
         let name = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
-        let header = format!(
-            "replaying {name}: {} events over {}; space pauses, left/right seek 5s, +/- speed, esc stops",
-            recording.events.len(),
-            millis(recording.duration_ms),
-        );
+        let header = i18n::detail(self.language, DetailKey::ReplayHeader)
+            .replace("{name}", &name)
+            .replace("{events}", &recording.events.len().to_string())
+            .replace("{duration}", &millis(recording.duration_ms));
         // A command popup over the recording would offer keys the replay owns.
         self.slash.dismiss();
         let live = std::mem::take(&mut self.transcript);
@@ -274,11 +305,19 @@ impl App {
             state.player.total(),
         );
         self.transcript = state.live;
-        self.transcript.push_notice(format!(
-            "replay {reason} at {} of {} ({played}/{total} events)",
-            millis(position),
-            millis(duration),
-        ));
+        let state_word = match reason {
+            "stopped" => i18n::detail(self.language, DetailKey::ReplayWordStopped),
+            "ended by live activity" => i18n::session(self.language, i18n::SessionKey::ReplayEndedByLiveActivity),
+            other => other,
+        };
+        self.transcript.push_notice(
+            i18n::detail(self.language, DetailKey::ReplayStateLine)
+                .replace("{state}", state_word)
+                .replace("{pos}", &millis(position))
+                .replace("{dur}", &millis(duration))
+                .replace("{played}", &played.to_string())
+                .replace("{total}", &total.to_string()),
+        );
         self.scroll.invalidate();
         self.scroll.to_bottom();
     }
@@ -302,6 +341,10 @@ impl App {
             KeyCode::End => self.seek_replay_to(u64::MAX),
             KeyCode::Char('+') | KeyCode::Char('=') => self.change_replay_speed(true),
             KeyCode::Char('-') | KeyCode::Char('_') => self.change_replay_speed(false),
+            KeyCode::PageUp => self.scroll.up(self.page_rows()),
+            KeyCode::PageDown => self.scroll.down(self.page_rows()),
+            KeyCode::Up => self.scroll.up(1),
+            KeyCode::Down => self.scroll.down(1),
             _ => {}
         }
         true
@@ -365,11 +408,13 @@ impl App {
                 state.announced_end = true;
             }
             let (position, duration, played, total) = self.replay_progress();
-            self.transcript.push_notice(format!(
-                "replay ended at {} of {} ({played}/{total} events); /replay stop returns to the conversation",
-                millis(position),
-                millis(duration),
-            ));
+            self.transcript.push_notice(
+                i18n::detail(self.language, DetailKey::ReplayEnded)
+                    .replace("{pos}", &millis(position))
+                    .replace("{dur}", &millis(duration))
+                    .replace("{played}", &played.to_string())
+                    .replace("{total}", &total.to_string()),
+            );
         }
         changed || ended
     }
@@ -385,12 +430,22 @@ impl App {
             None => return,
         };
         let (position, duration, played, total) = self.replay_progress();
-        let word = if paused { "paused" } else { "resumed" };
-        self.transcript.push_notice(format!(
-            "replay {word} at {} of {} ({played}/{total} events)",
-            millis(position),
-            millis(duration),
-        ));
+        let word = i18n::detail(
+            self.language,
+            if paused {
+                DetailKey::ReplayWordPaused
+            } else {
+                DetailKey::ReplayWordResumed
+            },
+        );
+        self.transcript.push_notice(
+            i18n::detail(self.language, DetailKey::ReplayStateLine)
+                .replace("{state}", word)
+                .replace("{pos}", &millis(position))
+                .replace("{dur}", &millis(duration))
+                .replace("{played}", &played.to_string())
+                .replace("{total}", &total.to_string()),
+        );
         self.scroll.to_bottom();
     }
 
@@ -425,11 +480,13 @@ impl App {
         };
         self.rebuild_replay(&due);
         let (position, duration, played, total) = self.replay_progress();
-        self.transcript.push_notice(format!(
-            "replay seeked to {} of {} ({played}/{total} events)",
-            millis(position),
-            millis(duration),
-        ));
+        self.transcript.push_notice(
+            i18n::detail(self.language, DetailKey::ReplaySeekedLine)
+                .replace("{pos}", &millis(position))
+                .replace("{dur}", &millis(duration))
+                .replace("{played}", &played.to_string())
+                .replace("{total}", &total.to_string()),
+        );
         self.scroll.to_bottom();
     }
 
@@ -445,7 +502,9 @@ impl App {
             }
             None => return,
         };
-        self.transcript.push_notice(format!("replay speed {speed}x"));
+        self.transcript.push_notice(
+            i18n::detail(self.language, DetailKey::ReplaySpeedLine).replace("{speed}", &speed.to_string()),
+        );
     }
 
     /// Where the replay stands: position, length, played and total events.
@@ -527,5 +586,84 @@ pub(crate) fn recorded_outcome(state: &ToolState) -> Option<Outcome> {
         ToolState::Done => Some(Outcome::Done),
         ToolState::Failed(message) if !message.contains(crate::tool_line::GATE_REFUSAL) => Some(Outcome::Failed),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_sample_recording(path: &Path) {
+        let content = concat!(
+            "{\"format\":\"horon-tui-recording\",\"version\":1}\n",
+            "{\"at\":0,\"kind\":\"user\",\"text\":\"안녕\"}\n",
+            "{\"at\":100,\"kind\":\"assistant\",\"text\":\"반갑습니다\"}\n"
+        );
+        std::fs::write(path, content).expect("write recording");
+    }
+
+    #[test]
+    fn replay_end_notice_guides_esc_or_q_and_supports_scroll_and_exit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rec_path = dir.path().join("sample.jsonl");
+        write_sample_recording(&rec_path);
+
+        for (lang, expected_hint) in [
+            (horon_agent_tool_types::Language::En, "press esc or q"),
+            (horon_agent_tool_types::Language::Ko, "esc 또는 q로"),
+        ] {
+            let (_tx, rx) = std::sync::mpsc::channel();
+            let mut app = App::new("test".to_string(), rx);
+            app.language = lang;
+            app.transcript.push_user("live-before".to_string());
+            app.run_replay(&rec_path.display().to_string());
+            assert!(app.replaying());
+
+            assert!(app.advance_replay(500));
+            let notices: Vec<&str> = app
+                .transcript
+                .items()
+                .iter()
+                .filter_map(|item| match item {
+                    crate::transcript::Item::Notice(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                notices.iter().any(|line| line.contains(expected_hint)),
+                "lang={lang:?} expected {expected_hint:?} in {notices:?}"
+            );
+            assert!(
+                !notices.iter().any(|line| line.contains("/replay stop")),
+                "lang={lang:?} must not advertise unreachable /replay stop: {notices:?}"
+            );
+
+            assert!(app.replay_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE)));
+            assert!(app.scroll.offset() > 0, "PageUp must scroll during replay");
+
+            assert!(app.replay_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+            assert!(!app.replaying());
+            assert!(
+                app.transcript
+                    .items()
+                    .iter()
+                    .any(|item| matches!(item, crate::transcript::Item::User(text) if text == "live-before")),
+                "Esc must restore live transcript"
+            );
+        }
+    }
+
+    #[test]
+    fn recording_roundtrip_strips_dcs_and_apc_escape_payloads() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rec_path = dir.path().join("dcs_apc.jsonl");
+        let mut rec = Recorder::create(&rec_path, recording::MAX_BYTES).expect("create");
+        rec.push(&Event::User("\x1bP+q544e\x1b\\한글\x1b_Gpayload\x1b\\끝".to_string()))
+            .expect("push");
+        drop(rec);
+
+        let loaded = Recording::load(&rec_path).expect("load");
+        assert_eq!(loaded.events.len(), 1);
+        assert_eq!(loaded.events[0].event, Event::User("한글끝".to_string()));
     }
 }

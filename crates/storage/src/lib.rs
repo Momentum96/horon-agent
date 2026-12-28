@@ -34,11 +34,13 @@ pub(crate) fn test_horon_agent_home_lock() -> std::sync::MutexGuard<'static, ()>
 ///
 /// Can be overridden with `$HORON_AGENT_RUNTIME_DIR`.
 pub fn runtime_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("HORON_AGENT_RUNTIME_DIR") {
-        return PathBuf::from(dir);
-    }
-    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
-        return PathBuf::from(dir);
+    // Set but empty is unset: it would name the working directory.
+    for key in ["HORON_AGENT_RUNTIME_DIR", "XDG_RUNTIME_DIR"] {
+        if let Ok(dir) = std::env::var(key)
+            && !dir.is_empty()
+        {
+            return PathBuf::from(dir);
+        }
     }
     if let Some(dir) = horon_agent_platform::paths::user_runtime_dir() {
         return dir;
@@ -147,22 +149,27 @@ pub fn user_home_path(relative: impl AsRef<Path>) -> Result<PathBuf> {
     Ok(home.join(relative))
 }
 
+fn is_non_symlink_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+}
+
 /// Best-effort startup hardening for local config dirs that may store credentials.
 ///
 /// This intentionally ignores failures so startup does not fail on exotic
-/// filesystems, but it narrows exposure on typical Unix systems.
+/// filesystems, but it narrows exposure on typical Unix systems. Symlinks are
+/// skipped so a redirected path never changes permissions on its target.
 pub fn harden_user_config_permissions() {
     // The platform decides how far this can go and how much it may cost: Unix
     // chmods now, while Windows defers the ACL replacement so startup does not
     // inherit its latency.
     if let Some(config_dir) = horon_agent_platform::paths::user_config_dir("horon-agent")
-        && config_dir.exists()
+        && is_non_symlink_dir(&config_dir)
     {
         horon_agent_platform::fs::harden_credential_dir_permissions(&config_dir);
     }
 
     if let Ok(horon_agent_home) = horon_agent_dir()
-        && horon_agent_home.exists()
+        && is_non_symlink_dir(&horon_agent_home)
     {
         horon_agent_platform::fs::harden_credential_dir_permissions(&horon_agent_home);
     }
@@ -176,9 +183,47 @@ pub fn harden_secret_file_permissions(path: &Path) {
     if let Some(parent) = path.parent() {
         horon_agent_platform::fs::harden_credential_dir_permissions(parent);
     }
-    if path.exists() {
+    if std::fs::symlink_metadata(path)
+        .is_ok_and(|meta| !horon_agent_platform::fs::is_path_link(&meta) && meta.file_type().is_file())
+    {
         horon_agent_platform::fs::harden_credential_file_permissions(path);
     }
+}
+
+/// Read a UTF-8 secret-bearing file without following symlinks or blocking on
+/// non-regular files such as FIFOs.
+pub fn read_secret_text(path: &Path) -> std::io::Result<String> {
+    use std::io::Read as _;
+
+    let meta = std::fs::symlink_metadata(path)?;
+    if horon_agent_platform::fs::is_path_link(&meta) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing secret file {}: symbolic links are not allowed",
+                path.display()
+            ),
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing secret file {}: not a regular file", path.display()),
+        ));
+    }
+    let mut options = horon_agent_platform::fs::no_follow_open_options();
+    horon_agent_platform::fs::harden_credential_open(&mut options, path)?;
+    let mut file = options.read(true).open(path)?;
+    let actual = file.metadata()?;
+    if !actual.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing secret file {}: not a regular file", path.display()),
+        ));
+    }
+    let mut content = String::new();
+    file.read_to_string(&mut content)?;
+    Ok(content)
 }
 
 /// Validate an external auth file managed by another tool before reading it.
@@ -224,7 +269,11 @@ pub fn upsert_env_file_value(path: &Path, env_key: &str, value: Option<&str>) ->
         anyhow::bail!("environment variable value cannot contain a newline");
     }
 
-    let existing = std::fs::read_to_string(path).unwrap_or_default();
+    let existing = match read_secret_text(path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(err.into()),
+    };
     let prefix = format!("{}=", env_key);
 
     let mut lines = Vec::new();
@@ -381,12 +430,21 @@ where
     T: DeserializeOwned,
     F: FnMut(StorageRecoveryEvent<'_>),
 {
+    // Refuse FIFOs, sockets, device nodes, and directories before opening so a
+    // stray named pipe under HORON_HOME can never hang the daemon or CLI.
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(anyhow::anyhow!(
+            "Refusing to read non-regular JSON file at {}",
+            path.display()
+        ));
+    }
     let data = std::fs::read_to_string(path)?;
     match serde_json::from_str(&data) {
         Ok(val) => Ok(val),
         Err(e) => {
             let bak_path = path.with_extension("bak");
-            if bak_path.exists() {
+            if std::fs::metadata(&bak_path).is_ok_and(|meta| meta.is_file()) {
                 on_recovery(StorageRecoveryEvent::CorruptPrimary { path, error: &e });
                 let bak_data = std::fs::read_to_string(&bak_path)?;
                 match serde_json::from_str(&bak_data) {
@@ -459,5 +517,23 @@ mod env_file_tests {
             std::fs::read_to_string(&path).expect("unchanged env"),
             "SAFE_KEY=safe-value\n"
         );
+
+        let link = temp.path().join("link.env");
+        if horon_agent_platform::fs::symlink_file(&path, &link).is_ok() {
+            let err = read_secret_text(&link).expect_err("symlink env file must be rejected");
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+            assert!(upsert_env_file_value(&link, "SAFE_KEY", Some("v")).is_err());
+        }
+
+        let fifo = temp.path().join("fifo.env");
+        if std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            let err = read_secret_text(&fifo).expect_err("FIFO env file must be rejected without blocking");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(upsert_env_file_value(&fifo, "SAFE_KEY", Some("v")).is_err());
+        }
     }
 }

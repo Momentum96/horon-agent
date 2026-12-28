@@ -18,14 +18,21 @@ A session is the conversation, its todos, goal, artifacts and runtime journal. I
 | A readable transcript | `horon export <id>` (Markdown) or `--html` (offline HTML); secrets redacted, tool results over 4 KiB cut |
 | Move a session to another machine | `horon session export <id> --output <dir>` then `horon session import <dir>` (original events and blobs) |
 | Check for damage | `horon session inspect <id> [--json]` (read-only), `horon session doctor` |
+| Bring in a Claude Code or Codex transcript | `horon session import-transcript <file> --apply`, then `horon --resume <id>` with the id it prints |
 
-Before writing an offline session bundle, import checks that every declared event page is readable, uses the supported protocol and belongs to the manifest's session, and verifies that the declared history reaches the expected heads. If source and destination histories diverge, import retains both full histories and reports a conflict after the last valid page. The write phase is not an all-or-nothing transaction; keep the source bundle until verification and do not modify it during import.
+Before writing an offline session bundle, import checks that every declared event page is readable, uses the supported protocol and belongs to the manifest's session, and verifies that the declared history reaches the expected heads. If source and destination histories diverge, import retains both full histories and reports a conflict after the last valid page. The session then waits for a choice: `horon session inspect <id>` shows how each branch ends, and `horon session select <id> <head>` continues one of them here (the first characters of the head are enough). The other branch stays stored and can be selected later. The write phase is not an all-or-nothing transaction; keep the source bundle until verification and do not modify it during import.
+
+A repaired or rewound session keeps the branch it left. The bundle names the branch the exporting machine worked on, and a machine without work of its own in that session continues there. A bundle written by an older version does not name it; export the session again with this version.
+
+A session whose stored records are damaged is left out of `horon --resume` and `horon --continue`, and named on stderr. The others stay available.
+
+An imported transcript is text only. It runs on your provider: the other agent's model is kept only when the active profile lists it, and `-m` or `/model` picks another.
 
 ## Deleting
 
 | Case | Result |
 | --- | --- |
-| `horon session delete <id> --yes` | Transcript, todos, goal attachment, artifacts and runtime journal are removed |
+| `horon session delete <id> --yes` | Transcript, todos, goal attachment, artifacts and runtime journal are removed. The memorable name or the whole title works too when only one session has it. An id with nothing stored prints `no stored session` and still exits `0` |
 | A running daemon has the session open | Refused with `session is open` |
 | A client just left it | The daemon keeps it open for a reconnect grace (about 30 s); `/session delete` retries in the background until it can delete |
 | The session never stored a message | Nothing to remove; reported as deleted |
@@ -37,6 +44,21 @@ Before writing an offline session bundle, import checks that every declared even
 - Undo history does not survive a restart ([editing.md](editing.md)).
 - The session keeps its provider profile and model; `/model` changes them.
 
+## Moving a session to another machine
+
+`horon cloud move --session <id> --host <ssh alias>` hands a session to another machine, with its whole transcript, its
+todos and the project's git state (commits, uncommitted work and `.env` files). The project sits at the same path there.
+From then on only that machine may run turns; here the session answers with where it went.
+
+- `horon cloud doctor --host <alias>` checks the machine first. It needs `horon` and `git` there and an SSH login without a
+  prompt. `move --dry-run` copies and verifies without handing over.
+- `horon cloud attach` continues the session in this terminal, on its machine.
+- `horon cloud return` brings it back and merges the code three-way with what you changed here meanwhile (git 2.38 or
+  newer). Files both sides changed in the same place are named and left as they are here; the work of the other machine is at
+  `refs/horon-agent-cloud/<id>/cloud`. `--refs-only` fetches that ref without merging. A return that was interrupted can be
+  run again.
+- `horon cloud where` lists the sessions that were moved.
+
 ## Unattended sessions
 
 Sessions with no client attached (swarm workers, scheduled work) keep running in the daemon. When one stops for a decision:
@@ -44,7 +66,7 @@ Sessions with no client attached (swarm workers, scheduled work) keep running in
 | Situation | Command |
 | --- | --- |
 | An input with an unknown outcome | `horon runtime-state show --session <id>`, then `resolve-input ... --action retry\|cancel` |
-| Waiting for a human approval | `horon approvals resolve --request-id <id> --tool-call-id <id> --verdict retry\|skip` |
+| Waiting for a human approval | `horon approvals resolve --request-id <id> --verdict retry\|skip`, then `horon --resume <id> run "<message>"` when the run has exited. `horon run` prints the request id. Add `--tool-call-id <id>` when the command asks for it |
 
 ## Storage durability
 

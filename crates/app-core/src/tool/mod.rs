@@ -4,6 +4,9 @@ mod agentgrep;
 pub mod ambient;
 mod apply_patch;
 pub(crate) mod approval_override;
+mod approval_record;
+pub(crate) mod approval_subject;
+mod arg_error;
 mod arg_repair;
 mod arg_repair_record;
 pub(crate) mod artifacts;
@@ -25,6 +28,7 @@ mod communicate;
 mod config_edit_notice;
 mod consult;
 pub(crate) mod own_swarm_summary;
+use approval_subject::{ApprovalSubject, queued_tool_approval};
 pub(crate) use consult::{mark_session_consult_policy, session_is_consult};
 mod context_notes;
 mod conversation_search;
@@ -43,6 +47,7 @@ mod generated_guard;
 mod git_guard;
 mod goal;
 mod hashline_edit;
+mod home_paths;
 mod horon_agent_docs;
 pub mod inflight;
 mod invalid;
@@ -59,6 +64,7 @@ mod memory_reflect;
 mod memory_retain;
 mod minimizer;
 mod monitor;
+pub(crate) use monitor::awaited as awaited_monitors;
 mod name_suggestions;
 pub(crate) mod nested_agents;
 pub(crate) mod new_context;
@@ -110,6 +116,7 @@ pub(crate) use self::toolbox::{session_can_reach, take_direct_requests};
 pub(crate) use a2ui::A2UI_TOOL;
 mod undo;
 mod user_response;
+pub(crate) mod wake_note;
 mod webfetch;
 mod websearch;
 mod write;
@@ -167,27 +174,6 @@ pub(crate) fn forget_session_caches(session_id: &str) {
 
 use std::sync::{LazyLock, RwLock as StdRwLock};
 use tokio::sync::RwLock;
-
-/// Typed context for a refused tool call that has an actual queued request.
-#[derive(Debug)]
-pub(crate) struct QueuedToolApproval {
-    pub request_id: String,
-    message: String,
-}
-
-impl std::fmt::Display for QueuedToolApproval {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-fn queued_tool_approval(resolved_name: &str, reason: &str, request_id: String) -> anyhow::Error {
-    let message = format!(
-        "Tool '{resolved_name}' needs approval before it runs: {reason}. Request {request_id} \
-         is queued; answer it through the approval surface. Nothing was executed."
-    );
-    anyhow::Error::new(ToolRejected(message.clone())).context(QueuedToolApproval { request_id, message })
-}
 
 /// The four values every approval request is built from.
 ///
@@ -490,11 +476,20 @@ fn mark_accept_large_output(output: &mut ToolOutput) {
     }
 }
 
+/// Where the last attempt to connect a server stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpConnection {
+    Connecting,
+    Connected,
+    Failed(String),
+}
+
 /// Aliases are surface-dependent, but policy follows original identities for
 /// the lifetime of the registry, including aliases retired after a reconnect.
 struct McpPolicyIndex {
     current: HashMap<String, (String, String)>,
     history: HashMap<(String, String), HashSet<String>>,
+    connections: HashMap<String, McpConnection>,
     surface_version: tokio::sync::watch::Sender<u64>,
 }
 
@@ -503,6 +498,7 @@ impl Default for McpPolicyIndex {
         Self {
             current: HashMap::new(),
             history: HashMap::new(),
+            connections: HashMap::new(),
             surface_version: tokio::sync::watch::channel(0).0,
         }
     }
@@ -1297,16 +1293,6 @@ impl Registry {
         OPEN.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
     }
 
-    /// A stable key for the decision a call needs.
-    fn approval_key(session_id: &str, tool: &str, input: &Value, ctx: &ToolContext) -> String {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        serde_json::to_string(input).unwrap_or_default().hash(&mut hasher);
-        // Bind approval to the exact path, even if it contains non-UTF-8 bytes.
-        ctx.working_dir.hash(&mut hasher);
-        format!("{session_id}|{tool}|{:x}", hasher.finish())
-    }
-
     /// What the approval policy decided for this call, now.
     ///
     /// `None` means the call may proceed: either a request this decision opened
@@ -1337,6 +1323,7 @@ impl Registry {
 
         let system = crate::tool::ambient::shared_safety_system();
         let key = Self::approval_key(&ctx.session_id, resolved_name, input, ctx);
+        let subject = ApprovalSubject::of(ctx, input);
 
         // Claim the slot under one lock. Lookup and insert were separate before,
         // so two concurrent identical calls both missed and both enqueued, leaving
@@ -1354,6 +1341,16 @@ impl Registry {
                 }
             }
         };
+        // A request that an earlier process of this session opened, whose answer
+        // may have arrived after that process ended.
+        let claimed = claimed.or_else(|| {
+            let stored = Self::stored_approval_request(&key)?;
+            Self::open_approval_requests()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(key.clone(), stored.clone());
+            Some(stored)
+        });
 
         if let Some(request_id) = claimed {
             if request_id.is_empty() {
@@ -1367,7 +1364,7 @@ impl Registry {
                     .into(),
                 );
             }
-            if let Some(decision) = system.decision_for(&request_id) {
+            if let Some(decision) = Self::gate_decision(&system, &request_id) {
                 // An approval releases this call once and the key is dropped, so a
                 // second identical call asks again. A denial is different: it is
                 // the user saying no, and it has to keep holding. Dropping the key
@@ -1375,6 +1372,15 @@ impl Registry {
                 // fresh request, which also wrote the denied id back into the
                 // queue as if it were still pending.
                 if decision.approved {
+                    if let Err(error) = Self::spend_stored_approval(&request_id) {
+                        return Some(
+                            ToolRejected(format!(
+                                "Tool '{resolved_name}' was approved, but the approval could not be marked as used: \
+                                 {error}. Nothing was executed; retry."
+                            ))
+                            .into(),
+                        );
+                    }
                     let mut open = Self::open_approval_requests()
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1405,7 +1411,7 @@ impl Registry {
                 );
             }
             if system.pending_requests().iter().any(|request| request.id == request_id) {
-                return Some(queued_tool_approval(resolved_name, reason, request_id));
+                return Some(queued_tool_approval(resolved_name, reason, request_id, subject));
             }
         }
 
@@ -1431,14 +1437,14 @@ impl Registry {
                 Self::open_approval_requests()
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .insert(key, request_id.clone());
+                    .insert(key.clone(), request_id.clone());
                 // A durable record, written the way ambient's permission tool
                 // does, so `horon-agent approvals resolve` can answer this request
                 // from the CLI. Without one the CLI bails with "no blocked approval
                 // record for request id"; the failure was recorded in
                 // .omo/evidence/autonomous-approval-and-failover/task-f3-manual-qa.md
                 // before this gate existed, and this call is what removes it.
-                Self::record_blocked_approval(&ctx.session_id, &request_id);
+                Self::record_blocked_approval(ctx, &request_id, Some(&key));
                 // Emit the pending event so a client that already has a session
                 // event sink can render the prompt and answer through the existing
                 // `permission_decision` frame.
@@ -1457,9 +1463,10 @@ impl Registry {
                     &request_id,
                     resolved_name,
                     horon_agent_time::Timestamp::now() + horon_agent_time::Duration::seconds(1800),
+                    subject.clone(),
                 );
                 crate::safety::dispatch_permission_notification(resolved_name, &description, &request_id);
-                Some(queued_tool_approval(resolved_name, reason, request_id))
+                Some(queued_tool_approval(resolved_name, reason, request_id, subject))
             }
             // Defensive: `request_permission` reports `Queued` unconditionally
             // today and has no failure return. The arm stays so a future failure
@@ -1537,53 +1544,6 @@ impl Registry {
             run_id: None,
             expires_at: None,
             default_on_timeout: ApprovalDefault::Deny,
-        }
-    }
-
-    /// Write the durable record an external approver resolves against.
-    ///
-    /// `BlockedApprovalStore` is the same store ambient's `request_permission`
-    /// writes to, and `horon-agent approvals resolve` reads. A request queued by
-    /// this gate without a record is answerable only by whoever knows its id and
-    /// can send `permission_decision` directly.
-    ///
-    /// The record carries a terminal `outcome` so the ambient resume sweep leaves
-    /// it alone; see the field comment.
-    fn record_blocked_approval(session_id: &str, request_id: &str) {
-        use crate::ambient::{BlockedApproval, BlockedApprovalStore};
-
-        let Some(store) = BlockedApprovalStore::open_default().ok() else {
-            return;
-        };
-        let record = BlockedApproval {
-            session_id: session_id.to_string(),
-            request_id: request_id.to_string(),
-            created_at: horon_agent_time::Timestamp::now(),
-            // `wait: false` - the gate does not block the turn, so there is no
-            // waiter pid to lease.
-            //
-            // A terminal `outcome` keeps the ambient resume sweep's hands off this
-            // record. `classify_blocked_approval` (ambient/resume.rs:591) returns
-            // `Idle` for `resumed`, `denied`, `timeout_denied` and `expired`, and
-            // treats a recorded approval as `Resume` otherwise - which runs a whole
-            // resume turn. A reviewer read this chain and confirmed by mutation
-            // that the marker is what keeps the sweep out; a daemon run from
-            // approval through a resume turn was not performed.
-            //
-            // `expired` rather than `denied`: the marker says "no runner owns this",
-            // not "the user said no". `denied` would be a false claim about a
-            // decision, and the CLI's own update rules would not overwrite it.
-            //
-            // The gate does not need the runner: it reads the decision itself on
-            // the retry and applies it there. So this record exists to be resolvable
-            // from the CLI and to keep the sweep away from it.
-            outcome: Some("expired".to_string()),
-            ..BlockedApproval::default()
-        };
-        if let Err(error) = store.add(record) {
-            crate::logging::warn(&format!(
-                "approval record for request {request_id} could not be created: {error}"
-            ));
         }
     }
 
@@ -1907,14 +1867,14 @@ impl Registry {
                 None => {
                     drop(tools);
                     let available = self.advertised_tool_names().await;
-                    return Err(Self::unknown_tool_error(name, &available));
+                    return Err(self.unknown_tool_error(name, &available));
                 }
             }
         } else {
             // List available tools so the model can recover instead of
             // spiraling through hallucinated names like "ToolSearch" (#104).
             let available = self.advertised_tool_names().await;
-            return Err(Self::unknown_tool_error(name, &available));
+            return Err(self.unknown_tool_error(name, &available));
         };
         if is_eval {
             ctx.working_dir = Some(eval::working_dir(&ctx).await?);
@@ -1948,12 +1908,16 @@ impl Registry {
         // Repair against the tool's own schema before the gates read the input,
         // so an approval decision is made on what will actually run. Anything
         // the schema cannot prove is left alone and still fails in the tool.
-        let repaired = if is_custom {
+        let mut repaired = if is_custom {
             arg_repair::repair_recorded(&tool.parameters_schema(), input)
         } else {
             arg_repair::repair_for_tool(&tool, input)
         };
-        let input = arg_repair_record::record(&ctx, resolved_name, repaired);
+        let refused_arguments = std::mem::take(&mut repaired.refused);
+        let mut input = arg_repair_record::record(&ctx, resolved_name, repaired);
+        if !is_custom {
+            home_paths::expand_home_paths(resolved_name, &mut input);
+        }
         // Approval mode: the user's configured floor on friction, checked before
         // the `pre_tool` hook so a call that must ask is never observed by an
         // external gate as if it had been dispatched. The command-risk hard
@@ -1974,14 +1938,8 @@ impl Registry {
             // so they are consulted before the mode. A deny refuses the call here;
             // a prompt or allow travels into the evaluation, where a dual-confirm
             // class still outranks it.
-            let bash_pattern = if resolved_name == "bash" {
-                input
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .and_then(crate::approval::bash_pattern_verdict)
-            } else {
-                None
-            };
+            let bash_pattern = crate::approval::started_command(resolved_name, &input)
+                .and_then(|command| crate::approval::bash_pattern_verdict(&command));
             if let Some(verdict) = bash_pattern.as_ref()
                 && verdict.approval == crate::config::BashPatternApproval::Deny
             {
@@ -2119,8 +2077,12 @@ impl Registry {
         let mut fields = lifecycle::fields("start", name, resolved_name, &input, &ctx);
         crate::logging::event_info("TOOL_LIFECYCLE", lifecycle::borrowed(&fields));
 
+        let arguments = arg_error::Arguments::of(&input, refused_arguments);
         let execute_started_at = std::time::Instant::now();
-        let result = tool.execute(input, ctx.clone()).await;
+        let result = tool
+            .execute(input, ctx.clone())
+            .await
+            .map_err(|error| arguments.name_in(error));
         let execute_ms = lifecycle::observe_end(&ctx, resolved_name, result.is_ok(), execute_started_at.elapsed());
 
         // The `post_tool` observer fires as soon as the tool returns, before the
@@ -2414,7 +2376,7 @@ impl Registry {
     }
 
     /// Error for a name that resolves to no callable tool.
-    fn unknown_tool_error(requested: &str, available: &[String]) -> anyhow::Error {
+    fn unknown_tool_error(&self, requested: &str, available: &[String]) -> anyhow::Error {
         let names: Vec<&str> = available.iter().map(String::as_str).collect();
         let suggestions = Self::closest_tool_names(requested, &names);
         let mut msg = format!("Unknown tool: {requested}.");
@@ -2422,6 +2384,18 @@ impl Registry {
             msg.push_str(&format!(" Did you mean: {}?", suggestions.join(", ")));
         }
         msg.push_str(&format!(" Available tools: {}.", names.join(", ")));
+        let index = self.mcp_policy.read().unwrap_or_else(|e| e.into_inner());
+        for (server, connection) in &index.connections {
+            if requested.starts_with(&crate::mcp::dispatch_name(server, "")) {
+                msg.push_str(&match connection {
+                    McpConnection::Connected => continue,
+                    McpConnection::Failed(reason) => format!(" MCP server '{server}' is not connected: {reason}"),
+                    McpConnection::Connecting => {
+                        format!(" MCP server '{server}' is still connecting; try again in a moment.")
+                    }
+                });
+            }
+        }
         ToolRejected(msg).into()
     }
 
@@ -2460,11 +2434,33 @@ impl Registry {
                 let names = index.history.entry(identity).or_default();
                 names.insert(alias.clone());
                 names.insert(crate::mcp::dispatch_name(server, raw));
+                index.connections.insert(server.to_string(), McpConnection::Connected);
             }
         }
         index
             .surface_version
             .send_modify(|version| *version = version.wrapping_add(1));
+    }
+
+    /// Record where one connection attempt stands, for whoever waits for its tools.
+    fn record_mcp_connection(&self, server: &str, connection: McpConnection) {
+        let mut index = self.mcp_policy.write().unwrap_or_else(|e| e.into_inner());
+        index.connections.insert(server.to_string(), connection);
+        index
+            .surface_version
+            .send_modify(|version| *version = version.wrapping_add(1));
+    }
+
+    /// Where the last attempt to connect `server` stands, once one began.
+    pub fn mcp_connection(&self, server: &str) -> Option<McpConnection> {
+        let index = self.mcp_policy.read().unwrap_or_else(|e| e.into_inner());
+        index.connections.get(server).cloned()
+    }
+
+    /// Whether waiting for `server` can't bring its tools any more.
+    pub fn mcp_settled(&self, server: &str) -> bool {
+        let ended = !matches!(self.mcp_connection(server), None | Some(McpConnection::Connecting));
+        ended || self.has_mcp_tools_for_server(server)
     }
 
     /// Subscribe to notifications whenever this registry's MCP tool surface changes.
@@ -2773,12 +2769,11 @@ impl Registry {
             {
                 let config_servers: Vec<(String, crate::mcp::McpServerConfig)> = {
                     let manager = mcp_manager.read().await;
-                    manager
-                        .config()
-                        .servers
+                    let servers = &manager.config().servers;
+                    servers
                         .iter()
-                        .filter(|(_, cfg)| cfg.is_enabled())
-                        .map(|(name, cfg)| (name.clone(), cfg.clone()))
+                        .filter(|(n, c)| c.is_enabled() && crate::mcp::hosted::permits_server_config(n, c))
+                        .map(|(n, c)| (n.clone(), c.clone()))
                         .collect()
                 };
                 let mut advertised_tool_count = 0usize;
@@ -2838,6 +2833,7 @@ impl Registry {
                 let mut connections = futures::stream::FuturesUnordered::new();
                 for (name, config) in configs {
                     let manager = Arc::clone(&mcp_manager);
+                    registry.record_mcp_connection(&name, McpConnection::Connecting);
                     connections.push(async move {
                         let result = manager.read().await.connect(&name, &config).await;
                         (name, result)
@@ -2846,6 +2842,7 @@ impl Registry {
 
                 while let Some((name, result)) = connections.next().await {
                     if let Err(error) = result {
+                        registry.record_mcp_connection(&name, McpConnection::Failed(format!("{error:#}")));
                         crate::logging::event_rate_limited(
                             crate::logging::LogLevel::Error,
                             &format!("mcp_register_failed:{name}"),
@@ -2868,6 +2865,7 @@ impl Registry {
                     }
                     let connected = mcp_manager.read().await.connected_servers().await;
                     registry.refresh_mcp_tools(tools, &connected).await;
+                    registry.record_mcp_connection(&name, McpConnection::Connected);
 
                     // Reconcile the on-disk schema cache with the live schemas so the
                     // next spawn can advertise the up-to-date tools with zero cache

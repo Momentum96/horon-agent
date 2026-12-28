@@ -10,6 +10,7 @@
 //! that found out, so a connection keeps no idle worker per id it has seen.
 //! Notifications are handled immediately and never answered.
 
+use super::v2::held::PromptTicket;
 use super::v2::negotiate::AcpVersion;
 use super::*;
 use std::future::Future;
@@ -326,6 +327,44 @@ pub(super) struct IncomingRequest {
     pub(super) method: String,
     pub(super) params: Value,
     pub(super) cancel: Arc<CancelSignal>,
+    /// A v2 prompt's place among its session's prompts, taken when the request
+    /// was read.
+    pub(super) ticket: Option<PromptTicket>,
+}
+
+/// Deferred `[acp] tool_profile` resolution applied in `handle_initialize` once
+/// `clientInfo` is known, so Tern inherits `[tools] profile` (`core`) while
+/// other ACP clients keep `[acp] tool_profile` (`acp`).
+#[derive(Clone)]
+pub(super) struct DeferredToolProfile {
+    pub(super) acp_tool_profile: String,
+    pub(super) tern_fallback_profile: String,
+    applied: Arc<AtomicBool>,
+}
+
+impl DeferredToolProfile {
+    pub(super) fn new(acp_tool_profile: String, tern_fallback_profile: String) -> Self {
+        Self {
+            acp_tool_profile,
+            tern_fallback_profile,
+            applied: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn apply_once(&self, is_tern: bool) {
+        if self.applied.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let chosen = if is_tern {
+            self.tern_fallback_profile.trim()
+        } else {
+            self.acp_tool_profile.trim()
+        };
+        if !chosen.is_empty() {
+            crate::env::set_var("HORON_AGENT_TOOL_PROFILE", chosen);
+            crate::config::invalidate_config_cache();
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -335,6 +374,8 @@ pub(super) struct AcpRuntime {
     pub(super) inflight: Arc<InflightRequests>,
     session_queues: Arc<StdMutex<HashMap<String, mpsc::UnboundedSender<Job>>>>,
     pub(super) sessions: Arc<Mutex<HashMap<String, Arc<DaemonSession>>>>,
+    /// Held while a session whose daemon connection ended is attached again.
+    pub(super) reattaching: Arc<Mutex<()>>,
     /// `session/prompt` requests whose response is not written yet, by
     /// request id. Unlike the in-flight registry, an entry stays until the
     /// handler has returned.
@@ -354,6 +395,9 @@ pub(super) struct AcpRuntime {
     /// `None` reads the host-local session catalog; `Some` is a scripted one
     /// (tests).
     pub(super) session_catalog: Option<SessionCatalog>,
+    /// Set by `run_acp_command` when neither `--tool-profile` nor an explicit
+    /// `[acp] tool_profile` was configured; resolved during `initialize`.
+    pub(super) deferred_tool_profile: Option<DeferredToolProfile>,
 }
 
 /// One session's request FIFO: the entry in [`AcpRuntime::session_queues`] and
@@ -406,6 +450,7 @@ impl AcpRuntime {
             inflight: Arc::default(),
             session_queues: Arc::default(),
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            reattaching: Arc::default(),
             prompts: Arc::default(),
             ready: Arc::default(),
             profile,
@@ -416,6 +461,7 @@ impl AcpRuntime {
             attach_bounds: AttachBounds::default(),
             daemon_connector: None,
             session_catalog: None,
+            deferred_tool_profile: None,
         }
     }
 
@@ -470,6 +516,22 @@ impl AcpRuntime {
         self.connection
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// True when the connected ACP client is Tern (`clientInfo.name == "tern"`
+    /// in v1 or `info.name == "tern"` in v2).
+    pub(super) fn is_tern_client(&self) -> bool {
+        let connection = self.lock_connection();
+        tern::is_tern_client_info(connection.client_info.as_ref())
+    }
+
+    /// True when this process should run native Rust Tern card & live-event
+    /// presentation directly (Tern client without an external `acp.py` proxy
+    /// requesting `taskTranscript`).
+    pub(super) fn native_tern_presentation(&self) -> bool {
+        let connection = self.lock_connection();
+        tern::is_tern_client_info(connection.client_info.as_ref())
+            && !tern::client_requested_task_transcript(&connection.client_capabilities)
     }
 
     async fn on_request(&self, id: Value, method: String, params: Value) -> Result<()> {
@@ -550,6 +612,12 @@ impl AcpRuntime {
                 .insert(key.clone(), (session_id.clone(), Arc::clone(&cancel)));
             key
         });
+        // The jobs below run in no particular order, so the prompts of a v2
+        // session queue here, in the order they arrived.
+        let ticket = match session_id.as_deref() {
+            Some(session_id) if prompt.is_some() => self.prompt_ticket(session_id).await,
+            _ => None,
+        };
         let ordered_session = match method.as_str() {
             "session/prompt" | "session/cancel" => None,
             _ => session_id,
@@ -563,6 +631,7 @@ impl AcpRuntime {
                     method,
                     params,
                     cancel,
+                    ticket,
                 })
                 .await;
             if let Some(key) = prompt {
@@ -577,6 +646,11 @@ impl AcpRuntime {
             }
         }
         Ok(())
+    }
+
+    async fn prompt_ticket(&self, session_id: &str) -> Option<PromptTicket> {
+        let session = self.sessions.lock().await.get(session_id).cloned()?;
+        session.v2.get().map(PromptTicket::take_a_number)
     }
 
     fn enqueue_for_session(&self, session_id: String, job: Job) {
@@ -752,13 +826,24 @@ impl AcpRuntime {
             AcpVersion::V2 => "capabilities",
         };
         a2ui::attach_initialize_a2ui_capability(&mut result, out_capabilities_key, a2ui_capabilities.as_ref());
+        let client_info = params.get(info_key).cloned();
+        let is_tern = tern::is_tern_client_info(client_info.as_ref());
         {
             let mut connection = self.lock_connection();
             connection.initialized = true;
             connection.version = Some(version);
             connection.client_capabilities = capabilities;
-            connection.client_info = params.get(info_key).cloned();
+            connection.client_info = client_info;
             connection.a2ui_capabilities = a2ui_capabilities;
+        }
+        if let Some(deferred) = &self.deferred_tool_profile {
+            deferred.apply_once(is_tern);
+        }
+        if is_tern
+            && self.daemon_connector.is_none()
+            && let Err(err) = self.check_readiness().await
+        {
+            crate::logging::info(&format!("ACP: Tern readiness warm-up deferred: {err:#}"));
         }
         self.peer
             .write_value(json!({ "jsonrpc": "2.0", "id": id, "result": result }))

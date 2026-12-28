@@ -21,6 +21,8 @@ pub mod allocator;
 pub mod background_progress;
 mod bridge;
 pub mod credentials;
+mod daemon_link;
+pub use daemon_link::register_daemon_starter;
 mod degradation_receipts;
 mod irc_notice;
 mod message_content;
@@ -312,8 +314,19 @@ where
     // that gave up while starting, not a protocol mistake: end the connection
     // silently. Reporting it would litter the log of a server that every launch
     // probes, and the peer is already gone, so no error frame can reach it.
-    if read_frame(&mut reader, &mut line).await? == 0 {
-        return Ok(());
+    match read_frame(&mut reader, &mut line).await {
+        Ok(0) => return Ok(()),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+            let frame = ServerFrame::event(ApiEvent::Error {
+                code: ErrorCode::InvalidRequest,
+                message: format!("first frame must be a valid UTF-8 JSON `hello`: {error}"),
+                details: None,
+            });
+            write_json_line(&mut write_half, &frame).await?;
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
     }
     // A malformed first frame used to abort the task, closing the connection
     // with no reply at all: the client saw only an EOF and could not tell a
@@ -332,8 +345,19 @@ where
     };
     let reply_to = hello["id"].as_u64().unwrap_or(0);
     let client_name = hello["client"].as_str().unwrap_or_default();
-    let compatible = hello["req"] == "hello"
-        && hello["min_version"].as_u64().unwrap_or(0) <= u64::from(API_VERSION_MAJOR)
+    if hello["req"] != "hello" {
+        let frame = ServerFrame::reply(
+            reply_to,
+            ApiEvent::Error {
+                code: ErrorCode::InvalidRequest,
+                message: "first frame must be a `hello` request".to_string(),
+                details: None,
+            },
+        );
+        write_json_line(&mut write_half, &frame).await?;
+        return Ok(());
+    }
+    let compatible = hello["min_version"].as_u64().unwrap_or(0) <= u64::from(API_VERSION_MAJOR)
         && hello["max_version"].as_u64().unwrap_or(0) >= u64::from(API_VERSION_MAJOR);
     if !compatible {
         let frame = ServerFrame::reply(
@@ -357,7 +381,7 @@ where
     // indistinguishable from a hung client: the Windows ConPTY smoke drew
     // nothing for ninety seconds while the real state was a bridge with no
     // daemon behind it.
-    let legacy = match Stream::connect(&legacy_socket).await {
+    let legacy = match daemon_link::dial(&legacy_socket).await {
         Ok(stream) => stream,
         Err(error) => {
             let frame = ServerFrame::reply(
@@ -365,7 +389,7 @@ where
                 ApiEvent::Error {
                     code: ErrorCode::Internal,
                     message: format!(
-                        "the harness API bridge cannot reach the horon-agent daemon at {}: {error}",
+                        "the harness API bridge cannot reach the horon-agent daemon at {}: {error}; `horon server start` starts it",
                         legacy_socket.display()
                     ),
                     details: None,
@@ -439,8 +463,7 @@ where
     write_json_line(&mut write_half, &hello_ok).await?;
 
     // 2. Dial the legacy daemon for this client.
-    let (legacy_read, mut legacy_write) = legacy.into_split();
-    let mut legacy_reader = BufReader::new(legacy_read);
+    let mut daemon = daemon_link::DaemonLink::new(legacy, legacy_socket.clone(), write_deadline);
 
     let mut state = translate::BridgeState::with_crash_on_disconnect(client_name.starts_with("horon-agent-desktop-"));
     state.session_tools_supported = session_tools_supported;
@@ -691,19 +714,11 @@ where
                         state.request_envelope_bytes = None;
                         let heavy = allocator::request_is_heavy(&request);
                         drop(request);
+                        daemon.begin_request();
                         for out in outbound {
                             match out {
                                 translate::Outbound::Legacy(value) => {
-                                    // The daemon is a local peer that always reads,
-                                    // but an open socket with a wedged process
-                                    // behind it must not park this loop either: the
-                                    // same deadline bounds a daemon write, and its
-                                    // expiry ends the connection with a named
-                                    // outcome.
-                                    if let Err(outcome) =
-                                        write_json_line_bounded(&mut legacy_write, &value, write_deadline)
-                                            .await
-                                    {
+                                    if let Err(outcome) = daemon.send(value, state.session_id.is_some()).await {
                                         break 'translate Ok(outcome);
                                     }
                                 }
@@ -723,16 +738,34 @@ where
                     // Wakes the loop when the ordinary queue drains, so a daemon
                     // stream resumes without polling.
                     _ = queue.wait_for_data_room(), if !can_read_legacy => {}
-                    n = read_frame_bytes(&mut legacy_reader, &mut legacy_frame), if can_read_legacy => {
-                        if n? == 0 {
+                    n = read_frame_bytes(&mut daemon.reader, &mut legacy_frame), if can_read_legacy => {
+                        // A daemon that closes with a request unread resets the
+                        // connection instead of ending it.
+                        let ended = match &n {
+                            Ok(n) => *n == 0,
+                            Err(error) => error.kind() == std::io::ErrorKind::ConnectionReset,
+                        };
+                        if ended {
+                            let mut message = "daemon connection closed".to_string();
+                            if state.session_id.is_none() && !daemon.answered_ids().any(|id| state.awaits_reply(id)) {
+                                match daemon.redial().await {
+                                    Ok(true) => {
+                                        legacy_frame.clear();
+                                        continue;
+                                    }
+                                    Ok(false) => {}
+                                    Err(error) => message = format!("{message}: {error}"),
+                                }
+                            }
                             let frame = ServerFrame::event(ApiEvent::Error {
                                 code: ErrorCode::Internal,
-                                message: "daemon connection closed".into(),
+                                message,
                                 details: None,
                             });
                             send_terminal_frame!('translate, frame);
                             break 'translate Ok(writer::CloseOutcome::Complete);
                         }
+                        n?;
                         if legacy_frame.iter().all(u8::is_ascii_whitespace) {
                             legacy_frame.clear();
                             continue;
@@ -747,37 +780,40 @@ where
                                 continue;
                             }
                         };
-                        // Only a few replies read persisted session files. Streaming
-                        // deltas are pure translation, and routing each one through
-                        // block_in_place handed the worker core to a fresh blocking
-                        // thread per event: a busy session grew the bridge to 69 idle
-                        // threads, each pinning its own allocator arena.
-                        let frames = if translate::legacy_event_may_block(&event) {
-                            tokio::task::block_in_place(|| state.legacy_event_to_api(&event))
-                        } else {
-                            state.legacy_event_to_api(&event)
-                        };
-                        // The daemon stamps every event it writes with the
-                        // observation owner's sequence. It travels with the
-                        // frames this event produced, so a client can order
-                        // live events against the snapshot it was given.
-                        let seq = event["seq"].as_u64();
-                        drop(event);
-                        for frame in frames {
-                            if frame.event.required_capability().is_some_and(|cap| {
-                                OPT_IN_EVENT_CAPABILITIES.contains(&cap) && !event_capabilities.contains(&Some(cap))
-                            }) {
-                                continue;
-                            }
-                            if matches!(
-                                frame.event,
-                                ApiEvent::Snapshot { .. } | ApiEvent::SnapshotMarker { .. }
-                            ) {
-                                send_snapshot_frame!('translate, frame);
-                            } else if frame.reply_to.is_some() {
-                                send_frame!('translate, frame);
+                        for event in state.in_attach_order(event) {
+                            // Only a few replies read persisted session files. Streaming
+                            // deltas are pure translation, and routing each one through
+                            // block_in_place handed the worker core to a fresh blocking
+                            // thread per event: a busy session grew the bridge to 69 idle
+                            // threads, each pinning its own allocator arena.
+                            let frames = if translate::legacy_event_may_block(&event) {
+                                tokio::task::block_in_place(|| state.legacy_event_to_api(&event))
                             } else {
-                                send_stream_frame!('translate, frame, seq);
+                                state.legacy_event_to_api(&event)
+                            };
+                            daemon.observe(&event, state.session_id.is_some());
+                            // The daemon stamps every event it writes with the
+                            // observation owner's sequence. It travels with the
+                            // frames this event produced, so a client can order
+                            // live events against the snapshot it was given.
+                            let seq = event["seq"].as_u64();
+                            drop(event);
+                            for frame in frames {
+                                if frame.event.required_capability().is_some_and(|cap| {
+                                    OPT_IN_EVENT_CAPABILITIES.contains(&cap) && !event_capabilities.contains(&Some(cap))
+                                }) {
+                                    continue;
+                                }
+                                if matches!(
+                                    frame.event,
+                                    ApiEvent::Snapshot { .. } | ApiEvent::SnapshotMarker { .. }
+                                ) {
+                                    send_snapshot_frame!('translate, frame);
+                                } else if frame.reply_to.is_some() {
+                                    send_frame!('translate, frame);
+                                } else {
+                                    send_stream_frame!('translate, frame, seq);
+                                }
                             }
                         }
                         if large {

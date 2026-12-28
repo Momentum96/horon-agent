@@ -25,7 +25,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError, channel, sync_channel};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // `ConnectOptions` lives in its own module because this file is at the size
 // budget; re-exported here so every path that named it keeps working.
@@ -220,6 +220,10 @@ impl Drop for EventStream {
         }
     }
 }
+
+/// How long a client that may start the runtime keeps trying while the bridge
+/// it reached is on its way out.
+const LEAVING_BRIDGE: Duration = Duration::from_secs(3);
 
 /// Default ordinary budget for [`HoronAgentClient::events`].
 const DEFAULT_EVENT_BUFFER_EVENTS: usize = 10_000;
@@ -531,14 +535,33 @@ impl HoronAgentClient {
     /// plugin, a status dashboard. It shares the user's live sessions.
     pub fn connect(options: ConnectOptions) -> Result<Self> {
         let path = options.socket_path.clone().unwrap_or_else(api_socket_path);
-        if options.ensure_runtime {
-            let launch_options = LaunchOptions {
-                api_socket: options.socket_path.clone(),
-                ..LaunchOptions::default()
-            };
-            ensure_runtime(&launch_options, &|_| {})?;
+        let deadline = Instant::now() + LEAVING_BRIDGE;
+        loop {
+            if options.ensure_runtime {
+                let launch_options = LaunchOptions {
+                    api_socket: options.socket_path.clone(),
+                    ..LaunchOptions::default()
+                };
+                ensure_runtime(&launch_options, &|_| {})?;
+            }
+            let connected = UnixTransport::connect(&path)
+                .and_then(|transport| Self::over(Box::new(transport), &options, path.clone(), true, None));
+            match connected {
+                // A bridge ends with the client that started it, so one that was
+                // just told to stop can take this connection and drop it unread.
+                Err(error)
+                    if options.ensure_runtime
+                        && matches!(
+                            error.kind,
+                            ErrorKind::Disconnected | ErrorKind::Transport | ErrorKind::ConnectFailed { .. }
+                        )
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                connected => return connected,
+            }
         }
-        Self::over(Box::new(UnixTransport::connect(&path)?), &options, path, true, None)
     }
 
     /// Connect over a caller-supplied transport. The seam tests use.
@@ -978,7 +1001,7 @@ impl HoronAgentClient {
         // Subscribe *before* writing: an ack that lands between the write and
         // the subscribe would otherwise be missed and time out a healthy turn.
         let stream = wait_for_accept.map(|_| self.events(Some(session_id)));
-        self.notify(ApiRequest::SendMessage {
+        let request = ApiRequest::SendMessage {
             session_id: session_id.to_string(),
             content: content.to_string(),
             system_reminder: system_reminder
@@ -988,18 +1011,45 @@ impl HoronAgentClient {
             images,
             no_reply: false,
             expected_run_id: None,
-        })?;
-        if let (Some(stream), Some(timeout)) = (stream, wait_for_accept) {
-            let deadline = std::time::Instant::now() + timeout;
-            while let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) {
-                match stream.next_timeout(remaining) {
-                    // Returning on timeout rather than failing keeps a missing
-                    // ack from failing an otherwise healthy turn: the stream is
-                    // the source of truth.
-                    None => break,
-                    Some(ApiEvent::MessageAccepted { .. }) => break,
-                    Some(_) => continue,
-                }
+        };
+        let (Some(stream), Some(timeout)) = (stream, wait_for_accept) else {
+            return self.notify(request);
+        };
+        // An accepted message gets no reply, so only a refusal answers it.
+        let (tx, refusal) = channel();
+        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        self.inner.pending.lock().map_err(poisoned)?.insert(id, tx);
+        let sent = self
+            .write(ClientFrame::new(id, request))
+            .and_then(|()| self.await_acceptance(&stream, &refusal, timeout, session_id));
+        self.inner.pending.lock().map_err(poisoned)?.remove(&id);
+        sent
+    }
+
+    /// Wait until the agent has the message, the harness refuses it, or
+    /// `timeout` passes. Returning on timeout rather than failing keeps a
+    /// missing ack from failing an otherwise healthy turn: the stream is the
+    /// source of truth.
+    fn await_acceptance(
+        &self,
+        stream: &EventStream,
+        refusal: &Receiver<ServerFrame>,
+        timeout: Duration,
+        session_id: &str,
+    ) -> Result<()> {
+        const REFUSAL_CHECK: Duration = Duration::from_millis(50);
+        let deadline = std::time::Instant::now() + timeout;
+        while let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) {
+            if let Some(ApiEvent::MessageAccepted { .. }) = stream.next_timeout(remaining.min(REFUSAL_CHECK)) {
+                break;
+            }
+            if let Ok(frame) = refusal.try_recv()
+                && let ApiEvent::Error { code, message, details } = frame.event
+            {
+                return Err(Error::from_frame(code, message, details, Some(session_id)));
+            }
+            if self.is_closed() {
+                return Err(self.disconnect_error());
             }
         }
         Ok(())
@@ -1993,9 +2043,16 @@ impl HoronAgentClient {
         )?;
         let mut result = TurnResult::default();
         let mut text_stream = TextCollector::default();
+        // The end of a turn before this one may still have been on its way when
+        // the message was sent. It answers nothing here.
+        let mut stale = stream.buffer.events_before_acceptance();
         while let Some(event) = stream.next() {
             if let Some(on_event) = &options.on_event {
                 on_event(&event);
+            }
+            if stale > 0 {
+                stale -= 1;
+                continue;
             }
             match event {
                 ApiEvent::TextDelta { text, message_id, .. } => {
@@ -2038,7 +2095,14 @@ impl HoronAgentClient {
                         cache_creation_input,
                     })
                 }
-                ApiEvent::PermissionRequest { request_id, .. } if options.auto_approve => {
+                // The daemon asks with `ApprovalPending`; `PermissionRequest` is the older frame.
+                // With `message_pending` another client's turn asks, and that client answers.
+                ApiEvent::PermissionRequest { request_id, .. }
+                | ApiEvent::ApprovalPending {
+                    request_id,
+                    message_pending: false,
+                    ..
+                } if options.auto_approve => {
                     self.respond_to_permission(session_id, &request_id, PermissionDecision::Allow)?;
                 }
                 ApiEvent::TurnStopped { reason, message, .. } => {
@@ -2053,6 +2117,13 @@ impl HoronAgentClient {
                     ..
                 } => {
                     crate::a2ui::push_envelope(&mut result, tool_call_id, sequence, envelope, fallback_text);
+                }
+                // Another client's turn ran first: none of it answers this message.
+                ApiEvent::TurnDone {
+                    message_pending: true, ..
+                } => {
+                    result = TurnResult::default();
+                    text_stream = TextCollector::default();
                 }
                 ApiEvent::TurnDone { .. } => {
                     text_stream.finish(&mut result);
@@ -2371,6 +2442,7 @@ fn event_session(event: &ApiEvent) -> Option<&str> {
         | KvCacheMiss { session_id, .. }
         | TurnDone { session_id, .. }
         | SoftInterruptInjected { session_id, .. }
+        | PeerUserMessage { session_id, .. }
         | TurnStopped { session_id, .. }
         | BackgroundProgress { session_id, .. }
         | BackgroundOutput { session_id, .. }

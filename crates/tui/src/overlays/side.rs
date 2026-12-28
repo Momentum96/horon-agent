@@ -276,7 +276,7 @@ impl SideOverlay {
                 .map(Cow::Borrowed)
                 .unwrap_or(Cow::Borrowed(i18n::screen(self.lang, ScreenKey::SideAnswering))),
             State::Done => Cow::Borrowed(i18n::screen(self.lang, ScreenKey::SideDone)),
-            State::Failed(message) => Cow::Borrowed(message.as_str()),
+            State::Failed(message) => i18n::command_failure(self.lang, message.as_str()),
         }
     }
 
@@ -367,13 +367,14 @@ pub fn draw(frame: &mut Frame<'_>, area: Rect, overlay: &mut SideOverlay, theme:
     // stray transcript character beside the border would look like part of it.
     frame.render_widget(Clear, area);
     if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
+        let hidden = crate::wrap::wrap_line(
+            &Line::from(Span::styled(
                 format!(" {}", i18n::screen(lang, ScreenKey::SideHidden)),
                 Style::default().fg(theme.core.muted),
-            ))),
-            area,
+            )),
+            usize::from(area.width).max(1),
         );
+        frame.render_widget(Paragraph::new(hidden), area);
         return;
     }
     let width = area.width.saturating_sub(2).min(96);
@@ -416,13 +417,36 @@ pub fn draw(frame: &mut Frame<'_>, area: Rect, overlay: &mut SideOverlay, theme:
     }
 
     let question_len = ensure_question_lines(overlay, content.width, theme).len();
-    let q_rows = u16::try_from(question_len.clamp(1, 4)).unwrap_or(1);
-    let notices = overlay.notices.len().min(NOTICE_ROWS);
+    let max_q_rows = usize::from(content.height.saturating_sub(2)).clamp(1, 4);
+    let q_rows = u16::try_from(question_len.clamp(1, max_q_rows)).unwrap_or(1);
+    let max_notice_rows = usize::from(content.height.saturating_sub(q_rows.saturating_add(2))).min(NOTICE_ROWS);
+    let warning = Style::default().fg(theme.core.warning);
+    let warning_prefix = format!("{} ", symbols.warning);
+    let warning_indent = unicode_width::UnicodeWidthStr::width(warning_prefix.as_str());
+    let wrap_width = usize::from(content.width.max(1));
+    let mut wrapped_notices: Vec<Line<'static>> = overlay
+        .notices
+        .iter()
+        .flat_map(|line| {
+            let clean = look::sanitize_inline(line).into_owned();
+            wrap_indented(
+                &Line::from(vec![
+                    Span::styled(warning_prefix.clone(), warning),
+                    Span::styled(clean, warning),
+                ]),
+                wrap_width,
+                warning_indent,
+            )
+        })
+        .collect();
+    let notices_in_footer = !wrapped_notices.is_empty() && wrapped_notices.len() <= max_notice_rows;
+    let footer_notice_rows = if notices_in_footer { wrapped_notices.len() } else { 0 };
+    let overflow_notices = !wrapped_notices.is_empty() && !notices_in_footer;
     let layout = Layout::vertical([
         Constraint::Length(q_rows),
         Constraint::Length(1),
         Constraint::Min(1),
-        Constraint::Length(u16::try_from(notices).unwrap_or(0)),
+        Constraint::Length(u16::try_from(footer_notice_rows).unwrap_or(0)),
     ]);
     let [question_area, status_area, body_area, notice_area] = layout.areas(content);
 
@@ -434,12 +458,13 @@ pub fn draw(frame: &mut Frame<'_>, area: Rect, overlay: &mut SideOverlay, theme:
         State::Failed(_) => Style::default().fg(theme.core.error),
         _ => Style::default().fg(theme.core.muted).add_modifier(Modifier::ITALIC),
     };
-    let status = look::truncate_text(
-        &overlay.status_line(),
-        usize::from(status_area.width).saturating_sub(2),
-        symbols.ellipsis,
-    )
-    .into_owned();
+    let raw_status = overlay.status_line().into_owned();
+    let clean_status = look::sanitize_inline(&raw_status).into_owned();
+    let mark_width = crate::wrap::drawn_width(mark.as_str()) + 1;
+    let status_budget = usize::from(status_area.width).saturating_sub(mark_width);
+    let status_truncated =
+        matches!(&overlay.state, State::Failed(_)) && crate::wrap::drawn_width(clean_status.as_str()) > status_budget;
+    let status = look::truncate_text(&clean_status, status_budget, symbols.ellipsis).into_owned();
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(mark, mark_style),
@@ -449,36 +474,57 @@ pub fn draw(frame: &mut Frame<'_>, area: Rect, overlay: &mut SideOverlay, theme:
         status_area,
     );
 
-    ensure_answer_rows(overlay, body_area.width.max(1), theme);
-    let total_rows = overlay.answer_cache.rows.len();
-    overlay.rows = total_rows;
-    overlay.height = usize::from(body_area.height);
-    let top = overlay.top();
-    let slice_top = top.min(usize::from(u16::MAX));
-    let visible_end = slice_top.saturating_add(overlay.height).min(total_rows);
-    let visible = if slice_top < visible_end {
-        overlay.answer_cache.rows[slice_top..visible_end].to_vec()
+    if status_truncated || overflow_notices {
+        let body_width = usize::from(body_area.width.max(1));
+        let mut combined: Vec<Line<'static>> = if overlay.answer.is_empty() && status_truncated {
+            Vec::new()
+        } else {
+            ensure_answer_rows(overlay, body_area.width.max(1), theme);
+            overlay.answer_cache.rows.clone()
+        };
+        if status_truncated {
+            let error_style = Style::default().fg(theme.core.error);
+            let wrapped_error = wrap_indented(&Line::from(Span::styled(clean_status, error_style)), body_width, 0);
+            if !combined.is_empty() {
+                combined.push(Line::default());
+            }
+            combined.extend(wrapped_error);
+        }
+        if overflow_notices {
+            if !combined.is_empty() {
+                combined.push(Line::default());
+            }
+            combined.extend(std::mem::take(&mut wrapped_notices));
+        }
+        let total_rows = combined.len();
+        overlay.rows = total_rows;
+        overlay.height = usize::from(body_area.height);
+        let top = overlay.top();
+        let slice_top = top.min(usize::from(u16::MAX));
+        let visible_end = slice_top.saturating_add(overlay.height).min(total_rows);
+        let visible = if slice_top < visible_end {
+            combined[slice_top..visible_end].to_vec()
+        } else {
+            Vec::new()
+        };
+        frame.render_widget(Paragraph::new(visible), body_area);
     } else {
-        Vec::new()
-    };
-    frame.render_widget(Paragraph::new(visible), body_area);
-
-    if notices > 0 {
-        // The newest notices are the ones that explain the current state, so
-        // the oldest are dropped when the list is longer than the rows kept
-        // for them.
-        let start = overlay.notices.len().saturating_sub(notices);
-        let warning = Style::default().fg(theme.core.warning);
-        let lines: Vec<Line<'static>> = overlay.notices[start..]
-            .iter()
-            .map(|line| {
-                Line::from(vec![
-                    Span::styled(format!("{} ", symbols.warning), warning),
-                    Span::styled(line.clone(), warning),
-                ])
-            })
-            .collect();
-        frame.render_widget(Paragraph::new(lines), notice_area);
+        ensure_answer_rows(overlay, body_area.width.max(1), theme);
+        let total_rows = overlay.answer_cache.rows.len();
+        overlay.rows = total_rows;
+        overlay.height = usize::from(body_area.height);
+        let top = overlay.top();
+        let slice_top = top.min(usize::from(u16::MAX));
+        let visible_end = slice_top.saturating_add(overlay.height).min(total_rows);
+        let visible = if slice_top < visible_end {
+            overlay.answer_cache.rows[slice_top..visible_end].to_vec()
+        } else {
+            Vec::new()
+        };
+        frame.render_widget(Paragraph::new(visible), body_area);
+    }
+    if notices_in_footer {
+        frame.render_widget(Paragraph::new(wrapped_notices), notice_area);
     }
 }
 
@@ -576,10 +622,11 @@ fn ensure_answer_rows(overlay: &mut SideOverlay, width: u16, theme: &Theme) {
             _ => i18n::screen(lang, ScreenKey::SideWaiting),
         };
         if !placeholder.is_empty() {
-            c.rows.push(Line::from(Span::styled(
+            let styled = Line::from(Span::styled(
                 placeholder,
                 Style::default().fg(muted_color).add_modifier(Modifier::ITALIC),
-            )));
+            ));
+            c.rows.extend(wrap_indented(&styled, usize::from(width), 0));
             c.has_placeholder = true;
         }
     }
@@ -702,5 +749,120 @@ mod tests {
         let buffer = render(&mut side, 40, 6, SymbolPreset::Unicode);
         let rows = self::rows(&buffer);
         assert!(rows[0].contains("side question hidden"), "{rows:?}");
+    }
+
+    #[test]
+    fn status_and_notices_strip_ansi_and_narrow_waiting_placeholder_wraps() {
+        let mut side = SideOverlay::starting(1, "질문".to_string(), None);
+        side.set_language(horon_agent_tool_types::Language::Ko);
+        side.notice("\x1b[33m경고메시지\x1b[0m\n둘째줄".to_string());
+        let narrow = rows(&render(&mut side, 22, 12, SymbolPreset::Unicode)).join("\n");
+        let narrow_compact = narrow.replace(['\n', ' ', '│'], "");
+        assert!(!narrow.contains("[33m") && !narrow.contains("[0m"), "{narrow}");
+        assert!(
+            narrow_compact.contains("경고메시지둘째줄"),
+            "narrow wrapped notice must keep full text without truncation:\n{narrow}"
+        );
+        // "(답을 기다리는 중)" wraps cleanly across two rows rather than clipping at narrow width
+        assert!(
+            narrow.replace(' ', "").contains("(답을기다리는") && narrow.replace(' ', "").contains("중)"),
+            "{narrow}"
+        );
+
+        // Long TurnStopped mid-stream notice on a narrow 34x12 pane wraps in full without `…`.
+        let mut notice_side = SideOverlay::starting(3, "주의 테스트".to_string(), None);
+        notice_side.set_language(horon_agent_tool_types::Language::Ko);
+        notice_side.started("s_notice".to_string());
+        notice_side.append("부분 답변 본문입니다.");
+        notice_side.notice(
+            "응답이 중단되었습니다: 공급자 속도 제한을 초과하여 곁가지 답변 생성을 끝까지 완료하지 못했습니다"
+                .to_string(),
+        );
+        let notice_rows = rows(&render(&mut notice_side, 34, 12, SymbolPreset::Unicode));
+        let notice_body = notice_rows[1..notice_rows.len() - 1].join("\n");
+        let notice_compact = notice_body.replace(['\n', ' ', '│'], "");
+        assert!(
+            notice_compact.contains("끝까지완료하지못했습니다"),
+            "long notice tail must wrap without truncation on 34x12:\n{notice_body}"
+        );
+        assert!(
+            !notice_body.contains('…'),
+            "long notice must not be truncated with ellipsis:\n{notice_body}"
+        );
+
+        side.failed("\x1b[31m실패원인\x1b[0m\n세부".to_string());
+        let failed = rows(&render(&mut side, 60, 12, SymbolPreset::Unicode)).join("\n");
+        assert!(!failed.contains("[31m") && !failed.contains("[0m"), "{failed}");
+        assert!(failed.replace(' ', "").contains("실패원인세부"), "{failed}");
+
+        // Long failure messages that truncate in the 1-line header must wrap in full inside the body.
+        side.failed(
+            "하네스 연결이 실패했습니다: 세션 저장소 경로 접근 권한이 부족하여 곁가지 세션을 만들 수 없습니다"
+                .to_string(),
+        );
+        let narrow_fail = rows(&render(&mut side, 34, 12, SymbolPreset::Unicode)).join("\n");
+        let narrow_fail_compact = narrow_fail.replace(['\n', ' ', '│'], "");
+        assert!(
+            narrow_fail_compact.contains("곁가지세션을만들수없습니다"),
+            "long failure tail must remain readable in body:\n{narrow_fail}"
+        );
+
+        // Even after partial streamed answer text, a truncated long failure must remain readable in the body.
+        let mut mid_fail = SideOverlay::starting(2, "부분 실패 질문".to_string(), None);
+        mid_fail.set_language(horon_agent_tool_types::Language::Ko);
+        mid_fail.started("s_mid".to_string());
+        mid_fail.append("부분적으로 생성된 한국어 답변입니다.");
+        mid_fail
+            .failed("업스트림 스트림 연결이 중단되었습니다: 매우 긴 오류 메시지의 끝부분확인꼬리입니다".to_string());
+        let mid_text = rows(&render(&mut mid_fail, 34, 12, SymbolPreset::Unicode)).join("\n");
+        let mid_compact = mid_text.replace(['\n', ' ', '│'], "");
+        assert!(
+            mid_compact.contains("끝부분확인꼬리입니다"),
+            "mid-stream failure tail must stay readable alongside partial answer:\n{mid_text}"
+        );
+
+        // A short footer notice must stay visible alongside a truncated long failure,
+        // and standard command-failure prefixes localize in the open overlay.
+        let mut both = SideOverlay::starting(4, "함께 표시".to_string(), None);
+        both.set_language(horon_agent_tool_types::Language::Ko);
+        both.notice("짧은 주의".to_string());
+        both.failed(
+            "could not start the side question: 세션 저장소 경로 접근 권한이 부족하여 곁가지 세션을 만들 수 없습니다"
+                .to_string(),
+        );
+        let both_text = rows(&render(&mut both, 34, 12, SymbolPreset::Unicode)).join("\n");
+        let both_compact = both_text.replace(['\n', ' ', '│'], "");
+        assert!(
+            both_compact.contains("짧은주의"),
+            "short footer notice disappeared when failure status truncated:\n{both_text}"
+        );
+        assert!(
+            both_compact.contains("곁가지질문을시작할수없습니다") && both_compact.contains("만들수없습니다"),
+            "open overlay failure must localize prefix and wrap full tail:\n{both_text}"
+        );
+
+        // At minimum short height (34x8 -> content height 6, 4-row question leaves
+        // max_notice_rows == 0 and body height 1), truncated failure + overflow notice
+        // must stay scrollable without panicking or losing text.
+        let mut tiny = SideOverlay::starting(
+            5,
+            "아주 긴 질문이 여러 줄을 차지해도 최소 높이에서 본문과 오버플로 주의문구가 스크롤되어야 합니다"
+                .to_string(),
+            None,
+        );
+        tiny.set_language(horon_agent_tool_types::Language::Ko);
+        tiny.notice("짧은 높이 오버플로 주의문구입니다".to_string());
+        tiny.failed("매우 긴 실패 메시지가 짧은 높이에서 본문으로 접혀 표시됩니다".to_string());
+        let tiny_bottom = rows(&render(&mut tiny, 34, 8, SymbolPreset::Unicode)).join("\n");
+        assert!(
+            tiny_bottom.replace(['\n', ' ', '│'], "").contains("주의문구입니다"),
+            "tiny short height must show overflow notice at bottom:\n{tiny_bottom}"
+        );
+        let _ = tiny.on_key(KeyEvent::new(KeyCode::PageUp, crossterm::event::KeyModifiers::NONE));
+        let tiny_top = rows(&render(&mut tiny, 34, 8, SymbolPreset::Unicode)).join("\n");
+        assert!(
+            tiny_top != tiny_bottom,
+            "tiny short height must scroll up from overflow notice:\n{tiny_top}"
+        );
     }
 }

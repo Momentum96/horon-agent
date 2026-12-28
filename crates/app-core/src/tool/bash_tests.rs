@@ -69,6 +69,24 @@ async fn test_stdin_forwarding_single_line() {
     );
 }
 
+/// A byte that is not UTF-8 neither ends the capture nor the command, and a
+/// shell that a signal killed is not reported as a success.
+#[tokio::test]
+async fn undecodable_output_is_kept_and_a_killed_shell_is_named() {
+    let input = json!({"command": "printf 'one\\307\\321\\n'; echo two; kill -9 $$", "timeout": 10000});
+    let result = BashTool::new()
+        .execute(input, make_ctx(None))
+        .await
+        .expect("the call returns");
+    for expected in ["one\u{FFFD}", "two", "Signal: SIGKILL"] {
+        assert!(
+            result.output.contains(expected),
+            "missing {expected}: {}",
+            result.output
+        );
+    }
+}
+
 /// The status a background task ends with. The deadline is far beyond what the
 /// commands here need: how soon an end is seen depends on the machine's load
 /// (#593), and a task that never ends still fails.
@@ -145,10 +163,13 @@ async fn test_reload_persistable_bash_continues_in_background() {
         signal.fire();
     });
 
-    let result = tool
-        .execute(
-            json!({"command": "sleep 1; echo reload_persist_ok", "timeout": 10000}),
-            ctx,
+    let result = crate::server::IN_A_RELOAD
+        .scope(
+            true,
+            tool.execute(
+                json!({"command": "sleep 1; echo reload_persist_ok", "timeout": 10000}),
+                ctx,
+            ),
         )
         .await
         .expect("reload-persistable command should succeed");
@@ -398,10 +419,13 @@ mod bash_client_terminal {
         }
     }
 
-    #[derive(Clone, Copy, Default)]
+    #[derive(Clone, Default)]
     struct Behaviour {
         fail_create: bool,
+        cancel_create: bool,
         never_exit: bool,
+        cancel_wait: bool,
+        kill_gate: Option<Arc<tokio::sync::Notify>>,
     }
 
     fn terminal_ctx(session: &str, working_dir: &Path) -> ToolContext {
@@ -618,12 +642,17 @@ mod bash_client_terminal {
                 let terminal_id = request_params["terminalId"].as_str().map(str::to_string);
                 let answer = match method.as_str() {
                     "terminal/create" => {
-                        if behaviour.fail_create {
+                        if behaviour.fail_create || behaviour.cancel_create {
+                            let (code, message) = if behaviour.cancel_create {
+                                (-32800, "request cancelled")
+                            } else {
+                                (-32000, "terminals are disabled in this client")
+                            };
                             let _ = bridge.complete(
                                 &request_id,
                                 Err(ClientRpcError {
-                                    code: -32000,
-                                    message: "terminals are disabled in this client".to_string(),
+                                    code,
+                                    message: message.to_string(),
                                 }),
                             );
                             continue;
@@ -636,6 +665,10 @@ mod bash_client_terminal {
                     // A client that never exits leaves this request unanswered on
                     // purpose, which is what the tool's own deadline must bound.
                     "terminal/wait_for_exit" if behaviour.never_exit => continue,
+                    "terminal/wait_for_exit" if behaviour.cancel_wait => Err(ClientRpcError {
+                        code: -32800,
+                        message: "request cancelled".to_string(),
+                    }),
                     "terminal/wait_for_exit" => match terminal_id.as_deref().and_then(|id| terminals.get_mut(id)) {
                         Some(terminal) => Ok(terminal.wait().await),
                         None => Err(unknown_terminal()),
@@ -654,6 +687,9 @@ mod bash_client_terminal {
                         None => Err(unknown_terminal()),
                     },
                     "terminal/kill" => {
+                        if let Some(gate) = &behaviour.kill_gate {
+                            gate.notified().await;
+                        }
                         if let Some(terminal) = terminal_id.as_deref().and_then(|id| terminals.get_mut(id)) {
                             terminal.kill();
                         }
@@ -719,43 +755,274 @@ mod bash_client_terminal {
         );
         harness.finish();
     }
+
+    #[tokio::test]
+    async fn cancelled_wait_kills_client_terminal_before_releasing() {
+        let session = "bash-client-terminal-cancel-wait";
+        let mut harness = TerminalHarness::new(session, terminal_caps());
+        harness.start_fake_client(Behaviour {
+            cancel_wait: true,
+            ..Behaviour::default()
+        });
+        let (ctx, _stdin_rx) = daemon_ctx(session);
+        let error = BashTool::new()
+            .execute(json!({"command": "sleep 60"}), ctx)
+            .await
+            .expect_err("cancelled wait_for_exit must fail the bash call");
+        assert!(error.to_string().contains("exit"), "{error:#}");
+        assert_eq!(
+            harness.method_names(),
+            "terminal/create, terminal/wait_for_exit, terminal/kill, terminal/release"
+        );
+        harness.finish();
+    }
+
+    #[tokio::test]
+    async fn dropped_client_terminal_call_kills_before_releasing() {
+        let session = "bash-client-terminal-dropped";
+        let mut harness = TerminalHarness::new(session, terminal_caps());
+        harness.start_fake_client(Behaviour {
+            never_exit: true,
+            ..Behaviour::default()
+        });
+        let (ctx, _stdin_rx) = daemon_ctx(session);
+        let call = tokio::spawn(async move { BashTool::new().execute(json!({"command": "sleep 60"}), ctx).await });
+
+        let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !harness.methods().iter().any(|m| m == "terminal/wait_for_exit") {
+            assert!(
+                std::time::Instant::now() < wait_deadline,
+                "terminal/wait_for_exit never sent: {:?}",
+                harness.methods()
+            );
+            harness.recorded.notified().await;
+        }
+        call.abort();
+
+        let release_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !harness.methods().iter().any(|m| m == "terminal/release") {
+            assert!(
+                std::time::Instant::now() < release_deadline,
+                "terminal/release never sent after drop: {:?}",
+                harness.methods()
+            );
+            drop(tokio::time::timeout(std::time::Duration::from_millis(50), harness.recorded.notified()).await);
+        }
+        assert_eq!(
+            harness.method_names(),
+            "terminal/create, terminal/wait_for_exit, terminal/kill, terminal/release"
+        );
+        harness.finish();
+    }
+
+    #[tokio::test]
+    async fn timed_out_client_terminal_kills_once_before_output_and_release() {
+        let session = "bash-client-terminal-timeout";
+        let mut harness = TerminalHarness::new(session, terminal_caps());
+        harness.start_fake_client(Behaviour {
+            never_exit: true,
+            ..Behaviour::default()
+        });
+        let (ctx, _stdin_rx) = daemon_ctx(session);
+        let result = BashTool::new()
+            .execute(json!({"command": "sleep 60", "timeout": 50}), ctx)
+            .await
+            .expect("timeout reports output after kill");
+        assert!(result.output.contains("timed out"), "{}", result.output);
+        assert_eq!(
+            harness.method_names(),
+            "terminal/create, terminal/wait_for_exit, terminal/kill, terminal/output, terminal/release"
+        );
+        harness.finish();
+    }
+
+    #[tokio::test]
+    async fn aborted_cleanup_after_cancelled_wait_still_releases_after_kill() {
+        let session = "bash-client-terminal-abort-mid-cleanup";
+        let kill_gate = Arc::new(tokio::sync::Notify::new());
+        let mut harness = TerminalHarness::new(session, terminal_caps());
+        harness.start_fake_client(Behaviour {
+            cancel_wait: true,
+            kill_gate: Some(Arc::clone(&kill_gate)),
+            ..Behaviour::default()
+        });
+        let (ctx, _stdin_rx) = daemon_ctx(session);
+        let call = tokio::spawn(async move { BashTool::new().execute(json!({"command": "sleep 60"}), ctx).await });
+
+        // Wait until `finish()` has sent `terminal/kill` and is blocked on its reply.
+        let kill_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !harness.methods().iter().any(|m| m == "terminal/kill") {
+            assert!(
+                std::time::Instant::now() < kill_deadline,
+                "terminal/kill never sent: {:?}",
+                harness.methods()
+            );
+            drop(tokio::time::timeout(std::time::Duration::from_millis(50), harness.recorded.notified()).await);
+        }
+
+        // Simulate `Request::Cancel` aborting the turn task mid-cleanup, before
+        // `terminal/kill` replies. Cleanup must keep running and still send `terminal/release`.
+        call.abort();
+        let _ = call.await;
+        kill_gate.notify_one();
+
+        let release_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !harness.methods().iter().any(|m| m == "terminal/release") {
+            assert!(
+                std::time::Instant::now() < release_deadline,
+                "terminal/release leaked after abort during kill: {:?}",
+                harness.methods()
+            );
+            drop(tokio::time::timeout(std::time::Duration::from_millis(50), harness.recorded.notified()).await);
+        }
+        assert_eq!(
+            harness.method_names(),
+            "terminal/create, terminal/wait_for_exit, terminal/kill, terminal/release"
+        );
+        harness.finish();
+    }
+
+    #[tokio::test]
+    async fn cancelled_create_does_not_fall_back_to_local_execution() {
+        let session = "bash-client-terminal-cancel-create";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("must_not_exist");
+        let mut harness = TerminalHarness::new(session, terminal_caps());
+        harness.start_fake_client(Behaviour {
+            cancel_create: true,
+            ..Behaviour::default()
+        });
+        let (ctx, _stdin_rx) = daemon_ctx(session);
+        let err = BashTool::new()
+            .execute(json!({"command": format!("touch '{}'", marker.display())}), ctx)
+            .await
+            .expect_err("cancelled terminal/create must fail instead of falling back locally");
+        assert!(err.to_string().contains("cancelled"), "{err:#}");
+        assert!(!marker.exists(), "cancelled bash command must not execute locally");
+        assert_eq!(harness.method_names(), "terminal/create");
+        harness.finish();
+    }
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn long_bash_output_spills_to_a_readable_artifact() {
-    let ctx = make_ctx(None);
-    let result = BashTool::new()
-        .execute(json!({"command": "seq 1 200000"}), ctx.clone())
-        .await
-        .expect("the long command should succeed");
-    assert!(result.output.starts_with("1\n"), "the head survives");
-    assert!(result.output.contains("200000"), "the tail survives");
-    assert!(
-        result.output.contains("omitted from `bash` output"),
-        "the cut is marked: {}",
-        result.output
-    );
-    let marker = result
-        .output
-        .rfind("artifact://")
-        .expect("the full output is saved as an artifact");
-    let id: String = result.output[marker + "artifact://".len()..]
-        .chars()
-        .take_while(|ch| ch.is_ascii_digit())
-        .collect();
-    assert!(!id.is_empty(), "the artifact pointer names an id: {}", result.output);
+#[test]
+fn long_bash_output_spills_to_a_readable_artifact() {
+    // The artifact is written and read under `HORON_HOME`, which other tests move.
+    let _env = crate::storage::lock_test_env();
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    runtime.block_on(async {
+        let ctx = make_ctx(None);
+        let result = BashTool::new()
+            .execute(json!({"command": "seq 1 200000"}), ctx.clone())
+            .await
+            .expect("the long command should succeed");
+        assert!(result.output.starts_with("1\n"), "the head survives");
+        assert!(result.output.contains("200000"), "the tail survives");
+        assert!(
+            result.output.contains("omitted from `bash` output"),
+            "the cut is marked: {}",
+            result.output
+        );
+        let marker = result
+            .output
+            .rfind("artifact://")
+            .expect("the full output is saved as an artifact");
+        let id: String = result.output[marker + "artifact://".len()..]
+            .chars()
+            .take_while(|ch| ch.is_ascii_digit())
+            .collect();
+        assert!(!id.is_empty(), "the artifact pointer names an id: {}", result.output);
 
-    let read = crate::tool::read::ReadTool::new()
-        .execute(json!({ "file_path": format!("artifact://{id}:-3") }), ctx)
-        .await
-        .expect("the artifact should be readable");
-    for expected in ["199998", "199999", "200000"] {
-        assert!(read.output.contains(expected), "missing {expected}: {}", read.output);
+        let read = crate::tool::read::ReadTool::new()
+            .execute(json!({ "file_path": format!("artifact://{id}:-3") }), ctx)
+            .await
+            .expect("the artifact should be readable");
+        for expected in ["199998", "199999", "200000"] {
+            assert!(read.output.contains(expected), "missing {expected}: {}", read.output);
+        }
+        assert!(
+            !read.output.contains("199997"),
+            "only the last three lines: {}",
+            read.output
+        );
+    });
+}
+
+#[tokio::test]
+async fn a_missing_session_directory_is_named_instead_of_the_command() {
+    let missing = std::env::temp_dir().join(format!("horon-agent-gone-{}", std::process::id()));
+    let ctx = gate_ctx("session_missing_dir", missing.to_str().unwrap());
+    for background in [false, true] {
+        let error = BashTool::new()
+            .execute(
+                json!({ "command": "true", "run_in_background": background }),
+                ctx.clone(),
+            )
+            .await
+            .expect_err("nothing can start there")
+            .to_string();
+        assert!(error.contains("working directory does not exist"), "{error}");
+        assert!(error.contains(missing.to_str().unwrap()), "{error}");
     }
-    assert!(
-        !read.output.contains("199997"),
-        "only the last three lines: {}",
-        read.output
-    );
+}
+
+/// Start `tool` on a command that waits for a child, and answer the call with
+/// the pid of that child.
+async fn started(ctx: ToolContext) -> (std::pin::Pin<Box<dyn Future<Output = Result<ToolOutput>> + Send>>, u32) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pid_file = dir.path().join("pid");
+    let input = json!({
+        "command": format!("sleep 60 & echo $! > {0}.part && mv {0}.part {0}; wait", pid_file.display()),
+    });
+    let mut call: std::pin::Pin<Box<dyn Future<Output = Result<ToolOutput>> + Send>> =
+        Box::pin(async move { BashTool::new().execute(input, ctx).await });
+    loop {
+        tokio::select! {
+            ended = &mut call => panic!("the command ended by itself: {:?}", ended.map(|output| output.output)),
+            () = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+        }
+        if let Ok(pid) = std::fs::read_to_string(&pid_file) {
+            return (call, pid.trim().parse().expect("a pid"));
+        }
+    }
+}
+
+async fn assert_ends(pid: u32) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while horon_agent_platform::is_process_running(pid) {
+        assert!(std::time::Instant::now() < deadline, "the command still runs");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// A cancelled turn drops the call. The command must end with it, also in a
+/// server, which lives on and has nothing that would list the command.
+#[tokio::test]
+async fn a_dropped_call_ends_its_command_in_a_server() {
+    if !horon_agent_platform::process::process_groups_supported() {
+        return;
+    }
+    crate::server::reload::mark_process_reloads_in_place();
+    let (attended, attended_pid) = started(make_ctx(None)).await;
+    let signal = horon_agent_agent_runtime::InterruptSignal::new();
+    let (unattended, unattended_pid) = started(make_agent_ctx(signal)).await;
+    crate::server::IN_A_RELOAD.sync_scope(false, || drop((attended, unattended)));
+    assert_ends(attended_pid).await;
+    assert_ends(unattended_pid).await;
+}
+
+#[tokio::test]
+async fn a_cancelled_unattended_turn_does_not_leave_its_command_behind() {
+    if !horon_agent_platform::process::process_groups_supported() {
+        return;
+    }
+    let signal = horon_agent_agent_runtime::InterruptSignal::new();
+    let (call, pid) = started(make_agent_ctx(signal.clone())).await;
+    signal.fire();
+    let error = match crate::server::IN_A_RELOAD.scope(false, call).await {
+        Ok(output) => panic!("the call did not report the stop: {}", output.output),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("cancelled turn"), "{error}");
+    assert_ends(pid).await;
 }
