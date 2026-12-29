@@ -56,6 +56,7 @@ Find the message or symptom, then follow the fix. Each row links to the page wit
 | Older messages are missing after resume | They were compacted; `read history://current` |
 | `undo` has nothing to revert | Undo history does not survive a restart |
 | A project MCP server is missing | Trust the workspace ([mcp.md](mcp.md)) |
+| The agent says your `AGENTS.md` or a rule could not be read | Save the file it names as UTF-8 |
 | A run stopped waiting for a decision | `horon runtime-state show` / `horon approvals resolve` ([sessions.md](sessions.md)) |
 
 ## Gathering evidence
