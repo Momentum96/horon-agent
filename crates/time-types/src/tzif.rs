@@ -75,6 +75,11 @@ pub(crate) struct PosixTz {
 }
 
 impl PosixTz {
+    /// The offset in seconds of a rule that has no daylight saving time.
+    pub(crate) fn fixed_offset(&self) -> Option<i32> {
+        self.dst.is_none().then_some(self.std_offset)
+    }
+
     /// Parse a POSIX / RFC 8536 TZ rule string (for example
     /// `"EST5EDT,M3.2.0,M11.1.0"`, `"KST-9"`, `"<+1030>-10:30<+11>-11,M10.1.0,M4.1.0"`).
     pub(crate) fn parse(raw: &str) -> Option<Self> {
@@ -389,13 +394,13 @@ fn parse_block(
 fn parse_designation(s: &str) -> Option<&str> {
     if let Some(after_open) = s.strip_prefix('<') {
         let close = after_open.find('>')?;
-        if close == 0 {
+        if close < 3 {
             return None;
         }
         return after_open.get(close + 1..);
     }
     let end = s.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
-    if end == 0 {
+    if end < 3 {
         return None;
     }
     s.get(end..)
@@ -411,7 +416,7 @@ fn parse_posix_offset(s: &str) -> Option<(i32, &str)> {
     } else {
         (1i32, s)
     };
-    let (mag, rest) = parse_hms_unsigned(rest)?;
+    let (mag, rest) = parse_hms_unsigned(rest, 24)?;
     let east_seconds = (-west_sign).checked_mul(mag)?;
     Some((east_seconds, rest))
 }
@@ -424,18 +429,24 @@ fn parse_signed_hms(s: &str) -> Option<(i64, &str)> {
     } else {
         (1i64, s)
     };
-    let (mag, rest) = parse_hms_unsigned(rest)?;
+    let (mag, rest) = parse_hms_unsigned(rest, 167)?;
     Some((sign.checked_mul(i64::from(mag))?, rest))
 }
 
-fn parse_hms_unsigned(s: &str) -> Option<(i32, &str)> {
+fn parse_hms_unsigned(s: &str, max_hours: u32) -> Option<(i32, &str)> {
     let (hours, mut rest) = parse_u32_prefix(s)?;
+    if hours > max_hours {
+        return None;
+    }
     let Ok(hours_i32) = i32::try_from(hours) else {
         return None;
     };
     let mut total = hours_i32.checked_mul(3600)?;
     if let Some(after_colon) = rest.strip_prefix(':') {
         let (mins, r) = parse_u32_prefix(after_colon)?;
+        if mins >= 60 {
+            return None;
+        }
         let Ok(mins_i32) = i32::try_from(mins) else {
             return None;
         };
@@ -443,12 +454,22 @@ fn parse_hms_unsigned(s: &str) -> Option<(i32, &str)> {
         rest = r;
         if let Some(after_second) = rest.strip_prefix(':') {
             let (secs, r2) = parse_u32_prefix(after_second)?;
+            if secs >= 60 {
+                return None;
+            }
             let Ok(secs_i32) = i32::try_from(secs) else {
                 return None;
             };
             total = total.checked_add(secs_i32)?;
             rest = r2;
         }
+    }
+    let Ok(max_hours_i32) = i32::try_from(max_hours) else {
+        return None;
+    };
+    let max_total = max_hours_i32.checked_mul(3600)?;
+    if total > max_total {
+        return None;
     }
     Some((total, rest))
 }

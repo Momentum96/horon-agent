@@ -27,7 +27,31 @@ mod worktree;
 const BUNDLE_KIND: &str = "horon-agent-session-bundle";
 const BUNDLE_VERSION: u32 = 1;
 
+/// Why a command cannot change a session that something else is writing.
+pub(crate) const OPEN_ELSEWHERE: &str =
+    "the session is open in horon-tui or another Horon process; leave it there and try again";
+
+pub(crate) fn is_open_elsewhere(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<store::StoreError>().is_some_and(|cause| {
+            cause.code == store::StoreErrorCode::Busy && cause.message.starts_with("session writer")
+        })
+    })
+}
+
+pub(crate) fn rewrite_open_elsewhere(error: anyhow::Error) -> anyhow::Error {
+    if is_open_elsewhere(&error) {
+        anyhow::anyhow!(OPEN_ELSEWHERE)
+    } else {
+        error
+    }
+}
+
 pub(crate) fn run_session_command(command: SessionCommand) -> Result<()> {
+    run(command).map_err(rewrite_open_elsewhere)
+}
+
+fn run(command: SessionCommand) -> Result<()> {
     match command {
         SessionCommand::Rename {
             session,
@@ -520,7 +544,7 @@ fn migrate(home: &Path, options: MigrateOptions, json_output: bool) -> Result<()
             Ok(report) => reports.push(report),
             Err(error) => failures.push(json!({
                 "session_id": id.as_str(),
-                "error": error.to_string(),
+                "error": rewrite_open_elsewhere(error).to_string(),
             })),
         }
     }
