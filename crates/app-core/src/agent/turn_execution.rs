@@ -39,6 +39,7 @@ impl Agent {
 
     /// Run a single turn with the given user message
     pub async fn run_once(&mut self, user_message: &str) -> Result<()> {
+        self.sync_outside_metadata();
         // One turn, one package generation: the snapshot is captured here, as
         // the tool list and its index are frozen on the first request of a turn.
         self.enter_package_generation().await;
@@ -86,6 +87,7 @@ impl Agent {
         user_message: &str,
         display_role: Option<crate::session::StoredDisplayRole>,
     ) -> Result<String> {
+        self.sync_outside_metadata();
         self.enter_package_generation().await;
         self.report_hosted_refusals();
         self.resolve_armed_effort(false, display_role);
@@ -130,6 +132,7 @@ impl Agent {
         display_role: Option<crate::session::StoredDisplayRole>,
         mut report: Option<crate::server::foreground_state::TurnReport>,
     ) -> Result<()> {
+        self.sync_outside_metadata();
         self.enter_package_generation().await;
         // Inject any pending notifications before the user message
         let alerts = self.take_alerts();
@@ -211,7 +214,7 @@ impl Agent {
             let user_content = (stored_as_user && !user_message.trim().is_empty()).then(|| user_message.to_string());
             report.started(&event_tx, &self.session.id, run.run_id(), user_content);
         }
-        let result = self.run_turn_streaming_mpsc(event_tx).await;
+        let result = self.run_watched_turn(event_tx).await;
         self.current_turn_system_reminder = None;
         self.fire_turn_end_hook(&result, turn_started_at, start_message_index);
         if result.is_ok() {
@@ -404,6 +407,13 @@ impl Agent {
         self.sync_memory_context_registration();
     }
 
+    /// The user's own `/memory off`, which holds until they turn memory on again.
+    pub(crate) fn turn_memory_off(&mut self) -> anyhow::Result<()> {
+        self.set_memory_enabled(false);
+        self.session.memory_off = true;
+        self.save_session()
+    }
+
     /// Mark this session as an inline swarm worker. When enabled, the streaming
     /// loop publishes a throttled output tail to the global bus so a
     /// coordinator can render a live inline gallery viewport for it.
@@ -430,7 +440,7 @@ impl Agent {
 
     /// Check whether memory features are enabled for this session.
     pub fn memory_enabled(&self) -> bool {
-        self.memory_enabled
+        self.memory_enabled && !self.session.memory_off
     }
 
     /// Set the stdin request channel for interactive stdin forwarding
@@ -1294,7 +1304,7 @@ impl Agent {
     }
 
     pub(super) fn validate_tool_allowed(&self, name: &str) -> Result<()> {
-        let unqualified_name = name.strip_prefix("functions.").unwrap_or(name);
+        let unqualified_name = horon_agent_tool_types::without_namespace(name);
         let is_custom = crate::tool::sdk::custom(&self.session.id, unqualified_name);
         let name = if is_custom {
             unqualified_name
@@ -1339,11 +1349,9 @@ impl Agent {
             }
             if let Some(enabled) = config.enabled {
                 let allowed = enabled.into_iter().collect();
-                anyhow::ensure!(
-                    self.registry.tool_is_allowed(&allowed, name),
-                    "Tool '{}' is not allowed",
-                    name
-                );
+                if !self.registry.tool_is_allowed(&allowed, name) {
+                    return Err(self.registry.not_allowed_error(&allowed, &disabled, name));
+                }
                 sdk_enabled = true;
             }
         }
@@ -1353,7 +1361,7 @@ impl Agent {
         if let Some(allowed) = self.allowed_tools.as_ref()
             && !self.registry.tool_is_allowed(allowed, name)
         {
-            return Err(anyhow::anyhow!("Tool '{}' is not allowed", name));
+            return Err(self.registry.not_allowed_error(allowed, &self.disabled_tools, name));
         }
         if self.registry.tool_is_disabled(&self.disabled_tools, name) {
             return Err(anyhow::anyhow!("Tool '{}' is disabled", name));
@@ -1431,7 +1439,7 @@ impl Agent {
         }
         self.provider_session_id = session.provider_session_id.clone();
         let replaced_session_id = self.session.id.clone();
-        self.install_restored_session(session);
+        self.replace_session(session);
         // The replacement session may live in a different working directory, so
         // its trusted `.horon/memory.toml` can pin a different backend: the
         // memory policy and the registered dispatch gate follow it before the
@@ -1497,6 +1505,7 @@ impl Agent {
         let model_start = Instant::now();
         self.restore_session_model_from_session();
         self.restore_reasoning_effort_from_session();
+        self.restore_service_tier_from_session();
         let model_ms = model_start.elapsed().as_millis();
 
         let mark_active_start = Instant::now();
@@ -1619,7 +1628,7 @@ impl Agent {
     /// Extract memories from the session transcript
     /// Returns the number of memories extracted, or 0 if none/skipped
     pub async fn extract_session_memories(&self) -> usize {
-        if !self.memory_enabled {
+        if !self.memory_enabled() {
             return 0;
         }
         let backend = self.effective_memory_backend();

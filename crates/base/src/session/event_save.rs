@@ -21,6 +21,11 @@ impl Session {
             && self.title.is_none()
             && self.parent_id.is_none()
             && self.system_prompt.is_none()
+            && !self.memory_off
+            && self.memory_backend.is_none()
+            && self.trim_chars.is_none()
+            && self.service_tier.is_none()
+            && self.advisor.is_none()
             && !self.is_debug
         {
             return Ok(());
@@ -76,6 +81,10 @@ impl Session {
         if current_source != self.event_state.source_hash {
             match event_store::adopt_metadata_tail(&paths, &id, self.event_state.head.as_ref())? {
                 Some(head) => {
+                    let theirs = event_store::graph(&paths, &id)?.replay(Some(&head))?.metadata().clone();
+                    if !self.take_outside_edits(theirs)? {
+                        bail!("SourceConflict: session originals changed since this facade was loaded");
+                    }
                     self.event_state.head = Some(head);
                     self.event_state.source_hash = current_source.clone();
                 }
@@ -312,5 +321,81 @@ impl Session {
             crate::logging::warn(&format!("Session committed; auxiliary cache needs repair: {error}"));
         }
         Ok(())
+    }
+
+    /// Adopt linear metadata-only edits written by another process (such as
+    /// `horon session move` or `horon session rename`) without acquiring the
+    /// writer lock, so an idle live session sees its new folder and title before
+    /// the next attach or turn starts.
+    pub fn sync_outside_metadata(&mut self) -> Result<bool> {
+        if self.event_state.memory_only
+            || self.event_state.head.is_none()
+            || self.event_state.bound_id.as_deref().is_some_and(|id| id != self.id)
+        {
+            return Ok(false);
+        }
+        let paths = self
+            .event_state
+            .paths
+            .clone()
+            .map(Ok)
+            .unwrap_or_else(event_store::paths)?;
+        let id = store::SessionId::parse(&self.id)?;
+        let current_source = self.current_source(&paths, &id)?;
+        if current_source == self.event_state.source_hash {
+            return Ok(false);
+        }
+        let Some(head) = event_store::adopt_metadata_tail(&paths, &id, self.event_state.head.as_ref())? else {
+            return Ok(false);
+        };
+        let theirs = event_store::graph(&paths, &id)?.replay(Some(&head))?.metadata().clone();
+        if !self.take_outside_edits(theirs)? {
+            return Ok(false);
+        }
+        self.event_state.head = Some(head);
+        self.event_state.source_hash = current_source;
+        Ok(true)
+    }
+
+    /// Take over what another process stored about this session since this copy
+    /// was read: the folder `horon session move` gave it, the name `rename`
+    /// gave it, and bookmark state. Returns `false` if another metadata field
+    /// also diverged so the caller refuses with a conflict instead of silently
+    /// reverting that field on the next save.
+    fn take_outside_edits(&mut self, theirs: store::SessionMetadata) -> Result<bool> {
+        let Some(base) = self.event_state.metadata.clone() else {
+            return Ok(false);
+        };
+        let mut theirs_remainder = theirs.clone();
+        let base_remainder = (*base).clone();
+        theirs_remainder.updated_at = base_remainder.updated_at;
+        theirs_remainder.working_dir.clone_from(&base_remainder.working_dir);
+        theirs_remainder.custom_title.clone_from(&base_remainder.custom_title);
+        theirs_remainder.saved = base_remainder.saved;
+        theirs_remainder.save_label.clone_from(&base_remainder.save_label);
+        if theirs.working_dir != base.working_dir {
+            theirs_remainder.copy_extension_from("shell_dir", &base_remainder);
+        }
+        if theirs_remainder != base_remainder {
+            return Ok(false);
+        }
+        let ours = self.event_metadata()?;
+        if theirs.working_dir != base.working_dir && ours.working_dir == base.working_dir {
+            self.working_dir.clone_from(&theirs.working_dir);
+            self.shell_dir = None;
+        }
+        if theirs.custom_title != base.custom_title && ours.custom_title == base.custom_title {
+            self.custom_title.clone_from(&theirs.custom_title);
+        }
+        if theirs.saved != base.saved && ours.saved == base.saved {
+            self.saved = theirs.saved;
+        }
+        if theirs.save_label != base.save_label && ours.save_label == base.save_label {
+            self.save_label.clone_from(&theirs.save_label);
+        }
+        let theirs = Arc::new(theirs);
+        self.event_state.source_metadata = Some(Arc::clone(&theirs));
+        self.event_state.metadata = Some(theirs);
+        Ok(true)
     }
 }

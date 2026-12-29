@@ -164,7 +164,13 @@ async fn dual_client_ask_prefers_turn_owner_and_falls_back_when_owner_absent() {
     // Even if a sibling ACP connection subscribes and disconnects during Client A's
     // turn, Client A keeps turn ownership.
     let (acp_tx, _acp_rx) = tokio::sync::mpsc::unbounded_channel();
-    let acp_token = crate::tool::acp_session::install_with_version(session, "conn-acp", acp_tx, Some(2), false);
+    let acp_token = crate::tool::acp_session::install_with_version(
+        session,
+        "conn-acp",
+        acp_tx,
+        Some(2),
+        crate::tool::acp_session::Detail::None,
+    );
     crate::tool::acp_session::clear(session, acp_token);
 
     let owner_responder = tokio::spawn(async move {
@@ -264,4 +270,15 @@ async fn turn_owner_disconnecting_mid_ask_fails_over_to_surviving_sibling_client
     drop(turn_a);
     ask_bridge::clear(session, token_b);
     ask_bridge::clear_all();
+}
+
+#[test]
+fn an_option_may_be_its_label_alone() {
+    let request = |options: Value| {
+        serde_json::from_value::<super::Input>(json!({"questions": [{"question": "Which?", "options": options}]}))
+            .map(|input| input.into_request().unwrap().questions[0].options[1].label.clone())
+            .map_err(|error| error.to_string())
+    };
+    assert_eq!(request(json!([{"label": "a"}, "b"])), Ok("b".to_string()));
+    assert!(request(json!(["a", {"name": "b"}])).unwrap_err().contains("`name`"));
 }

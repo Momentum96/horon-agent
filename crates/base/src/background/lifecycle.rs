@@ -67,9 +67,11 @@ async fn read_prior_status(path: &std::path::Path) -> Option<TaskStatusFile> {
 ///
 /// A detached command writes its bytes straight to the file, so the text may
 /// not be valid UTF-8; undecodable bytes become U+FFFD instead of losing it all.
+/// It comes back as a terminal would show it, so a progress bar is one line.
 pub(super) async fn read_output_text(path: &std::path::Path) -> std::io::Result<String> {
     let bytes = tokio::fs::read(path).await?;
-    Ok(String::from_utf8(bytes).unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()))
+    let text = String::from_utf8(bytes).unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+    Ok(crate::message::printed_text(text))
 }
 
 /// The shortened output preview published on completion.
@@ -970,8 +972,9 @@ impl BackgroundTaskManager {
     ///
     /// Rules, deliberately conservative because the task dir is shared by
     /// every horon-agent process of this user:
-    /// - Terminal, detached, or pid-bearing files are never orphans here
-    ///   (detached reconciliation is `finalize_detached_status_if_needed`).
+    /// - Terminal and detached files are never orphans here (detached
+    ///   reconciliation is `finalize_detached_status_if_needed`), and neither
+    ///   is a file whose child process still runs.
     /// - Files owned by this exact process image are never orphans: the
     ///   initial status file is written before the task lands in the live
     ///   map, so "Running + not in map + my instance" can simply mean the
@@ -982,10 +985,18 @@ impl BackgroundTaskManager {
     /// - Files owned by another PID are orphans only once that process is
     ///   dead.
     /// - Files without owner metadata (written by older builds) are left
-    ///   alone; only the explicit startup sweep in
-    ///   [`Self::reconcile_orphaned_tasks`] handles those.
+    ///   alone.
     pub(super) fn status_is_reconcilable_orphan(status: &TaskStatusFile) -> bool {
-        if status.status != BackgroundTaskStatus::Running || status.detached || status.pid.is_some() {
+        Self::owner_is_gone(status) && !status.pid.is_some_and(horon_agent_platform::is_process_running)
+    }
+
+    /// Whether the command of a task still runs although its server is gone.
+    pub(super) fn outlived_its_owner(status: &TaskStatusFile) -> bool {
+        Self::owner_is_gone(status) && status.pid.is_some_and(horon_agent_platform::is_process_running)
+    }
+
+    fn owner_is_gone(status: &TaskStatusFile) -> bool {
+        if status.status != BackgroundTaskStatus::Running || status.detached {
             return false;
         }
         let Some(owner_pid) = status.owner_pid else {
@@ -994,10 +1005,7 @@ impl BackgroundTaskManager {
         if status.owner_instance.as_deref() == Some(model::process_instance_token()) {
             return false;
         }
-        if owner_pid == std::process::id() {
-            return true;
-        }
-        !horon_agent_platform::is_process_running(owner_pid)
+        owner_pid == std::process::id() || !horon_agent_platform::is_process_running(owner_pid)
     }
 
     /// Finalize an orphaned non-detached `Running` status file as `Failed`.
@@ -1034,6 +1042,10 @@ impl BackgroundTaskManager {
         );
         self.write_status_file(status_path, &status).await;
         self.emit_finalized(&status, false);
+        crate::logging::info(&format!(
+            "background task {} ended with its server process",
+            status.task_id
+        ));
 
         let output_path = self.output_path_for(&status.task_id);
         let output = read_task_output(&output_path, &status.task_id).await;

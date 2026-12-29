@@ -245,6 +245,68 @@ fn a_resume_marker_written_mid_turn_does_not_drop_the_turn() -> Result<()> {
     Ok(())
 }
 
+/// `horon session move` and `rename` write to a session that a server still has
+/// open. Its next save must not put the old folder and name back.
+#[test]
+fn a_save_keeps_the_folder_and_name_another_process_gave() -> Result<()> {
+    let _lock = tests::lock_env();
+    let (_home_dir, home_path) = canonical_tempdir("horon-agent-event-store-outside-edits-")?;
+    let _home = tests::EnvVarGuard::set("HORON_HOME", &home_path);
+    let mut live = Session::create_with_id("outside_edits".into(), None, None);
+    live.working_dir = Some("/old".into());
+    live.add_message(Role::User, text("hi"));
+    live.save()?;
+
+    let mut other = Session::load(&live.id)?;
+    other.working_dir = Some("/new".into());
+    other.rename_title(Some("theirs".into()));
+    other.save()?;
+    drop(other);
+    live.add_message(Role::Assistant, text("done"));
+    live.save()?;
+    for session in [&live, &Session::load(&live.id)?] {
+        assert_eq!(session.working_dir.as_deref(), Some("/new"));
+        assert_eq!(session.display_title(), Some("theirs"));
+        assert_eq!(session.history_messages()?.len(), 2);
+    }
+
+    // A name given on both sides stays the one of the save that comes last, and
+    // a save with nothing of its own takes the folder over too.
+    let mut other = Session::load(&live.id)?;
+    other.rename_title(Some("theirs again".into()));
+    other.save()?;
+    drop(other);
+    live.rename_title(Some("ours".into()));
+    live.save()?;
+    let mut other = Session::load(&live.id)?;
+    assert_eq!(other.display_title(), Some("ours"));
+    other.working_dir = Some("/newer".into());
+    other.mark_saved(Some("pinned".into()));
+    other.save()?;
+    drop(other);
+    assert!(live.sync_outside_metadata()?);
+    assert_eq!(live.working_dir.as_deref(), Some("/newer"));
+    assert!(live.saved);
+    assert_eq!(live.save_label.as_deref(), Some("pinned"));
+    live.save()?;
+    let reloaded = Session::load(&live.id)?;
+    assert_eq!(reloaded.working_dir.as_deref(), Some("/newer"));
+    assert!(reloaded.saved);
+    assert_eq!(reloaded.save_label.as_deref(), Some("pinned"));
+
+    // Outside edits to unmerged fields (such as trim_chars) are not silently
+    // reverted by a no-op save: they stay a SourceConflict.
+    let mut other = Session::load(&live.id)?;
+    other.trim_chars = Some(900);
+    other.save()?;
+    drop(other);
+    assert!(!live.sync_outside_metadata()?);
+    let conflict = live.save().unwrap_err().to_string();
+    assert!(conflict.contains("SourceConflict"), "{conflict}");
+    assert_eq!(Session::load(&live.id)?.trim_chars, Some(900));
+    Ok(())
+}
+
 #[test]
 fn renderer_rewind_selects_original_head_and_undo_restores_it() -> Result<()> {
     let _lock = tests::lock_env();

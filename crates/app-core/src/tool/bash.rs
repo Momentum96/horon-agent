@@ -2,6 +2,7 @@ use super::{StdinInputRequest, Tool, ToolContext, ToolEffects, ToolOutput};
 use super::{bash_interceptor, git_guard};
 use crate::background::TaskResult;
 use crate::bus::{BackgroundTaskProgress, BackgroundTaskProgressKind, BackgroundTaskProgressSource};
+use crate::config::BashPtyMode;
 use crate::session_processes::ToolProcessKind as ProcessKind;
 use crate::util::truncate_str;
 use anyhow::Result;
@@ -9,21 +10,23 @@ use async_trait::async_trait;
 use horon_agent_time::Timestamp;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 mod background_label;
 mod direnv;
 mod foreground_worker;
+mod live_output;
 mod login_state;
 mod notify;
 mod shell_command;
+pub(crate) mod shell_dir;
+use live_output::PromotedCommand;
 pub(super) use shell_command::set_child_environment;
 use shell_command::{build_detached_shell_wrapper, build_shell_command, configure_background_command_stdio};
 mod stream;
@@ -57,7 +60,7 @@ const READINESS_MIN_TIMEOUT_SECS: f64 = 0.05;
 const READINESS_MAX_TIMEOUT_SECS: f64 = 3600.0;
 const PROGRESS_MARKER_PREFIX: &str = "HORON_AGENT_PROGRESS ";
 const CHECKPOINT_MARKER_PREFIX: &str = "HORON_AGENT_CHECKPOINT ";
-const BACKGROUND_PROGRESS_GUIDANCE: &str = "For long-running background commands, prefer scripts or commands that periodically print progress updates. Best format: print lines starting with `HORON_AGENT_PROGRESS ` followed by JSON like {\"percent\":42,\"message\":\"Running\"} or {\"current\":120,\"total\":1000,\"unit\":\"batches\",\"message\":\"Epoch 2/5\",\"eta_seconds\":30}. Supported JSON fields are `percent`, `message`, `current`, `total`, `unit`, `eta_seconds`, and optional `kind`=`indeterminate` or `kind`=`checkpoint`. For milestone-style wakeups, print `HORON_AGENT_CHECKPOINT {\"message\":\"Unit tests passed\"}`. Generic fallback output that can be parsed includes `42%`, `3/10 tests`, `3 of 10 steps`, `1.5/3.0 GiB`, or phase lines like `Compiling ...`, `Downloading ...`, `Running ...`, and `Building ...`. If you are writing the script yourself, add these progress/checkpoint lines explicitly. Put large temporary files, worktrees, and virtual environments under `$HORON_AGENT_SCRATCH_DIR`, not `/tmp`, because `/tmp` may be RAM-backed.";
+const BACKGROUND_PROGRESS_GUIDANCE: &str = "Progress is read from the output: `42%`, `3/10 tests`, `Compiling ...`, or a line you print, `HORON_AGENT_PROGRESS {\"percent\":42,\"message\":\"Running\"}` (also `current`, `total`, `unit`, `eta_seconds`) or, for a milestone that can wake you, `HORON_AGENT_CHECKPOINT {\"message\":\"Unit tests passed\"}`. Put large temporary files, worktrees and virtual environments under `$HORON_AGENT_SCRATCH_DIR`, not `/tmp`.";
 const BASH_TOOL_DESCRIPTION: &str = "Run a bash command; prefer agentgrep or rg over grep -r; --hidden --no-ignore.";
 const WINDOWS_SHELL_TOOL_DESCRIPTION: &str =
     "Run a Windows cmd.exe command (compatibility name `bash`). Use cmd.exe syntax, not Bash.";
@@ -113,35 +116,58 @@ fn timeout_message(timeout_ms: u64) -> String {
 /// a typo in the unit cannot leave a command waiting for an hour.
 const MAX_TIMEOUT_MS: u64 = 600000;
 
+/// Below this a `timeout` was meant in seconds, the unit of other tools: no
+/// command is worth starting for less than a second.
+const MIN_TIMEOUT_MS: u64 = 1000;
+
 /// A resolved `timeout` argument.
 struct BashTimeout {
     /// `None` means no deadline at all.
     duration: Option<Duration>,
-    /// The requested value when it exceeded [`MAX_TIMEOUT_MS`], so the caller
-    /// can tell the model its value was clamped.
-    clamped_from: Option<u64>,
+    /// The requested value when the deadline is another one.
+    requested: Option<u64>,
+}
+
+impl BashTimeout {
+    const NONE: Self = Self {
+        duration: None,
+        requested: None,
+    };
+
+    /// The sentence appended to output when the deadline is not the requested one.
+    fn note(&self) -> String {
+        let used = self.duration.unwrap_or_default().as_millis();
+        match self.requested {
+            Some(r) if r < MIN_TIMEOUT_MS && r * 1000 > MAX_TIMEOUT_MS => {
+                format!(
+                    "\n\n[`timeout` is in milliseconds. {r} was read as seconds and clamped to {MAX_TIMEOUT_MS}ms.]"
+                )
+            }
+            Some(r) if r < MIN_TIMEOUT_MS => {
+                format!("\n\n[`timeout` is in milliseconds. {r} was read as seconds: {used}ms.]")
+            }
+            Some(r) => format!(
+                "\n\n[Timeout clamped to {MAX_TIMEOUT_MS}ms (requested {r}ms; allowed range {MIN_TIMEOUT_MS}-{MAX_TIMEOUT_MS}ms).]"
+            ),
+            None => String::new(),
+        }
+    }
 }
 
 /// Resolve a foreground `timeout` argument (milliseconds): omitted means the
-/// default, `0` disables the deadline, and values above the cap clamp.
+/// default, `0` disables the deadline, a value under a second is read as
+/// seconds, and values above the cap clamp.
 fn resolve_bash_timeout(requested: Option<u64>) -> BashTimeout {
-    match requested {
-        None => BashTimeout {
-            duration: Some(Duration::from_millis(DEFAULT_TIMEOUT_MS)),
-            clamped_from: None,
-        },
-        Some(0) => BashTimeout {
-            duration: None,
-            clamped_from: None,
-        },
-        Some(ms) if ms > MAX_TIMEOUT_MS => BashTimeout {
-            duration: Some(Duration::from_millis(MAX_TIMEOUT_MS)),
-            clamped_from: Some(ms),
-        },
-        Some(ms) => BashTimeout {
-            duration: Some(Duration::from_millis(ms)),
-            clamped_from: None,
-        },
+    let asked = match requested {
+        None => DEFAULT_TIMEOUT_MS,
+        Some(0) => return BashTimeout::NONE,
+        Some(seconds) if seconds < MIN_TIMEOUT_MS => seconds * 1000,
+        Some(ms) => ms,
+    };
+    let used = asked.min(MAX_TIMEOUT_MS);
+    BashTimeout {
+        duration: Some(Duration::from_millis(used)),
+        requested: requested.filter(|requested| *requested != used),
     }
 }
 
@@ -149,23 +175,7 @@ fn resolve_bash_timeout(requested: Option<u64>) -> BashTimeout {
 /// running on its own, so an omitted value stays "no deadline" as it always
 /// had; `0` is an explicit way to say the same thing.
 fn resolve_background_timeout(requested: Option<u64>) -> BashTimeout {
-    match requested {
-        None => BashTimeout {
-            duration: None,
-            clamped_from: None,
-        },
-        Some(ms) => resolve_bash_timeout(Some(ms)),
-    }
-}
-
-/// The sentence appended to output when the requested timeout was clamped.
-fn timeout_clamp_note(clamped_from: Option<u64>) -> String {
-    match clamped_from {
-        Some(requested) => format!(
-            "\n\n[Timeout clamped to {MAX_TIMEOUT_MS}ms (requested {requested}ms; allowed range 1-{MAX_TIMEOUT_MS}ms).]"
-        ),
-        None => String::new(),
-    }
+    requested.map_or(BashTimeout::NONE, |ms| resolve_bash_timeout(Some(ms)))
 }
 
 fn progress_ratio_regex() -> Result<&'static regex::Regex> {
@@ -490,7 +500,8 @@ pub(super) fn parse_progress_line(line: &str) -> Result<Option<ProgressLineUpdat
         }));
     }
 
-    Ok(parse_heuristic_progress(line)?.map(ProgressLineUpdate::Progress))
+    let line = crate::message::strip_ansi_escape_sequences(line);
+    Ok(parse_heuristic_progress(&line)?.map(ProgressLineUpdate::Progress))
 }
 
 async fn apply_progress_update(task_id: &str, update: ProgressLineUpdate) {
@@ -499,46 +510,6 @@ async fn apply_progress_update(task_id: &str, update: ProgressLineUpdate) {
         ProgressLineUpdate::Progress(progress) => manager.update_progress(task_id, progress).await,
         ProgressLineUpdate::Checkpoint(progress) => manager.update_checkpoint(task_id, progress).await,
     };
-}
-
-/// Progress state for a foreground command that may be promoted to a
-/// background task if it exceeds the foreground timeout.
-///
-/// Before promotion there is no task to attach progress to, so only the most
-/// recent update is kept. When the command is promoted, `attach_task` flushes
-/// that pending update so the task row starts at the real percentage instead
-/// of 0%, and later updates stream directly to the background manager.
-#[derive(Default)]
-struct PromotedCommandProgress {
-    task_id: std::sync::OnceLock<String>,
-    pending: std::sync::Mutex<Option<ProgressLineUpdate>>,
-}
-
-impl PromotedCommandProgress {
-    async fn record(&self, update: ProgressLineUpdate) {
-        let direct = {
-            let mut pending = self.pending.lock().expect("progress mutex poisoned");
-            if self.task_id.get().is_none() {
-                *pending = Some(update);
-                None
-            } else {
-                Some(update)
-            }
-        };
-        if let Some(update) = direct
-            && let Some(task_id) = self.task_id.get()
-        {
-            apply_progress_update(task_id, update).await;
-        }
-    }
-
-    async fn attach_task(&self, task_id: &str) {
-        let _ = self.task_id.set(task_id.to_string());
-        let pending = self.pending.lock().expect("progress mutex poisoned").take();
-        if let Some(update) = pending {
-            apply_progress_update(task_id, update).await;
-        }
-    }
 }
 
 /// Tail a detached background task's output file and translate progress lines
@@ -769,27 +740,6 @@ fn bash_minimizer_enabled() -> bool {
 #[cfg(test)]
 static BASH_MINIMIZER_TEST_OVERRIDE: Mutex<Option<bool>> = Mutex::new(None);
 
-static BASH_SESSION_CWDS: OnceLock<Mutex<HashMap<String, PathBuf>>> = OnceLock::new();
-
-fn bash_session_cwds() -> &'static Mutex<HashMap<String, PathBuf>> {
-    BASH_SESSION_CWDS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn remember_bash_session_cwd(session_id: &str, dir: PathBuf) {
-    let mut cwds = bash_session_cwds()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    cwds.insert(session_id.to_string(), dir);
-}
-
-fn bash_session_cwd(session_id: &str) -> Option<PathBuf> {
-    bash_session_cwds()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(session_id)
-        .cloned()
-}
-
 fn bash_session_cwd_enabled() -> bool {
     // The state-capture suffix is POSIX shell syntax, so the memory stays off
     // where the platform's shell is not POSIX.
@@ -842,16 +792,13 @@ fn resolve_bash_start_dir(explicit: Option<&str>, ctx: &ToolContext, session_cwd
         return Ok(Some(PathBuf::from(dir)));
     }
     if session_cwd
-        && let Some(dir) = bash_session_cwd(&ctx.session_id)
+        && let Some(dir) = shell_dir::of(&ctx.session_id)
         && dir.is_dir()
     {
         return Ok(Some(dir));
     }
     if let Some(dir) = ctx.working_dir.as_deref().filter(|dir| !dir.is_dir()) {
-        anyhow::bail!(
-            "The session's working directory does not exist: {}. Create it, or pass `cwd` with a directory that exists.",
-            dir.display()
-        );
+        anyhow::bail!(super::gone_dir::bash_message(dir, &ctx.session_id));
     }
     Ok(ctx.working_dir.clone())
 }
@@ -880,7 +827,7 @@ impl BashCwdCapture {
         };
         let reported = PathBuf::from(reported.trim());
         if reported.is_dir() {
-            remember_bash_session_cwd(session_id, reported);
+            shell_dir::remember(session_id, reported);
         }
     }
 
@@ -1027,6 +974,7 @@ fn format_command_output(
     exit_code: Option<i32>,
     signal: Option<String>,
 ) -> String {
+    let output = crate::message::printed_text(output);
     let mut output = if bash_minimizer_enabled() {
         match super::minimizer::minimize(command, &output, exit_code) {
             Some(minimized) => {
@@ -1088,11 +1036,15 @@ impl BashTool {
         Self { disable_pty: true }
     }
 
-    fn pty_mode(&self, params: &BashInput) -> crate::config::BashPtyMode {
-        if self.disable_pty {
-            crate::config::BashPtyMode::Off
+    /// `auto` gives a terminal only where someone can type into it: without
+    /// that, `sudo`, a pager or an editor would wait for keys until the timeout.
+    fn pty_mode(&self, params: &BashInput, ctx: &ToolContext) -> BashPtyMode {
+        let mode = params.pty.unwrap_or_else(|| crate::config::config().tools.bash_pty);
+        let nobody_types = mode == BashPtyMode::Auto && ctx.stdin_request_tx.is_none();
+        if self.disable_pty || nobody_types {
+            BashPtyMode::Off
         } else {
-            params.pty.unwrap_or_else(|| crate::config::config().tools.bash_pty)
+            mode
         }
     }
 }
@@ -1130,7 +1082,7 @@ struct BashInput {
     /// Terminal allocation override: "off", "auto", or "always". Omitted
     /// means the `[tools] bash_pty` session default.
     #[serde(default)]
-    pty: Option<crate::config::BashPtyMode>,
+    pty: Option<BashPtyMode>,
     /// Start directory for this call only. Overrides both the directory the
     /// session's previous call ended in and the session working directory.
     #[serde(default)]
@@ -1299,7 +1251,7 @@ async fn await_service_ready(
             };
         }
         if !running {
-            let tail = last_lines(&output_tail(output_file).await, 40);
+            let tail = last_lines(&crate::message::printed_text(output_tail(output_file).await), 40);
             return ServiceState {
                 label: label.unwrap_or("running"),
                 pid,
@@ -1334,7 +1286,7 @@ async fn snapshot_service_state(
     loop {
         let (label, pid, running) = task_state(manager, task_id).await;
         if pid.is_some() || !running || tokio::time::Instant::now() >= deadline {
-            let tail = last_lines(&output_tail(output_file).await, 40);
+            let tail = last_lines(&crate::message::printed_text(output_tail(output_file).await), 40);
             return ServiceState {
                 label: label.unwrap_or("running"),
                 pid,
@@ -1574,14 +1526,14 @@ fn file_edit_hint(command: &str) -> Option<&'static str> {
 impl BashTool {
     async fn execute_foreground(&self, params: &BashInput, ctx: &ToolContext, bridged: bool) -> Result<ToolOutput> {
         let pty_mode = if bridged {
-            crate::config::BashPtyMode::Off
+            BashPtyMode::Off
         } else {
-            self.pty_mode(params)
+            self.pty_mode(params, ctx)
         };
         let wants_terminal = match pty_mode {
-            crate::config::BashPtyMode::Always => true,
-            crate::config::BashPtyMode::Off => false,
-            crate::config::BashPtyMode::Auto => bash_pty::command_wants_terminal(&params.command),
+            BashPtyMode::Always => true,
+            BashPtyMode::Off => false,
+            BashPtyMode::Auto => bash_pty::command_wants_terminal(&params.command),
         };
 
         // A terminal's master descriptor lives in this process, so a command that
@@ -1665,17 +1617,20 @@ impl BashTool {
         // A terminal already starts the child in its own session; every other
         // child becomes a process-group leader so signals reach its whole tree.
         if !has_terminal {
-            horon_agent_platform::process::isolate_process_group(command.as_std_mut());
+            horon_agent_platform::process::detach_from_terminal(command.as_std_mut());
         }
 
         let (pty_handle, pipe_note) = match plan {
             bash_pty::PtyPlan::Pipe { note } => {
                 command.stdout(Stdio::piped()).stderr(Stdio::piped());
-                if has_stdin_channel {
-                    command.stdin(Stdio::piped());
-                } else if bridged {
-                    command.stdin(Stdio::null());
-                }
+                // Never this process's own input: a server started from a terminal
+                // still has it open, and a command that reads would take the keys
+                // the user types into the client.
+                command.stdin(if has_stdin_channel {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                });
                 (None, note)
             }
             bash_pty::PtyPlan::Terminal(mut handle) => {
@@ -1722,7 +1677,7 @@ impl BashTool {
         let output_command = params.command.clone();
         // Track progress parsed from output so a timeout promotion starts the
         // background task at the real percentage instead of 0%.
-        let promoted_progress = std::sync::Arc::new(PromotedCommandProgress::default());
+        let promoted_progress = std::sync::Arc::new(PromotedCommand::default());
         let stdout_progress = std::sync::Arc::clone(&promoted_progress);
         let stderr_progress = std::sync::Arc::clone(&promoted_progress);
         // Asked once, here: a session no v2 connection owns gets `None`, which
@@ -1746,6 +1701,7 @@ impl BashTool {
         let resource_ticket = (child_pid != 0).then(|| {
             crate::session_processes::register(&ctx.session_id, child_pid, ProcessKind::Bash, &params.command)
         });
+        let (shell_ended, shell) = tokio::sync::oneshot::channel();
         let mut work_handle: tokio::task::JoinHandle<Result<ToolOutput>> = tokio::spawn(async move {
             let _resource_ticket = resource_ticket;
             let stdout_task = tokio::spawn(stream::collect_output(stdout_handle, stdout_progress, stdout_stream));
@@ -1811,8 +1767,14 @@ impl BashTool {
 
             let status = child.wait().await?;
             drop(child);
-            if !cancel_on_shutdown {
-                process_group_guard.disarm();
+            if cancel_on_shutdown && child_pid > 1 {
+                // Keep helpers (e.g. dev servers) alive until run shutdown.
+                crate::background::global().leave_group(child_pid);
+            }
+            process_group_guard.disarm();
+            if !bridged {
+                // Nobody listens once the command is a background task.
+                let _promoted = shell_ended.send(status);
             }
 
             if let Some(task) = stdin_task {
@@ -1857,29 +1819,40 @@ impl BashTool {
         let _bridge_command = bridged.then(|| super::eval::AbortCommandOnDrop(work_handle.abort_handle()));
         let mut local_worker = foreground_worker::CancelOnDrop::new(cancel_on_shutdown, &work_handle, child_pid);
 
-        // `None` from this expression means the deadline passed while the
-        // command kept running: promote it rather than kill it. A `timeout: 0`
-        // call has no deadline at all and simply awaits completion.
-        let join_result =
-            foreground_worker::wait(shutdown, timeout.duration, &mut work_handle, &mut local_worker).await?;
-        match join_result {
-            Some(Ok(Ok(mut output))) => {
+        // A command that still runs at its deadline, or whose helper does, is
+        // promoted rather than killed. A `timeout: 0` call has no deadline.
+        let ended = match foreground_worker::wait(
+            shutdown,
+            timeout.duration,
+            shell,
+            &promoted_progress,
+            &mut work_handle,
+            &mut local_worker,
+        )
+        .await?
+        {
+            foreground_worker::Waited::Ended(result) => Ok(result),
+            foreground_worker::Waited::HelperLeft(status) => Err(Some(status)),
+            foreground_worker::Waited::Deadline => Err(None),
+        };
+        match ended {
+            Ok(Ok(Ok(mut output))) => {
                 // The call returned here, so its end directory is known. A
                 // promoted command is not: it keeps running past this return,
                 // so only this branch may move the session directory.
                 if let Some(capture) = cwd_capture.as_ref() {
                     capture.finish(&ctx.session_id);
                 }
-                output.output.push_str(&timeout_clamp_note(timeout.clamped_from));
+                output.output.push_str(&timeout.note());
                 Ok(output)
             }
-            Some(Ok(Err(e))) => Err(anyhow::anyhow!("Command failed: {}", e)),
-            Some(Err(join_err)) => Err(anyhow::anyhow!("Command task panicked: {}", join_err)),
-            None if bridged => anyhow::bail!("Python bridge shell command reached its foreground timeout"),
-            None => {
-                // Timed out, but the command is still running. Instead of killing
-                // it, promote it to a background task so it keeps running, renders
-                // as a background-task card, and the agent is told where to find it.
+            Ok(Ok(Err(e))) => Err(anyhow::anyhow!("Command failed: {}", e)),
+            Ok(Err(join_err)) => Err(anyhow::anyhow!("Command task panicked: {}", join_err)),
+            Err(_) if bridged => anyhow::bail!("Python bridge shell command reached its foreground timeout"),
+            Err(shell_status) => {
+                // Instead of killing what still runs, promote it to a background
+                // task so it keeps running, renders as a background-task card, and
+                // the agent is told where to find it.
                 let display_name =
                     background_label::summarize_background_command(params.intent.as_deref(), &params.command);
                 let finalized = crate::background::global().subscribe_finalized();
@@ -1896,13 +1869,12 @@ impl BashTool {
                         work_handle,
                     )
                     .await;
-                // The background manager now owns this intentionally promoted worker,
-                // and the pid lets it end the children of the command too.
+                // Background manager now owns the promoted worker and its pid.
                 local_worker.disarm();
                 if child_pid != 0 {
-                    crate::background::global()
-                        .record_task_pid(&info.task_id, child_pid)
-                        .await?;
+                    let bg = crate::background::global();
+                    bg.unleave_group(child_pid);
+                    bg.record_task_pid(&info.task_id, child_pid).await?;
                 }
                 crate::server::background_work::report_started(
                     &ctx.session_id,
@@ -1914,10 +1886,37 @@ impl BashTool {
                     finalized,
                     None,
                 );
-                // Route progress parsed from the still-running command's output
-                // to the new background task, including any update seen before
-                // promotion, so the task row shows real progress from the start.
-                promoted_progress.attach_task(&info.task_id).await;
+                // Nobody can type into a terminal that only this call has.
+                let waits_for_keys = has_terminal
+                    && horon_agent_platform::term::process_tree_stdin_state(child_pid)
+                        == horon_agent_platform::term::StdinState::Reading;
+                // Hand captured output/progress to the new background task.
+                let so_far = promoted_progress.attach_task(&info.task_id, &info.output_file).await;
+                if let Some(status) = shell_status {
+                    if let Some(capture) = cwd_capture.as_ref() {
+                        capture.finish(&ctx.session_id);
+                    }
+                    let output = format_command_output(
+                        &ctx.session_id,
+                        &params.command,
+                        so_far,
+                        status.code(),
+                        exit_signal_name(&status),
+                    );
+                    let mut metadata = exit_status_metadata(&status);
+                    metadata["background"] = json!(true);
+                    metadata["task_id"] = json!(info.task_id);
+                    metadata["display_name"] = json!(display_name);
+                    metadata["output_file"] = json!(info.output_file.to_string_lossy());
+                    metadata["status_file"] = json!(info.status_file.to_string_lossy());
+                    return Ok(ToolOutput::new(format!(
+                        "{output}{}{}",
+                        timeout.note(),
+                        live_output::helper_note(&info.task_id, pipe_note)
+                    ))
+                    .with_title(title)
+                    .with_metadata(metadata));
+                }
                 let timeout_ms = timeout.duration.unwrap_or_default().as_millis() as u64;
 
                 let output = format!(
@@ -1929,7 +1928,7 @@ impl BashTool {
                      The command is still running; do not rerun it unless you intentionally want a second copy.\n\
                      Use `wait` with action=\"wait\" and task_id=\"{}\" to wait for completion or the next progress checkpoint.\n\
                      Use `wait` with action=\"output\" and task_id=\"{}\" to inspect output.\n\
-                     If you expected it to finish quickly and it did not, the `timeout` parameter is in MILLISECONDS; pass a larger value or omit it.{}{}",
+                     If you expected it to finish quickly and it did not, the `timeout` parameter is in MILLISECONDS; pass a larger value or omit it.{}{}{}",
                     timeout_ms as f64 / 1000.0,
                     info.task_id,
                     display_name,
@@ -1938,7 +1937,8 @@ impl BashTool {
                     info.task_id,
                     info.task_id,
                     pipe_note.map(|note| format!("\n\n{note}")).unwrap_or_default(),
-                    timeout_clamp_note(timeout.clamped_from),
+                    timeout.note(),
+                    live_output::so_far_note(so_far, waits_for_keys),
                 );
 
                 Ok(ToolOutput::new(output).with_title(title).with_metadata(json!({
@@ -2031,7 +2031,7 @@ impl BashTool {
                     status.code(),
                     exit_signal_name(&status),
                 );
-                output.push_str(&timeout_clamp_note(timeout.clamped_from));
+                output.push_str(&timeout.note());
                 return Ok(ToolOutput::new(output)
                     .with_title(params.intent.clone().unwrap_or_else(|| params.command.clone()))
                     .with_metadata(exit_status_metadata(&status)));
@@ -2074,7 +2074,7 @@ impl BashTool {
                      Status file: {}\n\n\
                      The command is still running; do not rerun it unless you intentionally want a second copy.\n\
                      Use `wait` with action=\"wait\" and task_id=\"{}\" to wait for completion or the next progress checkpoint.\n\
-                     Use `wait` with action=\"output\" and task_id=\"{}\" to inspect output.{}",
+                     Use `wait` with action=\"output\" and task_id=\"{}\" to inspect output.{}{}",
                     timeout_ms as f64 / 1000.0,
                     info.task_id,
                     display_name,
@@ -2083,7 +2083,8 @@ impl BashTool {
                     info.status_file.display(),
                     info.task_id,
                     info.task_id,
-                    timeout_clamp_note(timeout.clamped_from),
+                    timeout.note(),
+                    live_output::so_far_note(output_tail(&info.output_file).await, false),
                 );
                 return Ok(ToolOutput::new(output)
                     .with_title(params.intent.clone().unwrap_or_else(|| params.command.clone()))
@@ -2172,14 +2173,11 @@ impl BashTool {
         let start_dir = resolve_bash_start_dir(params.cwd.as_deref(), &ctx, session_cwd)?;
         let direnv = direnv::load(start_dir.as_deref(), &ctx).await?;
         let session_id_env = ctx.session_id.clone();
-        let pty_mode = self.pty_mode(&params);
+        let pty_mode = self.pty_mode(&params, &ctx);
         // A service runs until cancelled: its `timeout` would kill the very
         // thing the caller asked to keep alive, so readiness owns the wait.
         let timeout = if service.is_some() {
-            BashTimeout {
-                duration: None,
-                clamped_from: None,
-            }
+            BashTimeout::NONE
         } else {
             resolve_background_timeout(params.timeout)
         };
@@ -2233,7 +2231,7 @@ impl BashTool {
                             // A terminal already starts the child in its own
                             // session; every other child becomes a process-group
                             // leader so group signals reach its whole tree.
-                            horon_agent_platform::process::isolate_process_group(cmd.as_std_mut());
+                            horon_agent_platform::process::detach_from_terminal(cmd.as_std_mut());
                             None
                         }
                         bash_pty::PtyPlan::Terminal(mut handle) => {
@@ -2421,16 +2419,13 @@ impl BashTool {
              Output file: {}\n\
              Status file: {}\n\n\
              {notify_msg}{pattern_note}\n\
-             {}To wait for completion/checkpoints: use the `wait` tool with action=\"wait\" and task_id=\"{}\"\n\
-             To check progress immediately: use the `wait` tool with action=\"status\" and task_id=\"{}\"\n\
-             To see output: use the `read` tool on the output file, or `wait` with action=\"output\"\n\n\
+             {}`wait` with task_id=\"{}\": action=\"wait\" waits for the end or a checkpoint, \"status\" reports now, \"output\" shows the output.\n\n\
              {}",
             info.task_id,
             display_name,
             info.output_file.display(),
             info.status_file.display(),
             stall_msg,
-            info.task_id,
             info.task_id,
             BACKGROUND_PROGRESS_GUIDANCE,
         );
@@ -2456,7 +2451,7 @@ impl BashTool {
         if service.is_some() && params.timeout.is_some() {
             output.push_str("\n\nIgnored timeout: services run until cancelled; readiness follows ready.timeout_secs.");
         }
-        let output = format!("{output}{}", timeout_clamp_note(timeout.clamped_from));
+        let output = format!("{output}{}", timeout.note());
 
         Ok(ToolOutput::new(output)
             .with_title(description.unwrap_or_else(|| format!("Background: {}", params.command)))

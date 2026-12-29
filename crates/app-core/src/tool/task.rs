@@ -2,8 +2,8 @@ use super::{
     Registry, Tool, ToolContext, ToolEffects, ToolOutput, WeakRegistry, session_policy, session_tool_policy_shared,
     yield_result,
 };
-use crate::agent_defs::selection::{Layers, Selection, select};
-use crate::agent_defs::{self, AgentDefinition, AgentDefinitionError};
+use crate::agent_defs::selection::{Layers, Selection, definition_model, select};
+use crate::agent_defs::{self, AgentDefinition, AgentDefinitionError, CHILD_TOOLS, MEMORY_CHILD_TOOLS};
 use crate::background;
 use crate::provider::Provider;
 use crate::session::Session;
@@ -26,6 +26,13 @@ pub(super) struct Parent {
     soft_interrupts: horon_agent_agent_runtime::SoftInterruptQueue,
 }
 
+/// The models that the provider of `session_id` lists.
+pub(super) fn offered_models(session_id: &str) -> Vec<String> {
+    session_tool_policy_shared(session_id)
+        .and_then(|policy| policy.provider.as_ref()?.upgrade())
+        .map_or_else(Vec::new, |provider| provider.available_models_for_switching())
+}
+
 pub(crate) fn bind_task_parent(
     session: &Session,
     provider: &Arc<dyn Provider>,
@@ -38,6 +45,7 @@ pub(crate) fn bind_task_parent(
     if let Some(policy) = policies.get_mut(&session.id) {
         let policy = Arc::make_mut(policy);
         policy.model_preset.clone_from(&session.model_preset);
+        policy.provider = Some(Arc::downgrade(provider));
         policy.task_parent = session.parent_id.is_none().then(|| Parent {
             provider: Arc::downgrade(provider),
             persistent,
@@ -87,34 +95,6 @@ struct Prepared {
     allowed: Vec<String>,
 }
 
-const CHILD_TOOLS: &[&str] = &[
-    "read",
-    "ls",
-    "agentgrep",
-    "ast_grep",
-    "lsp",
-    "web_search",
-    "webfetch",
-    "horon",
-    "write",
-    "edit",
-    "replace",
-    "apply_patch",
-    "ast_edit",
-    "bash",
-    "debug",
-    "browser",
-    "undo",
-    "redo",
-    "context_notes",
-    "manage_skill",
-    "irc",
-];
-
-/// Memory tools a child receives only when its role lists them, and only when
-/// the parent's registry offers them (the active memory backend decides which).
-const MEMORY_CHILD_TOOLS: &[&str] = &["memory", "recall", "retain", "reflect", "memory_edit", "learn"];
-
 fn grants(tools: Option<&[String]>, name: &str) -> bool {
     tools.is_none_or(|tools| {
         tools
@@ -131,6 +111,7 @@ impl Assignment {
         permitted: &[&str],
         session_model: Option<&str>,
         preset: Option<&str>,
+        offered: &[String],
     ) -> Result<Prepared> {
         ensure!(!self.task.trim().is_empty(), "Task {} is empty", index + 1);
         let agent = self.agent.as_deref().map(str::trim).unwrap_or(agent_defs::TASK_ALIAS);
@@ -164,7 +145,7 @@ impl Assignment {
                 .and_then(|name| config.model_presets.get(name))
                 .map_or([None, None], |preset| preset.subagent_layers(&role.name)),
             setting: config.subagents.get(&role.name),
-            definition_model: role.model.as_deref(),
+            definition_model: definition_model(role.model.as_deref(), offered),
             definition_effort: role.effort.as_deref(),
             session_model,
             task_model: config.agents.task_model.as_deref(),
@@ -182,13 +163,26 @@ impl Assignment {
             "Invalid task label"
         );
         let role_tools = role.tools.as_deref();
-        let allowed = permitted
+        let without = role.without();
+        let allowed: Vec<String> = permitted
             .iter()
             .copied()
             .filter(|name| role_tools.is_some() || !MEMORY_CHILD_TOOLS.contains(name))
             .filter(|name| grants(role_tools, name) && grants(self.tools.as_deref(), name))
+            .filter(|name| !without.contains(*name))
             .map(str::to_owned)
             .collect();
+        if allowed.is_empty() {
+            let named = [role_tools, self.tools.as_deref()].into_iter().flatten().flatten();
+            let named: Vec<&str> = named.map(String::as_str).collect();
+            ensure!(
+                named.is_empty(),
+                "Task {} would run without tools: none of these can be used by role `{}`: {}",
+                index + 1,
+                role.name,
+                named.join(", ")
+            );
+        }
         Ok(Prepared {
             label: format!("task: {name}"),
             name,
@@ -229,6 +223,7 @@ impl Tool for TaskTool {
     fn parameters_schema(&self) -> Value {
         json!({
             "type":"object", "required":["tasks"], "properties":{
+                "intent": super::intent_schema_property(),
                 "context":{"type":"string","description":"Shared instructions."},
                 "blocking":{"type":"boolean","description":"Wait for answers. Omit for live IRC."},
                 "tasks":{"type":"array", "items": {"type":"object", "required":["task"], "properties":{
@@ -284,13 +279,15 @@ impl Tool for TaskTool {
                     && !super::sdk::custom(&ctx.session_id, name)
             })
             .collect();
+        let provider = parent.provider.upgrade().context("The parent provider has closed")?;
+        let offered = provider.available_models_for_switching();
         let prepared = input
             .tasks
             .into_iter()
             .enumerate()
             .map(|(index, task)| {
                 let preset = policy.model_preset.as_deref();
-                task.prepare(index, &ctx, &permitted, parent.model.as_deref(), preset)
+                task.prepare(index, &ctx, &permitted, parent.model.as_deref(), preset, &offered)
             })
             .collect::<Result<Vec<_>>>()?;
         let approval = super::run_approval::stricter(
@@ -301,7 +298,6 @@ impl Tool for TaskTool {
             && !input.blocking.unwrap_or(false)
             && parent.persistent
             && super::session_can_reach(&registry, &ctx.session_id, "wait");
-        let provider = parent.provider.upgrade().context("The parent provider has closed")?;
         let launch = Arc::new(worker::Launch {
             parent: ctx.session_id.clone(),
             parent_soft_interrupts: parent.soft_interrupts.clone(),
@@ -314,7 +310,7 @@ impl Tool for TaskTool {
             slots: self.slots.clone(),
             memory_only: policy.memory_only,
             detached,
-            transcript_token: super::acp_session::task_transcript(&ctx.session_id),
+            watcher: super::acp_session::child_feed::watcher(&ctx.session_id).filter(|_| !policy.memory_only),
         });
         let children: Vec<Child> = prepared
             .into_iter()

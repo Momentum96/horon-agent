@@ -187,6 +187,7 @@ memory = "essential"
 - `state_for`는 항목이 없는 세션에 `Off`를 돌려준다 (`crates/app-core/src/plan_mode.rs:116`).
 - `set_state`는 `Off`를 저장하지 않고 항목을 지운다 (`crates/app-core/src/plan_mode.rs:127`).
 - `clear_state`는 세션 항목을 지운다 (`crates/app-core/src/plan_mode.rs:138`).
+- `keep.rs`는 `/plan on`으로 시작한 계획 모드를 답을 기다리는 계획, 승인한 계획과 함께 `$HORON_HOME/plan-mode/<session>.json`에 남긴다. 다시 시작한 뒤 그 세션의 에이전트를 만들 때 이어받으며, 그 사이에 한 답도 반영한다. 읽을 수 없는 기록은 `/plan off`를 할 때까지 세션을 읽기 전용으로 둔다. `horon run --plan`의 계획 모드는 그 실행과 함께 끝나며 기록하지 않는다.
 - `transition`은 상태를 바꾸고 그 전이를 세션 재생 타임라인에 기록한다 (`crates/app-core/src/plan_mode.rs:253`).
 
 거절 문구는 `block_message`가 만든다 (`crates/app-core/src/plan_mode.rs:241`). 무엇이 거절됐는지, 아무것도 바뀌지 않았는지, 빠져나갈 두 길이 무엇인지를 한 문단에 담는다. 같은 호출을 다시 보내도 결과가 같다는 점도 적는다.
@@ -237,7 +238,7 @@ memory = "essential"
 
 요청은 `context.grant_capability`(`append` 또는 `write`)로 효과를 실어 보내므로, 승인을 저장하는 쪽은 큐에 든 요청만 읽으면 되고 레지스트리를 조회하지 않는다. 경로는 데몬이 만든 요청 스냅숏에서 오고 클라이언트에서 오지 않으므로, 클라이언트가 자기 답의 범위를 넓힐 수 없다.
 
-`[tools] restricted_paths`는 글롭 목록이고, 모델이 쓴 경로, 작업 디렉터리 기준으로 해석한 경로, 정규화 경로 셋에 차례로 대어 본다. 구분자가 없는 패턴은 파일 이름에도 대므로 `secrets.env`가 `/srv/app/secrets.env`를 덮는다. `~/`로 시작하는 패턴은 호출이 경로를 어떻게 적든 홈 디렉터리를 덮는다. 해석할 수 없는 패턴은 모든 경로를 제한한다. 읽을 수 없는 제한이 제한 없음이 되어서는 안 되기 때문이다. `bash`는 여기서 경로를 대지 않으며 `[[tools.bash_patterns]]`가 그 역할을 한다.
+`[tools] restricted_paths`는 글롭 목록이고, 모델이 쓴 경로, 작업 디렉터리 기준으로 해석한 경로, 정규화 경로 셋에 차례로 대어 본다. 구분자가 없는 패턴은 파일 이름에도 대므로 `secrets.env`가 `/srv/app/secrets.env`를 덮는다. `~/`로 시작하는 패턴은 호출이 경로를 어떻게 적든 홈 디렉터리를 덮는다. 도구와 규칙이 받는 다른 글롭과 마찬가지로 `{pem,key}`는 두 낱말 가운데 하나를 뜻한다. 완성된 글자로 저장한 이름과 macOS가 쓰는 것처럼 자모가 풀린 이름(NFC, NFD)은 같은 것으로 본다. 해석할 수 없는 패턴은 모든 경로를 제한한다. 읽을 수 없는 제한이 제한 없음이 되어서는 안 되기 때문이다. 폴더를 훑는 검색, 목록, `replace`는 이런 파일을 빼고, 이름은 밝히지 않은 채 뺐다고 알린다. 파일을 직접 지목한 호출은 승인을 묻는다. `bash`는 여기서 경로를 대지 않으며 `[[tools.bash_patterns]]`가 그 역할을 한다.
 
 ACP에서는 두 범위 옵션(`allow-path`, `allow-folder`)을 v2 세션에서만, 그것도 호출이 경로를 하나만 댈 때만 제공한다. v1 세션은 늘 그렇듯 네 개 옵션만 제공한다.
 
@@ -251,7 +252,9 @@ ACP에서는 두 범위 옵션(`allow-path`, `allow-folder`)을 v2 세션에서�
 
 프로바이더의 JSON 작성기는 때때로 인자의 타입을 틀리게 쓴다. 불리언 자리에
 `"true"`를, 숫자 자리에 `"5000"`을 보내는 식이다. 도구가 실행되기 전에
-디스패처가 스키마가 지정한 값으로 형을 맞추고 무엇을 바꿨는지 기록한다. 처음
+디스패처가 스키마가 지정한 값으로 형을 맞추고 무엇을 바꿨는지 기록한다. 필수
+인자인 `file_path`를 `filePath`나 `path`로 보내는 것처럼 비슷한 이름으로 온 인자는
+승인과 경로 검사 전에 스키마의 이름으로 바꾼다. 처음
 호출이 스키마와 맞았던 경우에는 복구 경로도, 추가 할당도 없다.
 
 복구된 호출은 세 자리에 흔적을 남긴다.
@@ -332,7 +335,7 @@ Codex 봉투(`*** Begin Patch`)도 같은 방식으로 사전 검사한다(`crat
 
 `read`는 호출이 `hashline: true`를 주거나, `hashline`을 생략했는데 `[tools] edit_mode`가 기본값 `hashline`이면 각 줄 앞에 `{줄번호:>5}#{태그}:{본문}`을 붙인다 (`crates/app-core/src/tool/read.rs:64` `ReadInput::hashline`). 태그는 그 줄 바이트의 SHA-256 첫 두 바이트를 소문자 16진수 네 자리로 쓴 것이다 (`crates/edit-safety/src/hashline.rs:27` `tag_for`). 16비트 값이므로 암호학적 약속이 아니라, 모델이 읽은 줄을 가리키는 값싼 표식이다.
 
-- 2000바이트를 넘는 줄은 잘리고 `----` 태그를 받는다 (`read_selector.rs:15` `MAX_LINE_LEN`). 이 앵커는 내용을 가리키지 않으므로 편집에 쓸 수 없다.
+- 2000바이트를 넘는 줄은 잘리고, 빠진 바이트 수와 `----` 태그를 받는다 (`read_selector.rs:15` `MAX_LINE_LEN`). 이 앵커는 내용을 가리키지 않으므로 편집에 쓸 수 없다.
 - hashline 편집은 별도 도구가 아니라 `edit`의 한 형식이다. `[tools] edit_mode`(기본 `hashline`, 또는 `replace`; 한 프로세스에서는 `HORON_AGENT_EDIT_MODE`)가 `edit`이 보내는 스키마와 설명을 고른다 (`crates/base/src/config/edit_mode.rs` `ToolConfig::edit_mode`). `edit_mode`가 없으면 예전 `hashline_edit = false`, `disabled = ["hashline_edit"]`, `[tools.load_mode] hashline_edit = "off"`는 `replace`를 고르며, 어느 것도 `edit`을 빼지 않는다.
 - `edit`은 어느 mode에서든 두 형식을 받는다. `ops`, `move_to`, `delete`를 채운 호출은 hashline 경로로, `old_string`, `new_string`, `edits`를 채운 호출은 정확 일치 치환으로 가고, 둘 다 채운 호출은 거부한다 (`crates/app-core/src/tool/edit_form.rs` `call_form`). 예전 이름 `hashline_edit` 호출은 `edit`으로 해석되므로 (`crates/tool-types/src/lib.rs` `resolve_tool_name`) 저장된 세션은 그대로 재생된다.
 - hashline 입력은 `file_path`와 `ops` 배열이다. 각 op는 `start_anchor`, 선택적 `end_anchor`, `new_text`를 가진다.
@@ -424,6 +427,10 @@ Chat Completions를 말하지 않는 모델을 쓰는 유일한 도구다. `[too
 | URL만 있는 `data` 항목 | 오류. 도구는 다른 호스트를 가져오지 않는다. |
 | 호출이 180초를 넘김 | 오류. 이미지는 느리므로 한도가 넉넉하지만 존재한다. |
 
+## `bash` 호출이 시작하는 곳
+
+`bash` 호출은 앞 호출이 끝난 디렉터리에서 시작하고, 첫 호출은 세션의 작업 디렉터리에서 시작한다. 그 디렉터리는 세션과 함께 저장되므로(`crates/app-core/src/tool/bash/shell_dir.rs`) 데몬을 다시 시작하거나 세션을 이어 쓰거나 갈라 내거나 `run --continue`를 써도 그대로다. 세션의 작업 디렉터리가 바뀌면 새 디렉터리에서 다시 시작하고, 저장된 디렉터리가 사라졌을 때는 작업 디렉터리에서 시작한다. `[tools] bash_session_cwd = false`는 모든 호출을 작업 디렉터리에서 시작하게 한다.
+
 ## 로그인 파일과 데몬의 명령
 
 launchd, 서비스 관리자, 데스크톱 앱이 띄운 데몬에는 사용자의 셸이 준비하는 것이 없고 `PATH`조차 없을 때가 많다. 그래서 데몬은 로그인 셸이 갖추는 상태로 `bash` 명령을 시작한다(`crates/app-core/src/tool/bash/login_state.rs`). 로그인 셸 하나가 파일을 읽고 변수, 함수, 별칭, 옵션을 보고한다. 일반 셸과 다른 변수는 각 명령의 환경에 넣고, 셸만 가질 수 있는 것은 `$HORON_HOME/state/login-shell.bash`에 적는다. `BASH_ENV`가 이 파일을 가리키므로 bash가 먼저 읽는다.
@@ -483,6 +490,8 @@ launchd, 서비스 관리자, 데스크톱 앱이 띄운 데몬에는 사용자�
 작업을 시작한 세션은 일치한 줄을 최대 20 개 받는다. 각 알림에는 작업과 출력 스트림을 표시한다. 마지막 줄에 줄바꿈이 없어도 비교한다. 출력은 `wait action=output`으로 계속 조회할 수 있고, 별도 완료 알림은 `notify`로 제어한다. 실시간 알림은 모델을 깨우지 않는다.
 
 ## 백그라운드 작업 기다리기
+
+`wait action=list`는 이 세션의 백그라운드 작업과 다른 세션에서 아직 도는 작업을 보여 주고, 다른 세션에서 끝난 작업은 개수만 알린다. `session_only: true`는 이 세션 것만, `session_only: false`는 모두 보여 준다.
 
 `wait action=wait`는 백그라운드 작업을 기다린다. 선택 플래그 두 개가 기다리는 대상을 넓히고, 둘 다 주지 않은 호출은 예전과 똑같이 동작한다 (`crates/app-core/src/tool/bg_wait.rs`).
 
@@ -650,7 +659,7 @@ config 하위 디렉터리 규칙 본문
 
 `{"action": "install", "name": "<추천 이름>"}`은 추천 목록 항목이 밝힌 고정 저장소에서 설치한다. 모델이 명령을 넘기지 않는다. `{"action": "install", "source": "<git URL 또는 경로>", "ref": "<브랜치, 태그, 커밋>"}`은 그 밖의 스킬을 설치하고, `source`와 함께 준 `name`은 스킬이 여럿 든 저장소에서 하나를 고른다. 복제는 얕게 하고 대상 옆 준비 디렉터리에 받은 뒤, `SKILL.md` 해석과 이름 검증을 마쳐야 이름 하나로 제자리에 옮긴다. 그래서 거절된 설치는 아무것도 쓰지 않는다. 이름과 설명은 frontmatter에서 읽고, 관리 디렉터리의 `install-lock.json`이 설치마다 이름, 출처, 요청한 ref, 확정된 커밋을 기록한다. 설치기는 `crates/base/src/skill_install.rs`에 있다.
 
-명령줄에서는 `horon skills list [--json]`이 스킬마다 경로를 보여 주고, 설치한 스킬은 설치 잠금에 기록된 출처와 커밋도 보여 준다. `horon skills install <출처> [--ref REF] [--name NAME] --approve`는 `manage_skill install`과 같은 설치기를 실행한다. git 저장소가 아닌 로컬 폴더는 복사하고 `local-copy`로 기록하며, `--ref`는 브랜치, 태그, 커밋을 받는다. `--approve`가 없으면 아무것도 쓰지 않는다. `[tools] managed_skills = true`도 필요하다.
+명령줄에서는 `horon skills list [--json]`이 스킬마다 경로를 보여 주고, 설치한 스킬은 설치 잠금에 기록된 출처와 커밋도 보여 준다. 쓸 수 없는 `SKILL.md`는 이유와 함께 표준 오류로 알려 주고, `horon agents list`도 서브에이전트 정의에 대해 똑같이 한다. `horon skills install <출처> [--ref REF] [--name NAME] --approve`는 `manage_skill install`과 같은 설치기를 실행한다. git 저장소가 아닌 로컬 폴더는 복사하고 `local-copy`로 기록하며, `--ref`는 브랜치, 태그, 커밋을 받는다. `--approve`가 없으면 아무것도 쓰지 않는다. `[tools] managed_skills = true`도 필요하다.
 
 출처는 `https://`, `ssh://`, `file://` URL, `user@host:path` 원격, 이미 있는 로컬 폴더만 받는다. 앞이 `-`인 값, `ext::` 같은 `transport::address` 원격, 암호화하지 않은 `http://`와 `git://`은 폴더를 만들기 전에 거절하므로 거절된 출처는 일부만 설치된 스킬을 남기지 않는다. 복제는 임시 폴더에서 하고 이름 변경 한 번으로 완성된 스킬을 제자리에 둔다. 설치 스크립트는 실행하지 않고 기존 스킬을 덮어쓰지 않는다. 레지스트리 검색과 게시는 이 명령에 포함하지 않는다.
 
@@ -942,6 +951,8 @@ Windows에서는 나이 검사가 유일한 보호이므로, `target/`이 스크
 
 `[tools] read_default_limit = 300`을 설정하면 `limit`이나 끝 줄을 지정하지 않은 `read`의 기본 페이지 크기를 바꾼다. 기본값은 5,000줄이고 설정값은 1줄부터 5,000줄 사이로 제한한다. 명시적 `limit` 값은 `1` 이상이어야 한다(`limit = 0`은 거부한다). 직접 지정한 줄 수, 줄 범위와 경로에 붙인 줄 선택자는 기존 방식대로 작동한다. 뒤에 줄이 남으면 이어서 읽을 위치를 안내한다.
 
+세션의 작업 디렉터리가 없는 동안 파일 도구는 그 안의 경로를 거절한다(`crates/app-core/src/tool/gone_dir.rs`). 이름을 바꾼 프로젝트 폴더가 쓰기 때문에 다시 생기지 않게 하기 위해서다. 메시지는 `horon session move`를 알려 준다.
+
 파일 변이 도구(`write`, `edit`, `apply_patch`, `replace`, `patch`)는 운영자 본인을 위한 프로세스에서 절대 경로, `~/`, `..`, 심볼릭 링크로 작업 디렉터리 밖에도 쓴다. `bash`와 같은 범위이며, 그런 호출을 먼저 물을지는 승인 모드와 `[tools] restricted_paths`가 정한다. 호스팅 프로세스(`HORON_AGENT_HOSTING_MODE` 설정)나 호스팅 정책 해석에 실패한 프로세스는 `..`와 심볼릭 링크를 포함해 정규화된 작업공간(및 `--add-dir`로 허용한 디렉터리) 경계 밖 쓰기를 차단한다(`crates/app-core/src/tool/path_policy.rs` `workspace_containment_applies`). `skill://`, `history://` 같은 읽기 전용 주소에 쓰는 호출은 거절한다. `webfetch`는 루프백·사설망·링크로컬/메타데이터·예약 대역 IP와 `.localhost`/`.local`/`.internal` 호스트명, DNS 해석 또는 리다이렉트 대상의 비공개 주소를 거부한다.
 
 ### Markdown 제목 요약
@@ -1079,7 +1090,7 @@ grep 모드에서 `before`와 `after`로 일치한 줄 앞뒤를 원래 줄 번�
 
 자격증명이 프로바이더로 나갈 때 실제 값 대신 자리표시자가 실린다. 모양은 `«SECRET:<label>:<base>»`이다. `label`은 검출 규칙의 이름이고, `base`는 실제 값 하나에 대응하는 12자 문자열이다. `base`는 horon-agent 홈의 `secret-placeholder.key`에 저장된 32바이트 키로 계산한 HMAC-SHA256 앞 8바이트를 36진수(`A`–`Z`, `0`–`9`)로 적은 값이다. 키 파일은 0600으로 만들고, 없으면 새로 만든다. 키 파일을 만들지 못하면 프로세스마다 새 임시 키를 쓰고 경고를 남긴다.
 
-같은 실제 값은 언제나 같은 자리표시자를 받는다. 한 값이 대화에 여러 번 나와도 자리표시자가 바뀌지 않으므로, 캐시되는 프롬프트 접두사가 흔들리지 않는다. 키가 파일에 남으므로 재시작 뒤 이어서 여는 세션도 예전 자리표시자를 그대로 복원한다. 세션 보관함을 만들 때 이름이 `KEY`, `SECRET`, `TOKEN`, `PASSWORD`, `PASS`, `AUTH`, `CREDENTIAL`, `PRIVATE`에 해당하고 값이 8자 이상인 환경 변수를 미리 등록하므로, 환경 변수에서 온 자격증명의 자리표시자도 재시작 뒤에 풀린다.
+같은 실제 값은 언제나 같은 자리표시자를 받는다. 한 값이 대화에 여러 번 나와도 자리표시자가 바뀌지 않으므로, 캐시되는 프롬프트 접두사가 흔들리지 않는다. 실제 값은 메모리에만 있다. 키가 파일에 남으므로, 재시작 뒤 이어서 여는 세션은 도구가 그 값을 다시 보여 주면 예전과 같은 자리표시자를 쓴다. 그 전에 자리표시자를 쓰거나 실행하거나 보내려는 호출은 거절하고, 값이 있던 곳을 다시 읽으라고 모델에게 알린다(`crates/app-core/src/tool/lost_secret.rs`). 세션 보관함을 만들 때 이름이 `KEY`, `SECRET`, `TOKEN`, `PASSWORD`, `PASS`, `AUTH`, `CREDENTIAL`, `PRIVATE`에 해당하고 값이 8자 이상인 환경 변수를 미리 등록하므로, 환경 변수에서 온 자격증명의 자리표시자도 재시작 뒤에 풀린다.
 
 세 모드가 있다 (`crates/config-types/src/lib.rs:502`).
 

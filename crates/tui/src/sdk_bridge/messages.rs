@@ -261,8 +261,12 @@ pub enum Incoming {
     },
     /// Output from a command, drawn as information rather than a warning.
     Info(String),
-    /// `/model` switched the session to `name`.
-    ModelSet(String),
+    /// `/model` switched the session to `name`. `unlisted` is set when no list
+    /// has that name, with the closest one that is listed.
+    ModelSet {
+        name: String,
+        unlisted: Option<Option<String>>,
+    },
     /// `/clear-context` cleared the model context.
     ContextCleared,
     /// `/compact` finished with one structured handoff outcome.
@@ -324,6 +328,12 @@ pub enum Incoming {
     Swarm(Vec<super::SwarmRow>),
     /// Only the archived sessions, newest first.
     ArchivedSessions(Vec<SessionRow>),
+    /// Rows of the open session list whose conversation has been read since.
+    SessionsRead {
+        rows: Vec<SessionRow>,
+        archived: bool,
+        wanted: super::session_list::Wanted,
+    },
     /// Noted sessions that no longer exist, and how many could not be checked.
     SessionsChecked {
         gone: Vec<String>,
@@ -342,7 +352,11 @@ pub enum Incoming {
     /// saying a turn runs while nothing does.
     RetryRefused(String),
     /// The skills the harness reports for the session it serves.
-    Skills(Vec<SkillRow>),
+    Skills {
+        rows: Vec<SkillRow>,
+        /// Files that name no skill because of a mistake in them, with why.
+        unusable: Vec<(String, String)>,
+    },
     /// The slash commands the installed packages supply for that session.
     ///
     /// Replaces the whole list, like [`Self::Skills`]: the answer names one

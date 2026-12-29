@@ -67,7 +67,7 @@ struct SkillInput {
     #[serde(default)]
     description: Option<String>,
     /// Managed `create`/`update`: the markdown body of the skill.
-    #[serde(default)]
+    #[serde(default, alias = "content")]
     body: Option<String>,
     /// `install`: a git source to install from. Exactly one of `name` and
     /// `source` selects the source.
@@ -212,10 +212,10 @@ impl SkillTool {
                         install
                     ),
                     None => anyhow::anyhow!(
-                        "Skill '{}' is endorsed but not installed (source: {}). Install it into ~/.horon/skills/{}/SKILL.md, then run manage_skill reload_all.",
+                        "Skill '{}' is endorsed but not installed (source: {}). Install it into {}, then run manage_skill reload_all.",
                         name,
-                        endorsed.source,
-                        name
+                        endorsed.display_source(),
+                        crate::storage::home_file(&format!("skills/{name}/SKILL.md"))
                     ),
                 }
             } else {
@@ -260,6 +260,9 @@ impl SkillTool {
                 output.push_str(&format!("## /{}\n", skill.name));
                 output.push_str(&format!("  {}\n", skill.description));
                 output.push_str(&format!("  Path: {}\n", skill.path.display()));
+                if skill.user_only {
+                    output.push_str("  Only the user starts it: use it when they name it\n");
+                }
                 if let Some(ref tools) = skill.allowed_tools {
                     output.push_str(&format!("  Tools: {}\n", tools.join(", ")));
                 }
@@ -289,13 +292,16 @@ impl SkillTool {
             Ok(true) => {
                 // Re-read to get updated info
                 if let Some(skill) = registry.get(&name) {
-                    Ok(ToolOutput::new(format!(
+                    let mut output = format!(
                         "Reloaded skill '{}'\n\nDescription: {}\nPath: {}",
                         name,
                         skill.description,
                         skill.path.display()
-                    ))
-                    .with_title(format!("Skills: Reloaded {}", name)))
+                    );
+                    if skill.user_only {
+                        output.push_str("\nOnly the user starts it: use it when they name it");
+                    }
+                    Ok(ToolOutput::new(output).with_title(format!("Skills: Reloaded {}", name)))
                 } else {
                     Ok(ToolOutput::new(format!("Reloaded skill '{}'", name))
                         .with_title(format!("Skills: Reloaded {}", name)))
@@ -343,7 +349,14 @@ impl SkillTool {
                 );
 
                 for skill in skills {
-                    output.push_str(&format!("- /{}: {}\n", skill.name, skill.description));
+                    if skill.user_only {
+                        output.push_str(&format!(
+                            "- /{}: {} (only the user starts it)\n",
+                            skill.name, skill.description
+                        ));
+                    } else {
+                        output.push_str(&format!("- /{}: {}\n", skill.name, skill.description));
+                    }
                 }
 
                 Ok(ToolOutput::new(output).with_title(format!("Skills: Reloaded {}", global_count)))
@@ -568,15 +581,17 @@ pub(crate) fn write_managed_skill_file(
 /// because a switch that is off is exactly why a skill the operator installed
 /// elsewhere does not appear here.
 fn skill_source_help() -> String {
+    use crate::storage::home_file;
     let mut help = String::from("Skills are loaded from, highest priority first:\n");
     for path in crate::skill::project_skill_paths() {
         help.push_str(&format!("- ./{path}/<skill-name>/SKILL.md (workspace)\n"));
     }
-    help.push_str("- ~/.horon/skills/<skill-name>/SKILL.md (user)\n");
+    help.push_str(&format!("- {} (user)\n", home_file("skills/<skill-name>/SKILL.md")));
     help.push_str("- ~/.claude/skills and installed Claude Code plugins ([skills] claude_user, off by default)\n");
     help.push_str("- ~/.agents/skills (user)\n");
     help.push_str("- ~/.codex/skills ([skills] codex_user, off by default)\n");
-    help.push_str("- ~/.horon/managed-skills ([tools] managed_skills, off by default)\n\n");
+    let managed = home_file("managed-skills");
+    help.push_str(&format!("- {managed} ([tools] managed_skills, off by default)\n\n"));
     help.push_str("A workspace skill wins over a user skill of the same name.\n\n");
     help
 }
@@ -614,7 +629,7 @@ fn append_endorsed_skills(output: &mut String, installed: &std::collections::Has
             let status = if is_installed { "installed" } else { "not installed" };
             output.push_str(&format!("  - /{} [{}]\n", skill.name, status));
             output.push_str(&format!("      {}\n", skill.description));
-            output.push_str(&format!("      source: {}\n", skill.source));
+            output.push_str(&format!("      source: {}\n", skill.display_source()));
             if !is_installed && let Some(install) = skill.install {
                 output.push_str(&format!("      install: {}\n", install));
             }

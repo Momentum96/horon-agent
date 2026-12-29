@@ -33,13 +33,17 @@ pub(crate) fn test_horon_agent_home_lock() -> std::sync::MutexGuard<'static, ()>
 /// - Fallback: `std::env::temp_dir()`
 ///
 /// Can be overridden with `$HORON_AGENT_RUNTIME_DIR`.
+fn non_blank_env_path(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key)
+        .filter(|value| !value.to_string_lossy().trim().is_empty())
+        .map(PathBuf::from)
+}
+
 pub fn runtime_dir() -> PathBuf {
-    // Set but empty is unset: it would name the working directory.
+    // Set but blank is unset: it would name the working directory or a folder called ` `.
     for key in ["HORON_AGENT_RUNTIME_DIR", "XDG_RUNTIME_DIR"] {
-        if let Ok(dir) = std::env::var(key)
-            && !dir.is_empty()
-        {
-            return PathBuf::from(dir);
+        if let Some(dir) = non_blank_env_path(key) {
+            return dir;
         }
     }
     if let Some(dir) = horon_agent_platform::paths::user_runtime_dir() {
@@ -63,9 +67,15 @@ fn ensure_private_runtime_dir(path: &Path) {
     horon_agent_platform::fs::harden_dir_permissions(path);
 }
 
+/// The folder `HORON_HOME` names. A blank value names none: as a path it would
+/// be the current directory, or one called ` ` in it.
+pub fn configured_home() -> Option<PathBuf> {
+    non_blank_env_path("HORON_HOME")
+}
+
 pub fn horon_agent_dir() -> Result<PathBuf> {
-    if let Ok(path) = std::env::var("HORON_HOME") {
-        return Ok(PathBuf::from(path));
+    if let Some(home) = configured_home() {
+        return Ok(home);
     }
 
     let home = horon_agent_platform::paths::home_dir().ok_or_else(|| anyhow::anyhow!("No home directory"))?;
@@ -78,7 +88,7 @@ pub fn horon_agent_dir() -> Result<PathBuf> {
 /// Sandboxed runs must not consult machine-global resources, such as the macOS
 /// Keychain, that cannot be redirected beneath `HORON_HOME`.
 pub fn running_with_sandboxed_home() -> bool {
-    let Some(configured) = std::env::var_os("HORON_HOME").map(PathBuf::from) else {
+    let Some(configured) = configured_home() else {
         return false;
     };
     let Some(default) = horon_agent_platform::paths::home_dir().map(|home| home.join(".horon")) else {
@@ -88,6 +98,15 @@ pub fn running_with_sandboxed_home() -> bool {
     match (configured.canonicalize(), default.canonicalize()) {
         (Ok(configured), Ok(default)) => configured != default,
         _ => configured != default,
+    }
+}
+
+/// How a message names `relative` in the home folder: `~/.horon/...`, or the
+/// whole path when `HORON_HOME` is set.
+pub fn home_file(relative: &str) -> String {
+    match configured_home() {
+        Some(home) => home.join(relative).display().to_string(),
+        None => format!("~/.horon/{relative}"),
     }
 }
 
@@ -106,8 +125,8 @@ pub fn logs_dir() -> Result<PathBuf> {
 /// When `HORON_AGENT_RUNTIME_DIR` is set (tests and sandboxed temp servers), it
 /// takes precedence so isolated runs never touch the real horon-agent home.
 pub fn durable_state_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("HORON_AGENT_RUNTIME_DIR") {
-        return PathBuf::from(dir).join("durable-state");
+    if let Some(dir) = non_blank_env_path("HORON_AGENT_RUNTIME_DIR") {
+        return dir.join("durable-state");
     }
     match horon_agent_dir() {
         Ok(dir) => dir.join("state"),
@@ -122,8 +141,8 @@ pub fn durable_state_dir() -> PathBuf {
 /// `$HORON_HOME/config/horon-agent` so self-dev/tests do not leak into the user's
 /// real config directory.
 pub fn app_config_dir() -> Result<PathBuf> {
-    if let Ok(path) = std::env::var("HORON_HOME") {
-        return Ok(PathBuf::from(path).join("config").join("horon-agent"));
+    if let Some(home) = configured_home() {
+        return Ok(home.join("config").join("horon-agent"));
     }
 
     horon_agent_platform::paths::user_config_dir("horon-agent")
@@ -141,8 +160,8 @@ pub fn user_home_path(relative: impl AsRef<Path>) -> Result<PathBuf> {
         anyhow::bail!("user_home_path expects a relative path, got {}", relative.display());
     }
 
-    if let Ok(path) = std::env::var("HORON_HOME") {
-        return Ok(PathBuf::from(path).join("external").join(relative));
+    if let Some(home) = configured_home() {
+        return Ok(home.join("external").join(relative));
     }
 
     let home = horon_agent_platform::paths::home_dir().ok_or_else(|| anyhow::anyhow!("No home directory"))?;
@@ -529,7 +548,7 @@ mod env_file_tests {
         if std::process::Command::new("mkfifo")
             .arg(&fifo)
             .status()
-            .is_ok_and(|s| s.success())
+            .is_ok_and(|s| s.success() && fifo.exists())
         {
             let err = read_secret_text(&fifo).expect_err("FIFO env file must be rejected without blocking");
             assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);

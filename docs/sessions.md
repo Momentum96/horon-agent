@@ -13,6 +13,7 @@ A session is the conversation, its todos, goal, artifacts and runtime journal. I
 | Start fresh in the same folder | `/new` |
 | Branch from an earlier point into a new session | `/fork` |
 | Rename | `/rename <title>` or `horon session rename` |
+| Keep going after the folder was renamed or moved | `horon session move <id> <new folder> --apply` |
 | Hide from the list without deleting | `horon session archive`; bring back with `horon session restore` or `/archived` |
 | Delete for good | `horon session delete <id> --yes`, or `/session delete` for the current one |
 | A readable transcript | `horon export <id>` (Markdown) or `--html` (offline HTML); secrets redacted, tool results over 4 KiB cut |
@@ -20,13 +21,19 @@ A session is the conversation, its todos, goal, artifacts and runtime journal. I
 | Check for damage | `horon session inspect <id> [--json]` (read-only), `horon session doctor` |
 | Bring in a Claude Code or Codex transcript | `horon session import-transcript <file> --apply`, then `horon --resume <id>` with the id it prints |
 
+These commands take the session ID, its memorable short name (`fox`) or its whole title. A name that several sessions share is refused with their IDs.
+
 Before writing an offline session bundle, import checks that every declared event page is readable, uses the supported protocol and belongs to the manifest's session, and verifies that the declared history reaches the expected heads. If source and destination histories diverge, import retains both full histories and reports a conflict after the last valid page. The session then waits for a choice: `horon session inspect <id>` shows how each branch ends, and `horon session select <id> <head>` continues one of them here (the first characters of the head are enough). The other branch stays stored and can be selected later. The write phase is not an all-or-nothing transaction; keep the source bundle until verification and do not modify it during import.
 
 A repaired or rewound session keeps the branch it left. The bundle names the branch the exporting machine worked on, and a machine without work of its own in that session continues there. A bundle written by an older version does not name it; export the session again with this version.
 
 A session whose stored records are damaged is left out of `horon --resume` and `horon --continue`, and named on stderr. The others stay available.
 
-An imported transcript is text only. It runs on your provider: the other agent's model is kept only when the active profile lists it, and `-m` or `/model` picks another.
+The terminal client says so when it opens a session whose folder is gone. A session that is still open somewhere takes the folder or name that `horon session move` or `rename` gave it over with its next message.
+
+`horon --continue` opens your own conversations and the forks of them. It leaves out a session that an agent started, such as a reviewer or a worker; open one with `horon --resume <id>`.
+
+An imported transcript is text only; commands and other tool calls stay in it as text, with their results. It runs on your provider: the other agent's model is kept only when the active profile lists it, and `-m` or `/model` picks another.
 
 ## Deleting
 
@@ -40,7 +47,7 @@ An imported transcript is text only. It runs on your provider: the other agent's
 ## What a resumed session contains
 
 - The full stored history, including tool calls and results.
-- Older parts that compaction summarized: the model sees the summary; the original stays readable through `read history://current`.
+- Older parts that compaction summarized: the model sees the summary; the original stays readable through `read history://current`. When this happens on its own during a conversation, `horon-tui` says so in one line, with the size before and after. When there is no time for a summary, the oldest messages are left out instead, and the line says that.
 - Undo history does not survive a restart ([editing.md](editing.md)).
 - The session keeps its provider profile and model; `/model` changes them.
 

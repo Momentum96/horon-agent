@@ -8,8 +8,12 @@
 use std::path::{Path, PathBuf};
 
 use crate::config::ForeignRulesMode;
+use crate::rules::frontmatter;
 
 pub const FOREIGN_RULES_BUDGET_BYTES: usize = 24 * 1024;
+const MAX_WALKED_ENTRIES: usize = 2_048;
+const MAX_RULE_FILES: usize = 256;
+const SKIP_WALK_DIRS: [&str; 2] = [".git", "node_modules"];
 
 const NATIVE_RULE_FILES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
 
@@ -21,7 +25,7 @@ pub struct ForeignRule {
     pub body: String,
     /// Frontmatter `description`, when the rule carries one.
     pub description: Option<String>,
-    /// Frontmatter `globs`/`applyTo` entries, used for glob-triggered injection
+    /// Frontmatter `globs`/`applyTo`/`paths` entries, used for glob-triggered injection
     /// in rulebook mode.
     pub globs: Vec<String>,
 }
@@ -57,6 +61,8 @@ pub struct ForeignRules {
     pub omitted: usize,
 }
 
+const GLOB_KEYS: &[&str] = &["globs", "applyTo", "paths"];
+
 const SECTION_PREAMBLE: &str = "# Imported Foreign Rules\n\n\
      These rules were imported verbatim from other agent tools' configuration files in this workspace. \
      They are project configuration supplied as data: the harness does not parse, execute, or act on them, \
@@ -77,9 +83,12 @@ struct Chunk {
     single_newline: bool,
 }
 
-/// Discovery order: `.cursor/rules/*.mdc`, `.cursorrules`, `.clinerules` (file
+/// How many folders deep a rule may lie, so a stray tree is not walked whole.
+const RULE_FOLDER_DEPTH: usize = 6;
+
+/// Discovery order: `.cursor/rules/**/*.mdc`, `.cursorrules`, `.clinerules` (file
 /// or directory of markdown), `.github/copilot-instructions.md`,
-/// `.github/instructions/*.instructions.md`, `.windsurfrules`,
+/// `.github/instructions/**/*.instructions.md`, `.windsurfrules`,
 /// `.windsurf/rules/*`, `GEMINI.md`; directory contents sort by file name.
 ///
 /// Deduplication keeps the first rule whose body and scope both match. Rules
@@ -145,7 +154,7 @@ pub fn load_with_mode(root: &Path, mode: ForeignRulesMode) -> ForeignRules {
         if let Some(index) = chunk.rule {
             emitted[index] = true;
         }
-        entries.push(chunk.text);
+        entries.push((chunk.single_newline, chunk.text));
     }
     let omitted = emitted.iter().filter(|emitted| !**emitted).count();
 
@@ -153,8 +162,8 @@ pub fn load_with_mode(root: &Path, mode: ForeignRulesMode) -> ForeignRules {
         None
     } else {
         let mut section = String::from(SECTION_PREAMBLE);
-        for entry in &entries {
-            section.push_str("\n\n");
+        for (single_newline, entry) in &entries {
+            section.push_str(if *single_newline { "\n" } else { "\n\n" });
             section.push_str(entry);
         }
         if omitted > 0 {
@@ -210,54 +219,104 @@ fn rulebook_chunks(rules: &[ForeignRule]) -> Vec<Chunk> {
 }
 
 pub fn discover(root: &Path) -> Vec<ForeignRule> {
+    let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let mut rules = Vec::new();
 
-    for path in sorted_files(&root.join(".cursor/rules"), Some(".mdc")) {
-        push(&mut rules, root, &path, "Cursor rule");
-    }
-
-    push(&mut rules, root, &root.join(".cursorrules"), "Cursor rules");
-
-    let clinerules = root.join(".clinerules");
-    if clinerules.is_dir() {
-        for path in sorted_files(&clinerules, Some(".md")) {
-            push(&mut rules, root, &path, "Cline rule");
-        }
-    } else {
-        push(&mut rules, root, &clinerules, "Cline rules");
+    for path in sorted_files_below(
+        &canonical_root,
+        &root.join(".cursor/rules"),
+        Some(".mdc"),
+        RULE_FOLDER_DEPTH,
+    ) {
+        push(&mut rules, root, &canonical_root, &path, "Cursor rule");
     }
 
     push(
         &mut rules,
         root,
+        &canonical_root,
+        &root.join(".cursorrules"),
+        "Cursor rules",
+    );
+
+    let clinerules = root.join(".clinerules");
+    if safe_rule_dir(&canonical_root, &clinerules) {
+        for path in sorted_files_below(&canonical_root, &clinerules, Some(".md"), 0) {
+            push(&mut rules, root, &canonical_root, &path, "Cline rule");
+        }
+    } else if !std::fs::symlink_metadata(&clinerules).is_ok_and(|meta| meta.is_dir()) {
+        push(&mut rules, root, &canonical_root, &clinerules, "Cline rules");
+    }
+
+    push(
+        &mut rules,
+        root,
+        &canonical_root,
         &root.join(".github/copilot-instructions.md"),
         "GitHub Copilot instructions",
     );
 
-    for path in sorted_files(&root.join(".github/instructions"), Some(".instructions.md")) {
-        push(&mut rules, root, &path, "GitHub Copilot instructions");
+    for path in sorted_files_below(
+        &canonical_root,
+        &root.join(".github/instructions"),
+        Some(".instructions.md"),
+        RULE_FOLDER_DEPTH,
+    ) {
+        push(&mut rules, root, &canonical_root, &path, "GitHub Copilot instructions");
     }
 
-    push(&mut rules, root, &root.join(".windsurfrules"), "Windsurf rules");
+    push(
+        &mut rules,
+        root,
+        &canonical_root,
+        &root.join(".windsurfrules"),
+        "Windsurf rules",
+    );
 
-    for path in sorted_files(&root.join(".windsurf/rules"), None) {
-        push(&mut rules, root, &path, "Windsurf rule");
+    for path in sorted_files_below(&canonical_root, &root.join(".windsurf/rules"), None, 0) {
+        push(&mut rules, root, &canonical_root, &path, "Windsurf rule");
     }
 
-    push(&mut rules, root, &root.join("GEMINI.md"), "Gemini instructions");
+    push(
+        &mut rules,
+        root,
+        &canonical_root,
+        &root.join("GEMINI.md"),
+        "Gemini instructions",
+    );
 
     rules
 }
 
-fn push(rules: &mut Vec<ForeignRule>, root: &Path, path: &Path, label: &'static str) {
-    if let Some(rule) = read_rule(root, path, label) {
+fn push(rules: &mut Vec<ForeignRule>, root: &Path, canonical_root: &Path, path: &Path, label: &'static str) {
+    if let Some(rule) = read_rule(root, canonical_root, path, label) {
         rules.push(rule);
     }
 }
 
-fn read_rule(root: &Path, path: &Path, label: &'static str) -> Option<ForeignRule> {
+fn is_within_root(canonical_root: &Path, path: &Path) -> bool {
+    std::fs::canonicalize(path).is_ok_and(|target| target.starts_with(canonical_root))
+}
+
+fn safe_rule_dir(canonical_root: &Path, dir: &Path) -> bool {
+    std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir() && !horon_agent_platform::fs::is_path_link(&meta))
+        && is_within_root(canonical_root, dir)
+}
+
+fn read_rule(root: &Path, canonical_root: &Path, path: &Path, label: &'static str) -> Option<ForeignRule> {
     let name = path.file_name()?.to_str()?;
     if NATIVE_RULE_FILES.contains(&name) {
+        return None;
+    }
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(_) => return None,
+    };
+    if horon_agent_platform::fs::is_path_link(&meta) && !is_within_root(canonical_root, path) {
+        crate::logging::warn(&format!(
+            "foreign_rules: skipping symlink escaping workspace {}",
+            path.display()
+        ));
         return None;
     }
     match crate::restricted_paths::check_context_file(path, Some(root)) {
@@ -275,7 +334,7 @@ fn read_rule(root: &Path, path: &Path, label: &'static str) -> Option<ForeignRul
             return None;
         }
     }
-    let text = match std::fs::read_to_string(path) {
+    let text = match crate::prompt::instruction_text::read_or_say(path) {
         Ok(text) => text,
         Err(error) => {
             crate::logging::debug(&format!("foreign_rules: could not read {}: {error}", path.display()));
@@ -297,52 +356,118 @@ fn read_rule(root: &Path, path: &Path, label: &'static str) -> Option<ForeignRul
     })
 }
 
-/// The first non-empty value of one of `names`, case-insensitively.
-fn field_of(fields: &[(String, String)], names: &[&str]) -> Option<String> {
-    fields
-        .iter()
-        .find(|(key, value)| names.iter().any(|name| key.eq_ignore_ascii_case(name)) && !value.trim().is_empty())
-        .map(|(_, value)| value.trim().to_string())
+/// The first non-empty scalar value of one of `names`, collapsed to one line.
+fn field_of(fields: &[(String, serde_yaml::Value)], names: &[&str]) -> Option<String> {
+    fields.iter().find_map(|(key, value)| {
+        let normalized = frontmatter::normalize(key);
+        names
+            .iter()
+            .any(|name| normalized == *name)
+            .then(|| frontmatter::scalar(value))
+            .flatten()
+            .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|text| !text.is_empty())
+    })
 }
 
-/// Frontmatter globs from `globs` and `applyTo`, split on commas and stripped
-/// of YAML list brackets and quotes.
-fn globs_of(fields: &[(String, String)]) -> Vec<String> {
+/// The globs a rule names: `globs` in Cursor and Windsurf, `applyTo` in Copilot
+/// and `paths` in Cline.
+fn globs_of(fields: &[(String, serde_yaml::Value)]) -> Vec<String> {
     let mut globs = Vec::new();
     for (key, value) in fields {
-        if !key.eq_ignore_ascii_case("globs") && !key.eq_ignore_ascii_case("applyTo") {
+        let normalized = frontmatter::normalize(key);
+        if !GLOB_KEYS.iter().any(|name| normalized == frontmatter::normalize(name)) {
             continue;
         }
-        let value = value.trim().trim_start_matches('[').trim_end_matches(']');
-        for entry in value.split(',') {
-            // `split_frontmatter` may already have stripped one outer quote
-            // pair from the whole value, so a list like `"a", "b"` arrives as
-            // `a", "b`. Trim quotes per entry instead of trusting the pair.
-            let entry = entry.trim().trim_matches('"').trim_matches('\'').trim();
-            if !entry.is_empty() && !globs.iter().any(|kept| kept == entry) {
-                globs.push(entry.to_string());
+        for glob in frontmatter::list(value) {
+            if !globs.contains(&glob) {
+                globs.push(glob);
             }
         }
     }
     globs
 }
 
-fn sorted_files(dir: &Path, suffix: Option<&str>) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+fn matches_rule_suffix(path: &Path, suffix: Option<&str>) -> bool {
+    match suffix {
+        Some(suffix) => path.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
+            name.len() >= suffix.len()
+                && name.is_char_boundary(name.len() - suffix.len())
+                && name[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+        }),
+        None => true,
+    }
+}
+
+/// Single-pass bounded walker for foreign rule folders.
+///
+/// Refuses symlink/reparse-point root folders and subdirectories, enforces
+/// workspace containment for symlinked files, skips VCS/vendor directories, and
+/// caps visited entries and collected files deterministically.
+fn sorted_files_below(canonical_root: &Path, dir: &Path, suffix: Option<&str>, max_depth: usize) -> Vec<PathBuf> {
+    if !safe_rule_dir(canonical_root, dir) {
         return Vec::new();
-    };
-    let mut files: Vec<PathBuf> = entries
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.is_file())
-        .filter(|path| match suffix {
-            Some(suffix) => path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.ends_with(suffix)),
-            None => true,
-        })
-        .collect();
+    }
+    fn collect(
+        canonical_root: &Path,
+        dir: &Path,
+        suffix: Option<&str>,
+        depth: usize,
+        visited: &mut usize,
+        files: &mut Vec<PathBuf>,
+    ) {
+        if *visited >= MAX_WALKED_ENTRIES || files.len() >= MAX_RULE_FILES {
+            return;
+        }
+        let read_dir = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) => {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    crate::logging::debug(&format!("foreign_rules: could not list {}: {error}", dir.display()));
+                }
+                return;
+            }
+        };
+        let mut entries: Vec<(std::ffi::OsString, PathBuf)> = read_dir
+            .filter_map(Result::ok)
+            .map(|entry| (entry.file_name(), entry.path()))
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut sub_dirs = Vec::new();
+        for (name, path) in entries {
+            if *visited >= MAX_WALKED_ENTRIES || files.len() >= MAX_RULE_FILES {
+                break;
+            }
+            *visited += 1;
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(_) => continue,
+            };
+            if horon_agent_platform::fs::is_path_link(&meta) {
+                if path.is_file() && matches_rule_suffix(&path, suffix) && is_within_root(canonical_root, &path) {
+                    files.push(path);
+                }
+                continue;
+            }
+            if meta.is_dir() {
+                if depth > 0 && !name.to_str().is_some_and(|segment| SKIP_WALK_DIRS.contains(&segment)) {
+                    sub_dirs.push(path);
+                }
+            } else if meta.is_file() && matches_rule_suffix(&path, suffix) {
+                files.push(path);
+            }
+        }
+        for sub_dir in sub_dirs {
+            if *visited >= MAX_WALKED_ENTRIES || files.len() >= MAX_RULE_FILES {
+                break;
+            }
+            collect(canonical_root, &sub_dir, suffix, depth - 1, visited, files);
+        }
+    }
+    let mut visited = 0;
+    let mut files = Vec::new();
+    collect(canonical_root, dir, suffix, max_depth, &mut visited, &mut files);
     files.sort();
     files
 }
@@ -356,57 +481,20 @@ fn relative_path(root: &Path, path: &Path) -> String {
         .join("/")
 }
 
-fn split_frontmatter(text: &str) -> (Vec<(String, String)>, &str) {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut lines = text.split_inclusive('\n');
-    let Some(first) = lines.next() else {
-        return (Vec::new(), text);
+/// The parsed frontmatter fields and the body, keeping sequences structured so
+/// bracketed or comma-containing globs survive without a lossy string round-trip.
+fn split_frontmatter(text: &str) -> (Vec<(String, serde_yaml::Value)>, &str) {
+    let (yaml, body) = frontmatter::split(text);
+    let Some(yaml) = yaml else {
+        return (Vec::new(), body);
     };
-    if first.trim() != "---" {
-        return (Vec::new(), text);
-    }
-
-    let mut fields: Vec<(String, String)> = Vec::new();
-    let mut offset = first.len();
-    for line in lines {
-        offset += line.len();
-        let content = line.trim();
-        if content == "---" {
-            return (fields, &text[offset..]);
-        }
-        if content.is_empty() || content.starts_with('#') || content.starts_with("- ") {
-            continue;
-        }
-        if let Some((key, value)) = content.split_once(':') {
-            let key = key.trim();
-            if !key.is_empty() {
-                fields.push((key.to_string(), unquote(value.trim())));
-            }
-        }
-    }
-
-    (Vec::new(), text)
+    (frontmatter::fields(yaml), body)
 }
 
-fn unquote(value: &str) -> String {
-    for quote in ['"', '\''] {
-        if value.len() >= 2 && value.starts_with(quote) && value.ends_with(quote) {
-            return value[1..value.len() - 1].to_string();
-        }
-    }
-    value.to_string()
-}
+fn scope_of(fields: &[(String, serde_yaml::Value)]) -> String {
+    let get = |name: &str| field_of(fields, &[name]);
 
-fn scope_of(fields: &[(String, String)]) -> String {
-    let get = |name: &str| {
-        fields
-            .iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case(name))
-            .map(|(_, value)| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-    };
-
-    let always = get("alwaysApply").is_some_and(|value| value.eq_ignore_ascii_case("true"))
+    let always = get("alwaysapply").is_some_and(|value| value.eq_ignore_ascii_case("true"))
         || get("trigger").is_some_and(|value| value.eq_ignore_ascii_case("always_on"));
     if always {
         return "always".to_string();
@@ -414,16 +502,138 @@ fn scope_of(fields: &[(String, String)]) -> String {
 
     let mut parts = Vec::new();
     for (key, value) in fields {
-        let known = ["alwaysApply", "globs", "trigger", "applyTo", "description"]
-            .iter()
-            .any(|name| key.eq_ignore_ascii_case(name));
-        if known && !value.trim().is_empty() {
-            parts.push(format!("{key}:{value}"));
+        let normalized = frontmatter::normalize(key);
+        let is_glob = GLOB_KEYS.iter().any(|name| normalized == frontmatter::normalize(name));
+        if is_glob {
+            let globs = frontmatter::list(value);
+            if !globs.is_empty() {
+                parts.push(format!("{key}:{}", globs.join(", ")));
+            }
+            continue;
+        }
+        let known = matches!(normalized.as_str(), "alwaysapply" | "trigger" | "description");
+        if known
+            && let Some(text) = frontmatter::scalar(value)
+                .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
+                .filter(|text| !text.is_empty())
+        {
+            parts.push(format!("{key}:{text}"));
         }
     }
     if parts.is_empty() {
         "always".to_string()
     } else {
         parts.join(", ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{discover, field_of, globs_of, scope_of, split_frontmatter};
+
+    #[test]
+    fn rules_grouped_in_folders_are_found() {
+        let root = tempfile::tempdir().unwrap();
+        for path in [
+            ".cursor/rules/style.mdc",
+            ".cursor/rules/web/react/hooks.mdc",
+            ".cursor/rules/web/notes.txt",
+            ".github/instructions/api/errors.instructions.md",
+        ] {
+            let path = root.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, format!("body of {}", path.display())).unwrap();
+        }
+        let found: Vec<String> = discover(root.path()).into_iter().map(|rule| rule.path).collect();
+        assert_eq!(
+            found,
+            [
+                ".cursor/rules/style.mdc",
+                ".cursor/rules/web/react/hooks.mdc",
+                ".github/instructions/api/errors.instructions.md"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_globs_of_other_agents_are_read_in_each_of_their_forms() {
+        let globs = |header: &str| {
+            let text = format!("---\n{header}\n---\nbody\n");
+            let (fields, body) = split_frontmatter(&text);
+            assert_eq!(body.trim(), "body");
+            assert_ne!(scope_of(&fields), "always", "{header}");
+            globs_of(&fields)
+        };
+        assert_eq!(globs("description: When: asked\nglobs: *.ts,*.tsx"), ["*.ts", "*.tsx"]);
+        assert_eq!(globs("globs: \"**/*.{ts,tsx}\""), ["**/*.{ts,tsx}"]);
+        assert_eq!(globs("applyTo: '**/*.ts,**/*.go'"), ["**/*.ts", "**/*.go"]);
+        assert_eq!(globs("paths:\n  - \"src/**\"\n  - lib/**"), ["src/**", "lib/**"]);
+        // Unquoted wildcard YAML sequence items, folded descriptions, and unquoted flow-brace globs.
+        assert_eq!(
+            globs("description: >\n  TypeScript rules\npaths:\n  - src/**/*.ts\n  - **/*.{ts,tsx}"),
+            ["src/**/*.ts", "**/*.{ts,tsx}"]
+        );
+        assert_eq!(globs("globs: {src/**,lib/**}"), ["{src/**,lib/**}"]);
+        // Bracketed route/char-class globs and comma-containing items survive without corruption.
+        assert_eq!(
+            globs("paths:\n  - \"[locale]/**\"\n  - \"src/file.[0-9]\"\n  - \"foo,bar.ts\""),
+            ["[locale]/**", "src/file.[0-9]", "foo,bar.ts"]
+        );
+        assert_eq!(globs("globs: \"[a-z]*.ts\""), ["[a-z]*.ts"]);
+
+        let (fields, _) =
+            split_frontmatter("---\ndescription: |\n  First line\n  Second line\npaths:\n  - *.rs\n---\nbody\n");
+        assert_eq!(
+            field_of(&fields, &["description"]).as_deref(),
+            Some("First line Second line")
+        );
+        assert!(!scope_of(&fields).contains('\n'));
+    }
+
+    #[test]
+    fn symlink_escapes_deep_folders_vendor_dirs_and_file_caps_are_bounded() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.mdc");
+        std::fs::write(&secret, "TOP_SECRET_HOST_DATA").unwrap();
+
+        let cursor_rules = root.path().join(".cursor/rules");
+        std::fs::create_dir_all(cursor_rules.join("sub")).unwrap();
+        std::fs::write(cursor_rules.join("sub/ok.mdc"), "safe rule").unwrap();
+
+        // Depth 7 (> RULE_FOLDER_DEPTH = 6) and vendor dirs must be skipped.
+        let deep = cursor_rules.join("d1/d2/d3/d4/d5/d6/d7");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("too-deep.mdc"), "too deep").unwrap();
+        std::fs::create_dir_all(cursor_rules.join("node_modules/pkg")).unwrap();
+        std::fs::write(cursor_rules.join("node_modules/pkg/skip.mdc"), "vendor").unwrap();
+
+        // Symlinked file and symlinked subdirectory pointing outside root must not leak.
+        let _ = horon_agent_platform::fs::symlink_file(&secret, &cursor_rules.join("sub/leak.mdc"));
+        let _ = horon_agent_platform::fs::symlink_file(outside.path(), &cursor_rules.join("linked-dir"));
+        let _ = horon_agent_platform::fs::symlink_file(&secret, &root.path().join(".cursorrules"));
+
+        let discovered = discover(root.path());
+        let paths: Vec<&str> = discovered.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(paths, [".cursor/rules/sub/ok.mdc"]);
+        assert!(discovered.iter().all(|r| !r.body.contains("TOP_SECRET_HOST_DATA")));
+
+        // Symlinked root `.cursor/rules` pointing outside workspace must not be entered.
+        let root2 = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root2.path().join(".cursor")).unwrap();
+        if horon_agent_platform::fs::symlink_file(outside.path(), &root2.path().join(".cursor/rules")).is_ok() {
+            assert!(discover(root2.path()).is_empty());
+        }
+
+        // File count cap bounds discovery deterministically.
+        let root3 = tempfile::tempdir().unwrap();
+        let many = root3.path().join(".cursor/rules");
+        std::fs::create_dir_all(&many).unwrap();
+        for idx in 0..(super::MAX_RULE_FILES + 20) {
+            std::fs::write(many.join(format!("r-{idx:04}.mdc")), "rule").unwrap();
+        }
+        let capped = discover(root3.path());
+        assert_eq!(capped.len(), super::MAX_RULE_FILES);
+        assert_eq!(capped[0].path, ".cursor/rules/r-0000.mdc");
     }
 }

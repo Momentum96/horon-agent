@@ -57,6 +57,45 @@ impl Session {
         Ok(kept)
     }
 
+    /// Take over what holds for as long as a conversation goes on: the tools of
+    /// its role, where its shell is, and what its user chose with a command.
+    /// The model is not part of it, since a caller may pick another one.
+    pub fn inherit_choices(&mut self, parent: &Session) {
+        self.consult |= parent.consult;
+        self.role_tools = parent.role_tools.clone();
+        self.memory_off = parent.memory_off;
+        self.memory_backend = parent.memory_backend;
+        self.trim_chars = parent.trim_chars;
+        self.service_tier = parent.service_tier.clone();
+        self.advisor = parent.advisor;
+        self.shell_dir = parent.shell_dir.clone();
+        self.reasoning_effort = parent.reasoning_effort.clone();
+        self.reasoning_effort_pinned = parent.reasoning_effort_pinned;
+        self.subagent_model = parent.subagent_model.clone();
+        self.agent_model_overrides = parent.agent_model_overrides.clone();
+        self.model_preset = parent.model_preset.clone();
+        self.improve_mode = parent.improve_mode;
+        self.autoreview_enabled = parent.autoreview_enabled;
+        self.autojudge_enabled = parent.autojudge_enabled;
+        let directories = parent.additional_dirs();
+        let recorded = (!directories.is_empty()).then(|| serde_json::json!(directories));
+        self.set_extension(super::ADDITIONAL_DIRS_EXTENSION, recorded);
+    }
+
+    /// Record that a person goes on in this child, so `--continue` may open it.
+    pub fn mark_branch(&mut self) {
+        self.set_extension(store::catalog::BRANCH_EXTENSION, Some(serde_json::json!(true)));
+    }
+
+    /// Set or remove one entry of the inert extension map.
+    pub(super) fn set_extension(&mut self, key: &str, value: Option<serde_json::Value>) {
+        let extensions = &mut self.legacy_extensions;
+        match value {
+            Some(value) => drop(extensions.insert(key.to_owned(), value)),
+            None => drop(extensions.remove(key)),
+        }
+    }
+
     pub(super) fn refresh_active_context(&mut self) -> Result<()> {
         let paths = self.event_state.paths.clone().context("session paths missing")?;
         let id = store::SessionId::parse(&self.id)?;

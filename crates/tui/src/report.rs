@@ -71,14 +71,36 @@ pub struct Report {
     rows: Vec<Row>,
     /// `/subagents`, which has a layout of its own instead of rows.
     roles: Option<crate::report_subagents::Roles>,
+    /// An answer written in Markdown, drawn like a message instead of as rows.
+    prose: Option<String>,
 }
 
 impl Report {
-    /// Read an answer, or `None` when the command wrote prose instead of a dump.
+    /// Read what a `/review` or `/judge` child brought back: an outcome line,
+    /// then its report. Output of a process comes the same way and is not one.
+    pub(crate) fn from_child(text: &str) -> Option<Self> {
+        let (outcome, report) = text.split_once("\n\n")?;
+        let title = ["Review", "Judgement"]
+            .into_iter()
+            .find(|title| outcome.strip_prefix(title).is_some_and(|rest| rest.starts_with(" by ")))?;
+        is_markdown(report).then(|| Self::prose(title, text))
+    }
+
+    fn prose(title: &str, text: &str) -> Self {
+        Self {
+            title: title.to_string(),
+            rows: Vec::new(),
+            roles: None,
+            prose: Some(text.trim_end().to_string()),
+        }
+    }
+
+    /// Read an answer, or `None` when the command wrote a plain sentence.
     ///
     /// `data` is what the daemon meant as structure and is preferred; the
     /// message is only its rendering. A message with no JSON in it belongs to a
-    /// command that reported in words, and the caller shows it unchanged.
+    /// command that reported in words: Markdown is drawn as such, and anything
+    /// else is left to the caller, who shows it unchanged.
     pub fn from_answer(command: RuntimeCommand, data: &Value, message: &str) -> Option<Self> {
         // `/subagents` reports in prose for a plain terminal; its `data` holds
         // every field that prose repeats, so the pane draws from that.
@@ -89,9 +111,12 @@ impl Report {
                 title: title(command).to_string(),
                 rows: Vec::new(),
                 roles: Some(roles),
+                prose: None,
             });
         }
-        let dumped = json_in(message)?;
+        let Some(dumped) = json_in(message) else {
+            return is_markdown(message).then(|| Self::prose(title(command), message));
+        };
         let payload = match data {
             Value::Object(fields) if !fields.is_empty() => data,
             Value::Array(items) if !items.is_empty() => data,
@@ -101,6 +126,7 @@ impl Report {
             title: title(command).to_string(),
             rows: Vec::new(),
             roles: None,
+            prose: None,
         };
         match payload {
             Value::Object(fields) => report.push_object(fields, 0, None),
@@ -217,6 +243,7 @@ impl Report {
             Value::Bool(true) => self.field(key, "yes".to_string(), depth, Tone::Positive),
             Value::Bool(false) => self.field(key, "no".to_string(), depth, Tone::Muted),
             Value::Null => self.field(key, ABSENT.to_string(), depth, Tone::Muted),
+            Value::Object(fields) if fields.is_empty() => self.field(key, ABSENT.to_string(), depth, Tone::Muted),
             Value::String(text) if text.trim().is_empty() => self.field(key, ABSENT.to_string(), depth, Tone::Muted),
             Value::String(_) if sensitive(key) => self.field(key, HIDDEN.to_string(), depth, Tone::Muted),
             other => self.field(key, scalar_text(other), depth, Tone::Plain),
@@ -234,16 +261,34 @@ impl Report {
     }
 }
 
+/// Whether an answer has blocks that would show their markers as typed.
+fn is_markdown(message: &str) -> bool {
+    message.lines().any(|line| {
+        let line = line.trim_start();
+        let heading = line.trim_start_matches('#');
+        (heading.len() < line.len() && heading.starts_with(' '))
+            || ["- ", "* ", "> ", "```", "| "]
+                .iter()
+                .any(|marker| line.starts_with(marker))
+            || line.matches("**").count() >= 2
+    })
+}
+
 /// The lines the report is drawn with.
 pub(crate) fn lines(report: &Report, look: &Look<'_>) -> Vec<Indented> {
     if let Some(roles) = &report.roles {
         return crate::report_subagents::lines(roles, look);
+    }
+    if let Some(prose) = &report.prose {
+        return crate::item_lines::answer(prose, look);
     }
     let accent = Style::default().fg(look.theme.core.accent).add_modifier(Modifier::BOLD);
     let strong = Style::default().fg(look.theme.core.text).add_modifier(Modifier::BOLD);
     let muted = Style::default().fg(look.theme.core.muted);
     let plain = Style::default().fg(look.theme.core.text);
     let width = usize::from(look.width);
+
+    let word = |english| crate::i18n::report_catalog::word(look.language, english);
 
     // One width per nesting level, so a block's labels share a column without
     // a section's long key pushing an unrelated block's aside. A label that
@@ -254,7 +299,7 @@ pub(crate) fn lines(report: &Report, look: &Look<'_>) -> Vec<Indented> {
             if widths.len() <= *depth {
                 widths.resize(*depth + 1, 0);
             }
-            let columns = label.width();
+            let columns = word(label).width();
             widths[*depth] = widths[*depth].max(columns);
         }
     }
@@ -266,12 +311,18 @@ pub(crate) fn lines(report: &Report, look: &Look<'_>) -> Vec<Indented> {
     }
 
     let mut lines: Vec<Indented> = Vec::with_capacity(report.rows.len() + 1);
-    lines.push(Indented::plain(Line::from(Span::styled(report.title.clone(), accent))));
+    lines.push(Indented::plain(Line::from(Span::styled(
+        word(&report.title).to_string(),
+        accent,
+    ))));
     for row in &report.rows {
         match row {
             Row::Heading { depth, label, count } => {
                 let pad = depth * LEVEL_INDENT;
-                let mut spans = vec![Span::raw(" ".repeat(pad)), Span::styled(label.clone(), strong)];
+                let mut spans = vec![
+                    Span::raw(" ".repeat(pad)),
+                    Span::styled(word(label).to_string(), strong),
+                ];
                 if let Some(count) = count {
                     spans.push(Span::styled(format!(" {} {count}", look.symbols.separator), muted));
                 }
@@ -294,6 +345,7 @@ pub(crate) fn lines(report: &Report, look: &Look<'_>) -> Vec<Indented> {
             } => {
                 let pad = depth * LEVEL_INDENT;
                 let label_width = widths.get(*depth).copied().unwrap_or(0);
+                let label = word(label);
                 let columns = label.width();
                 let gap = " ".repeat(label_width.saturating_sub(columns) + GAP);
                 let value_style = match tone {
@@ -301,16 +353,18 @@ pub(crate) fn lines(report: &Report, look: &Look<'_>) -> Vec<Indented> {
                     Tone::Positive => Style::default().fg(look.theme.core.success),
                     Tone::Muted => muted,
                 };
-                let shown_value = if look.symbols.rule.is_ascii() {
-                    if value == HIDDEN {
-                        "-- hidden".to_string()
-                    } else if value == ABSENT {
-                        "--".to_string()
-                    } else {
-                        value.clone()
+                let shown_value = match (value.as_str(), tone) {
+                    (HIDDEN | ABSENT, _) => {
+                        let absent = if look.symbols.rule.is_ascii() { "--" } else { ABSENT };
+                        if value == HIDDEN {
+                            format!("{absent} {}", word("hidden"))
+                        } else {
+                            absent.to_string()
+                        }
                     }
-                } else {
-                    value.clone()
+                    // Plain text is the daemon's own value, whatever it says.
+                    (value, Tone::Plain) => value.to_string(),
+                    (value, _) => word(value).to_string(),
                 };
                 let value_column = pad + label_width + GAP;
                 let line = Line::from(vec![
@@ -323,7 +377,10 @@ pub(crate) fn lines(report: &Report, look: &Look<'_>) -> Vec<Indented> {
             Row::Note { depth, text } => {
                 let pad = depth * LEVEL_INDENT;
                 let style = muted.add_modifier(Modifier::ITALIC);
-                lines.push(Indented::new(Line::from(Span::styled(text.clone(), style)), pad));
+                lines.push(Indented::new(
+                    Line::from(Span::styled(word(text).to_string(), style)),
+                    pad,
+                ));
             }
         }
     }

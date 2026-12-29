@@ -16,6 +16,8 @@ pub struct McpServerRow {
     pub name: String,
     pub transport: String,
     pub enabled: bool,
+    /// `connected`, `connecting` or `failed` in this session, when it tried.
+    pub connection: Option<String>,
 }
 
 /// Capabilities reported by `/mcp probe <server>`.
@@ -32,7 +34,11 @@ pub struct McpProbeReport {
 /// Structured `/mcp` command reply so the TUI can localize it cleanly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum McpReport {
-    List(Vec<McpServerRow>),
+    List {
+        servers: Vec<McpServerRow>,
+        /// Configuration files that exist and could not be read: path, reason.
+        unusable: Vec<(String, String)>,
+    },
     Probe(Box<McpProbeReport>),
 }
 
@@ -48,9 +54,29 @@ fn mcp_report(command: RuntimeCommand, data: &serde_json::Value) -> Option<McpRe
                 name: entry.get("name")?.as_str()?.to_string(),
                 transport: entry.get("transport")?.as_str()?.to_string(),
                 enabled: entry.get("enabled")?.as_bool()?,
+                connection: entry
+                    .get("connection")
+                    .and_then(|state| state.as_str())
+                    .map(str::to_string),
             });
         }
-        return Some(McpReport::List(rows));
+        // A daemon from before this field was added names no files.
+        let unusable = data
+            .get("unusable")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|file| {
+                Some((
+                    file.get("path")?.as_str()?.to_string(),
+                    file.get("reason")?.as_str()?.to_string(),
+                ))
+            })
+            .collect();
+        return Some(McpReport::List {
+            servers: rows,
+            unusable,
+        });
     }
     let caps = data.get("capabilities")?;
     Some(McpReport::Probe(Box::new(McpProbeReport {
@@ -301,7 +327,9 @@ pub(super) fn identity(client: &HoronAgentClient, session_id: &str) -> (Option<S
 /// can fill would print a warning on every session change instead of drawing
 /// nothing. A daemon that does answer but names no figure leaves the matching
 /// field unknown, so the segment hides rather than printing a zero.
-pub(super) fn usage(client: &HoronAgentClient, session_id: &str) -> Option<UsageSnapshot> {
+///
+/// `busy` is set when a turn held the session, so its window stayed unknown.
+pub(super) fn usage(client: &HoronAgentClient, session_id: &str, busy: &mut bool) -> Option<UsageSnapshot> {
     if !client.supports("usage_report") {
         return None;
     }
@@ -315,10 +343,13 @@ pub(super) fn usage(client: &HoronAgentClient, session_id: &str) -> Option<Usage
     // A freshly created session never saw a model change, which is what
     // carries the window into the report, so the share would stay hidden. The
     // session's own runtime info names the window the serving route has.
-    if snapshot.context_window.is_none()
-        && let Ok(info) = client.runtime_command(session_id, RuntimeCommand::Info, Vec::new())
-    {
-        snapshot.context_window = info.data["context_window"].as_u64().filter(|window| *window > 0);
+    if snapshot.context_window.is_none() {
+        match client.runtime_command(session_id, RuntimeCommand::Info, Vec::new()) {
+            Ok(info) => {
+                snapshot.context_window = info.data["context_window"].as_u64().filter(|window| *window > 0);
+            }
+            Err(error) => *busy = super::upkeep::is_busy(&error),
+        }
     }
     Some(snapshot)
 }
@@ -412,4 +443,42 @@ pub(super) fn refreshed_models(data: &serde_json::Value) -> Vec<String> {
         .filter_map(serde_json::Value::as_str)
         .map(str::to_string)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn mcp_report_reads_connection_states_and_keeps_older_daemon_payloads_working() {
+        let payload = json!({
+            "servers": [
+                {"name": "older", "transport": "stdio", "enabled": true},
+                {"name": "waiting", "transport": "stdio", "enabled": true, "connection": null},
+                {"name": "up", "transport": "http", "enabled": true, "connection": "connected"},
+                {"name": "booting", "transport": "stdio", "enabled": true, "connection": "connecting"},
+                {"name": "down", "transport": "stdio", "enabled": true, "connection": "failed"},
+            ]
+        });
+        let McpReport::List { servers, unusable } = mcp_report(RuntimeCommand::Mcp, &payload).expect("list report")
+        else {
+            panic!("expected McpReport::List");
+        };
+        assert!(unusable.is_empty());
+        let states: Vec<(&str, Option<&str>)> = servers
+            .iter()
+            .map(|row| (row.name.as_str(), row.connection.as_deref()))
+            .collect();
+        assert_eq!(
+            states,
+            vec![
+                ("older", None),
+                ("waiting", None),
+                ("up", Some("connected")),
+                ("booting", Some("connecting")),
+                ("down", Some("failed")),
+            ]
+        );
+    }
 }

@@ -13,10 +13,10 @@ pub use horon_agent_config_types::{
     MemoryBackendSelectionConfig, MnemopiConfig, MnemopiEmbeddingVariant, MnemopiLlmMode, MnemopiScoping,
     ModelReference, NamedProviderAuth, NamedProviderConfig, NamedProviderModelConfig, NamedProviderType, PowerConfig,
     PrewalkConfig, PrewalkConfigError, ProviderConfig, ReasoningDisplayMode, RecallRelevanceMode,
-    SUBAGENT_EFFORT_LEVELS, SUBAGENT_INHERIT, SafetyConfig, SecretsMode, SharpshooterConfig, StorageConfig,
-    StorageSyncMode, StreamRuleConfig, StreamRuleDelivery, StreamRuleRepeat, SubagentSettings, SwarmDelegationMode,
-    SwarmSpawnMode, TurnRecoveryMode, UpdateChannel, WebSearchConfig, WebSearchEngine, is_subagent_effort,
-    parse_model_reference, resolve_memory_backend_kind, rewind_summary,
+    SUBAGENT_EFFORT_LEVELS, SUBAGENT_INHERIT, SafetyConfig, SandboxConfig, SecretsMode, SharpshooterConfig,
+    StorageConfig, StorageSyncMode, StreamRuleConfig, StreamRuleDelivery, StreamRuleRepeat, SubagentSettings,
+    SwarmDelegationMode, SwarmSpawnMode, TurnRecoveryMode, UpdateChannel, WebSearchConfig, WebSearchEngine,
+    is_subagent_effort, parse_model_reference, resolve_memory_backend_kind, rewind_summary,
 };
 pub use horon_agent_tool_types::{
     AskPolicy, Language, LanguageSetting, ParseLanguageError, ParseTimezoneError, Timezone, TimezoneSetting,
@@ -38,6 +38,7 @@ mod artifact_output;
 pub use artifact_output::ArtifactOutputConfig;
 pub use config_file::managed::{Managed, worker_model_key};
 mod edit_mode;
+mod mode_values;
 pub use edit_mode::{EditMode, FORMER_HASHLINE_EDIT_TOOL};
 mod tool_surface;
 use tool_surface::is_core_discoverable;
@@ -520,7 +521,8 @@ impl McpToolsMode {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BashPtyMode {
-    /// Allocate a terminal only for commands that need one (default).
+    /// Allocate a terminal only for commands that need one, and only where
+    /// someone can type into it (default).
     #[default]
     Auto,
     /// Never allocate a terminal; always use pipes.

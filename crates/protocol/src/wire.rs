@@ -81,6 +81,10 @@ pub struct AcpSubscribeOptions {
     /// Forward redacted child answers to the ACP connection driving this turn.
     #[serde(default, skip_serializing_if = "is_false")]
     pub task_transcript: bool,
+    /// Forward each child's tool calls, results and end as well. Implies
+    /// `task_transcript`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub task_events: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub additional_dirs: Vec<String>,
     /// ACP protocol version this connection negotiated. Absent means the
@@ -854,6 +858,9 @@ pub enum Request {
         /// configured profile decides; `Some(list)` narrows it to `list`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         allowed_tools: Option<Vec<String>>,
+        /// Tools a named agent definition takes away from the child.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        disallowed_tools: Vec<String>,
         /// Optional session to fork a consult child from. The child starts with
         /// a copy of that transcript and can only read; the source session is
         /// never written to.

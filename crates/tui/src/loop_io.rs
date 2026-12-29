@@ -115,10 +115,19 @@ pub(crate) fn drain_events(app: &mut App) -> Redraw {
                 app.transcript.push_notice(message);
                 app.scroll.hold_newest();
             }
-            Incoming::ModelSet(name) => {
-                app.transcript.push_notice(
-                    crate::i18n::detail(app.language, crate::i18n::DetailKey::BridgeModelSet).replace("{name}", &name),
-                );
+            Incoming::ModelSet { name, unlisted } => {
+                use crate::i18n::{DetailKey, detail};
+                let mut notice = detail(app.language, DetailKey::BridgeModelSet).replace("{name}", &name);
+                if let Some(closest) = unlisted {
+                    notice.push('\n');
+                    notice.push_str(detail(app.language, DetailKey::BridgeModelUnlisted));
+                    if let Some(closest) = closest {
+                        notice.push(' ');
+                        notice
+                            .push_str(&detail(app.language, DetailKey::BridgeModelClosest).replace("{name}", &closest));
+                    }
+                }
+                app.transcript.push_notice(notice);
                 app.scroll.hold_newest();
             }
             Incoming::ContextCleared => app.note_context_cleared(),
@@ -227,8 +236,13 @@ pub(crate) fn drain_events(app: &mut App) -> Redraw {
             Incoming::Forks(rows) => app.show_forks(rows),
             Incoming::Swarm(rows) => app.show_swarm(rows),
             Incoming::ArchivedSessions(rows) => app.show_archived_sessions(rows),
+            Incoming::SessionsRead { rows, archived, wanted } => {
+                if !app.sessions_read(rows, archived) {
+                    wanted.no_longer();
+                }
+            }
             Incoming::SessionsChecked { gone, unverified } => app.sessions_checked(&gone, unverified),
-            Incoming::Skills(rows) => app.show_skills(rows),
+            Incoming::Skills { rows, unusable } => app.show_skills(rows, &unusable),
             Incoming::PackageCommands(commands) => app.show_package_commands(commands),
             Incoming::PackageCommand(outcome) => app.package_command(*outcome),
             Incoming::BackgroundJobs(rows) => app.show_jobs(rows),

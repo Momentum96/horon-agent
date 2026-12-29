@@ -162,12 +162,15 @@ pub fn install_endorsed(entry: &crate::skill::EndorsedSkill) -> Result<Installed
     let Some(repo) = endorsed_repo(entry) else {
         let hint = match entry.install {
             Some(command) => format!("Install it with `{command}`."),
-            None => "Install it by hand into ~/.horon/managed-skills/.".to_string(),
+            None => format!(
+                "Install it by hand into {}.",
+                crate::storage::home_file("managed-skills/")
+            ),
         };
         anyhow::bail!(
             "The endorsed skill '{}' names the source \"{}\", which is not a git repository this action can install. {hint}",
             entry.name,
-            entry.source
+            entry.display_source()
         );
     };
     install(&repo, None, Some(entry.name))

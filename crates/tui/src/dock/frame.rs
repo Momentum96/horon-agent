@@ -206,18 +206,46 @@ pub(crate) fn body_rows<'a>(rows: Vec<Line<'a>>, width: u16, edge: Edge) -> Vec<
 
 /// The chips the bottom border shows when no completion or voice hint does:
 /// the submit key, the slash key and, while a turn runs, the interrupt key.
+/// While a prompt waits, only the key that stops the turn does what it says.
 ///
 /// A key the bindings no longer have gives no chip. Chips that do not fit
 /// `room` columns are dropped from the right, so the send key stays.
 pub(crate) fn hint_chips(app: &App, running: bool, room: usize) -> Vec<Span<'static>> {
+    // An overlay or replay owns every key above the dock, so dock-border keys
+    // would not run.
+    if app.window_open() || app.replaying() {
+        return Vec::new();
+    }
     let lang = app.language;
     let key = |id: &str| app.bindings.first_key(id).map(|key| key.to_string());
     let mut chips: Vec<(String, &'static str)> = Vec::with_capacity(3);
-    if let Some(submit) = key(keys::ids::APP_SUBMIT) {
-        chips.push((submit, i18n::screen(lang, ScreenKey::HintSend)));
+    // A prompt holds the draft and takes the interrupt key for itself.
+    let waits = app.prompt.is_some();
+    if !waits {
+        if let Some(submit) = key(keys::ids::APP_SUBMIT) {
+            chips.push((submit, i18n::screen(lang, ScreenKey::HintSend)));
+        }
+        chips.push(("/".to_string(), i18n::screen(lang, ScreenKey::TipCommands)));
     }
-    chips.push(("/".to_string(), i18n::screen(lang, ScreenKey::TipCommands)));
-    if running && let Some(stop) = key(keys::ids::APP_INTERRUPT) {
+    // Under a prompt, `APP_CANCEL` stops a running turn (`pending_turn`) only;
+    // it does not stop a local shell when no turn is running (it would quit),
+    // and any key bound in `Scope::Prompt` answers the prompt first.
+    let stop = if waits {
+        running
+            .then(|| {
+                app.bindings
+                    .keys_for(keys::ids::APP_CANCEL)
+                    .iter()
+                    .find(|pressed| app.bindings.resolve(keys::Scope::Prompt, pressed).is_none())
+                    .map(ToString::to_string)
+            })
+            .flatten()
+    } else {
+        (running || app.local_shell)
+            .then(|| key(keys::ids::APP_INTERRUPT))
+            .flatten()
+    };
+    if let Some(stop) = stop {
         chips.push((stop, i18n::screen(lang, ScreenKey::HintStop)));
     }
     loop {

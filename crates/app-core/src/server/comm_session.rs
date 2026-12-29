@@ -16,6 +16,7 @@ use crate::config::{MemoryBackendKind, SwarmSpawnMode};
 use crate::protocol::{NotificationType, ServerEvent};
 use crate::provider::Provider;
 use crate::session::Session;
+use crate::session_scope::RoleTools;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
@@ -358,6 +359,7 @@ pub(super) async fn spawn_swarm_agent(
     let SpawnExtras {
         output_schema,
         allowed_tools,
+        disallowed_tools,
         source_session,
         shared_context,
     } = extras;
@@ -446,7 +448,7 @@ pub(super) async fn spawn_swarm_agent(
         spawn_route_api_method.clone(),
         spawn_effort.clone(),
         output_schema,
-        allowed_tools.map(|tools| tools.into_iter().collect()),
+        RoleTools::new(allowed_tools, disallowed_tools),
         source_session,
         shared_context,
         Some(Arc::clone(mcp_pool)),
@@ -517,6 +519,17 @@ pub(super) async fn spawn_swarm_agent(
             agent_sessions.get(&new_session_id).cloned()
         };
         if let Some(agent_arc) = agent_arc {
+            update_member_status(
+                &new_session_id,
+                "running",
+                Some(truncate_detail(&initial_msg, 120)),
+                swarm_members,
+                swarms_by_id,
+                Some(event_history),
+                Some(event_counter),
+                Some(swarm_event_tx),
+            )
+            .await;
             let sid_clone = new_session_id.clone();
             let swarm_members2 = Arc::clone(swarm_members);
             let swarms_by_id2 = Arc::clone(swarms_by_id);
@@ -525,17 +538,7 @@ pub(super) async fn spawn_swarm_agent(
             let swarm_event_tx2 = swarm_event_tx.clone();
             let worktree_child = worktree_child.clone();
             tokio::spawn(async move {
-                update_member_status(
-                    &sid_clone,
-                    "running",
-                    Some(truncate_detail(&initial_msg, 120)),
-                    &swarm_members2,
-                    &swarms_by_id2,
-                    Some(&event_history2),
-                    Some(&event_counter2),
-                    Some(&swarm_event_tx2),
-                )
-                .await;
+                let mut end_guard = super::child_reports::EndGuard::new(&sid_clone);
                 let event_tx = super::session_event_fanout_sender(sid_clone.clone(), Arc::clone(&swarm_members2));
                 let start_message_index = {
                     let agent = agent_arc.lock().await;
@@ -568,6 +571,7 @@ pub(super) async fn spawn_swarm_agent(
                     Ok(()) => ("ready", None),
                     Err(ref error) => ("failed", Some(truncate_detail(&error.to_string(), 120))),
                 };
+                end_guard.disarm();
                 update_member_status_with_report(
                     &sid_clone,
                     new_status,
@@ -680,10 +684,7 @@ pub(super) async fn handle_comm_spawn(
                 .as_ref()
                 .map(|schema| schema.to_string())
                 .unwrap_or_default(),
-            extras
-                .allowed_tools
-                .as_ref()
-                .map_or_else(String::new, |tools| tools.join(",")),
+            format!("{:?} {:?}", extras.allowed_tools, extras.disallowed_tools),
             format!("{:?}", extras.shared_context),
         ],
     );
@@ -926,6 +927,7 @@ pub(super) async fn handle_comm_stop(
     }
 
     let response = if removed_live_agent || removed_swarm_id.is_some() {
+        super::child_reports::child_stopped(&target_session, removed_name);
         PersistedSwarmMutationResponse::Done
     } else {
         PersistedSwarmMutationResponse::Error {

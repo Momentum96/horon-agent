@@ -24,6 +24,7 @@ pub(in crate::tool) struct SessionToolPolicy {
     pub(super) memory_only: bool,
     /// Additional explicitly granted workspace directories (`--add-dir`).
     pub(super) additional_dirs: Vec<std::path::PathBuf>,
+    pub(super) provider: Option<std::sync::Weak<dyn crate::provider::Provider>>,
     pub(super) task_parent: Option<super::task::Parent>,
     /// The session's active model preset, for subagent models.
     pub(super) model_preset: Option<String>,
@@ -90,6 +91,8 @@ impl Drop for SessionToolPolicyRegistration {
             edit_diagnostics::forget_session(&self.session_id);
             eval::forget_session(&self.session_id);
             crate::extensions::package_snapshot::forget_session(&self.session_id);
+            crate::agent::tool_result_trim::clear_policy(&self.session_id);
+            super::bash::shell_dir::forget(&self.session_id);
         }
     }
 }
@@ -111,6 +114,24 @@ pub(crate) fn allow_session_tool(session_id: &str, tool_name: &str) {
             allowed.insert(tool_name.to_string());
         }
         policy.disabled_tools.remove(tool_name);
+    }
+}
+
+/// Widen one registered session's non-empty allow-list by an ambient-only tool
+/// without overriding `disabled_tools` or an empty (`none`) allow-list.
+pub(crate) fn allow_session_ambient_tool(session_id: &str, tool_name: &str) {
+    let mut policies = SESSION_TOOL_POLICIES
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(policy) = policies.get_mut(session_id).map(Arc::make_mut) {
+        if policy.disabled_tools.contains(tool_name) {
+            return;
+        }
+        if let Some(allowed) = policy.allowed_tools.as_mut()
+            && !allowed.is_empty()
+        {
+            allowed.insert(tool_name.to_string());
+        }
     }
 }
 

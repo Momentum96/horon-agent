@@ -4,11 +4,11 @@
 //! credential into `[REDACTED_SECRET]` and never keeps the original. This module
 //! keeps a reversible placeholder (`«SECRET:<label>:<base>»`) for the wire, so
 //! the provider reads the placeholder while the tool that needs the value gets
-//! the real bytes back. The mapping lives only in process memory, but the
+//! the real bytes back. The mapping lives only in process memory, while the
 //! placeholder's `<base>` is derived from a key file that outlives the process:
-//! a resumed transcript still resolves its placeholders after a restart, and a
-//! session vault is pre-seeded with the credentials this process inherited from
-//! its environment.
+//! a session vault is pre-seeded with credentials from the environment, and
+//! values read in an earlier process regain the same placeholder once read
+//! again.
 //!
 //! Detection is not a second rule set: [`rules`] holds the one pattern table, and
 //! `redact_secrets` reads it too, so a pattern added for the disk path is also a
@@ -38,22 +38,36 @@ pub(crate) mod rules {
     pub(crate) const DIRECT: &[(&str, &str)] = &[
         ("anthropic", r"sk-ant-(?:api\d{2}|(?:oat|ort)01)-[A-Za-z0-9_-]{20,}"),
         ("openrouter", r"sk-or-v1-[A-Za-z0-9_-]{20,}"),
-        ("github", r"ghp_[A-Za-z0-9]{20,}"),
+        // The plain form has no hyphens, or names such as `sk-loading-…` would match.
+        (
+            "openai",
+            r"(?-u:\b)sk-(?:(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}|[A-Za-z0-9]{32,})",
+        ),
+        ("github", r"gh[pousr]_[A-Za-z0-9]{20,}"),
         ("github_pat", r"github_pat_[A-Za-z0-9_]{20,}"),
         ("google_oauth", r"ya29\.[A-Za-z0-9._-]{20,}"),
         ("google_api", r"AIza[0-9A-Za-z_-]{20,}"),
-        ("slack", r"xox[baprs]-[A-Za-z0-9-]{10,}"),
-        ("aws", r"AKIA[0-9A-Z]{16}"),
+        ("gitlab", r"(?-u:\b)glpat-[A-Za-z0-9_-]{20,}"),
+        ("npm", r"(?-u:\b)npm_[A-Za-z0-9]{36}(?-u:\b)"),
+        ("huggingface", r"(?-u:\b)hf_[A-Za-z0-9]{30,}"),
+        ("stripe", r"(?-u:\b)(?:[sr]k_live|whsec)_[A-Za-z0-9]{20,}"),
+        (
+            "slack",
+            r"xox[abeprs]-[A-Za-z0-9.-]{10,}|(?-u:\b)xapp-[A-Za-z0-9-]{20,}",
+        ),
+        ("aws", r"(?-u:\b)A(?:KI|SI)A[0-9A-Z]{16}(?-u:\b)"),
         ("bearer", r"(?i)Bearer\s+[A-Za-z0-9._~+/=-]{20,}"),
         ("jwt", r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
         (
             "private_key",
-            r"(?s)-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----.*?-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----",
+            r"(?s)-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----.*?-----END (?:[A-Z]+ )?PRIVATE KEY-----",
         ),
     ];
 
     /// `KEY=VALUE` shapes: group 1 is the key prefix, group 2 the credential.
     pub(crate) const ASSIGNMENT: &[&str] = &[
+        // The password in an address; one that a variable fills in is none.
+        r#"([A-Za-z][A-Za-z0-9+.-]*://[^\s:/?#@'"`\[\]]*:)([^\s/?#@'"`\[\]$<{%*][^\s/?#@'"`\[\]]*)@"#,
         r"(?m)^\s*(OPENROUTER_API_KEY\s*=\s*)([^\r\n]+)",
         r"(?m)^\s*(CONIFER_API_KEY\s*=\s*)([^\r\n]+)",
         r"(?m)^\s*(OPENCODE_API_KEY\s*=\s*)([^\r\n]+)",
@@ -190,12 +204,25 @@ pub(crate) mod rules {
     }
 }
 
+const DIRECT_PREFIXES: &[&str] = &[
+    "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "glpat-", "npm_", "hf_", "k_live_", "whsec_", "xapp-",
+];
+
 /// Cheap pre-check so the regex table is only walked for text that could hold a
 /// credential. The shapes named here mirror [`rules::DIRECT`].
 pub(crate) fn may_contain_secret(text: &str) -> bool {
-    let direct_a = text.contains("sk-") || text.contains("ghp_") || text.contains("github_pat_");
+    if DIRECT_PREFIXES.iter().any(|prefix| text.contains(prefix)) || (text.contains("://") && text.contains('@')) {
+        return true;
+    }
+    let direct_a = text.contains("sk-") || text.contains("github_pat_");
     let direct_b = text.contains("AIza") || text.contains("ya29.") || text.contains("xox");
-    if direct_a || direct_b || text.contains("AKIA") || text.contains("-----BEGIN ") || text.contains("eyJ") {
+    if direct_a
+        || direct_b
+        || text.contains("AKIA")
+        || text.contains("ASIA")
+        || text.contains("-----BEGIN ")
+        || text.contains("eyJ")
+    {
         return true;
     }
     let lower = text.to_ascii_lowercase();
@@ -625,6 +652,10 @@ pub fn restore_tool_input(mut input: Value, session_id: &str) -> Value {
     input
 }
 
+#[path = "secrets_lost.rs"]
+mod lost;
+pub use lost::{lost_placeholder, lost_placeholder_skipping, value_has_placeholder};
+
 /// Restore the input, then let `gate` decide on the restored payload.
 ///
 /// The order is the reason this function exists: a gate that reviews
@@ -916,6 +947,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_placeholder_the_session_has_no_value_for_is_lost() {
+        let id = "lost-placeholder";
+        let _vault = register_session_vault(id);
+        let secret = format!("{}{}", "AKIA", "ABCDEFGHIJKLMNOP");
+        let known = mask_for_history(&secret, id, SecretsMode::Obfuscate);
+        let other = "«SECRET:aws:AAAABBBBCCCC»";
+        let lost = |text: &str| lost_placeholder(&serde_json::json!({"edits": [{"text": text}]}), id);
+        assert_eq!(lost(&known), None);
+        for ignored in [
+            "the shape is «SECRET:<label>:<base>»",
+            "«SECRET::AAAABBBBCCCC»",
+            "«SECRET:a b:AAAABBBBCCCC»",
+            "«SECRET:unclosed\nfoo:AAAABBBBCCCC»",
+        ] {
+            assert_eq!(lost(ignored), None, "{ignored}");
+        }
+        assert_eq!(lost(&format!("{known} {other}")).as_deref(), Some(other));
+        assert_eq!(
+            lost_placeholder(&serde_json::json!({"t": other}), "no-vault").as_deref(),
+            Some(other)
+        );
+        let intent_only = serde_json::json!({"intent": other, "command": "cat .env"});
+        assert_eq!(lost_placeholder_skipping(&intent_only, id, Some("intent")), None);
+    }
+
+    #[test]
     fn restore_returns_the_original_bytes() {
         let mut vault = SecretVault::new();
         // The AWS sample is assembled from two pieces: the masking rule and the
@@ -976,7 +1033,7 @@ mod tests {
         let text = "OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwxyz012345";
         let error = apply_outbound(text, &mut vault, SecretsMode::Block, &[]).expect_err("block must refuse");
         assert!(error.to_string().starts_with("SECRET_BLOCK"), "{error}");
-        assert!(error.to_string().contains("openai_api_key"), "{error}");
+        assert!(error.to_string().contains("(openai)"), "{error}");
         assert_eq!(error.count, 1);
         assert!(vault.is_empty(), "a refused send must not mint placeholders");
 

@@ -3,7 +3,7 @@
 mod advisor;
 mod call_ids;
 mod compaction;
-mod consult;
+pub(crate) mod consult;
 mod conversation_reset;
 mod degradation_event;
 #[cfg(test)]
@@ -40,7 +40,7 @@ mod process_wakes;
 pub use process_wakes::ProcessWakes;
 mod prompt_snapshot;
 mod prompting;
-mod provider;
+pub(crate) mod provider;
 mod provisional_init;
 mod repl;
 mod request_messages;
@@ -114,6 +114,7 @@ use crate::message::{ContentBlock, Message, Role, StreamEvent, TOOL_OUTPUT_MISSI
 use crate::protocol::{HistoryMessage, ServerEvent};
 use crate::provider::{NativeToolResult, Provider, ProviderRuntimeState};
 use crate::session::{Session, SessionStatus, StoredDisplayRole, StoredMessage};
+use crate::session_scope::RoleTools;
 use crate::skill::SkillRegistry;
 use crate::tool::{Registry, ToolContext, ToolExecutionMode};
 use anyhow::Result;
@@ -432,8 +433,6 @@ pub struct Agent {
     announced_skills_scan_index: usize,
     /// Whether memory features are enabled for this session
     memory_enabled: bool,
-    /// Optional per-session memory backend override (`/memory backend <kind>`).
-    memory_backend_override: Option<crate::config::MemoryBackendKind>,
     /// True when this session runs inside ACP or RPC protocol mode (memory defaults to `off`).
     is_protocol_mode: bool,
     /// One-step undo snapshot captured before the most recent rewind.
@@ -493,7 +492,7 @@ pub struct Agent {
     advisor_cursor: usize,
     /// User-turn index of the last blocker interrupt, so the immune window can route later notes to the reminder slot.
     advisor_blocker_turn: Option<usize>,
-    /// This session's `/advisor` or `--advisor` choice; `None` follows `[advisor] enabled`. Not persisted.
+    /// Non-persisted advisor override for this agent (`--advisor` or isolated workers); `None` defers to `session.advisor` and `[advisor] enabled`.
     advisor_enabled: Option<bool>,
     /// Client-negotiated A2UI session capabilities; `None` until enabled for the session.
     a2ui_capabilities: Option<horon_agent_tool_types::a2ui::A2uiSessionCapabilities>,
@@ -543,42 +542,21 @@ impl Agent {
         default_core_profile: bool,
     ) -> Self {
         let skills = SkillRegistry::shared_snapshot();
+        let consult::ToolSurface {
+            allowed_tools,
+            disabled_tools,
+            mut load_tiers,
+            default_core_profile,
+        } = consult::tool_surface(&session, allowed_tools, disabled_tools, default_core_profile);
         let tool_config = &crate::config::config().tools;
-        // `default_core_profile` is already "the untouched default `core`
-        // profile and no explicit allow-list": `new_with_session` clears it for
-        // a caller-supplied list. Listing the core tools additionally needs the
-        // dispatcher that reaches them, so an operator who removed `toolbox`
-        // gets every core tool eager again instead of tools nothing can call.
-        let core_listed = default_core_profile && tool_config.toolbox_reachable();
-        let allowed_tools = consult::narrow(tool_config, &session, allowed_tools, core_listed);
-        let mut load_tiers = tool_config.load_tiers(allowed_tools.as_ref(), core_listed);
-        // An isolated task has no toolbox to dispatch a discoverable IRC tool.
-        // Keep the granted direct call usable even with a discoverable override.
-        if session.parent_id.is_some()
-            && allowed_tools.as_ref().is_some_and(|tools| {
-                tools.contains(crate::config::IRC_TOOL) && !tools.contains(crate::config::TOOLBOX_TOOL)
-            })
-            && load_tiers.tier(crate::config::IRC_TOOL) == crate::config::LoadMode::Discoverable
-        {
-            load_tiers.force_essential(crate::config::IRC_TOOL);
-        }
-        // `eval` earns an eager slot only where a cell can start: its schema is
-        // worth the cached-prefix bytes when a Python interpreter is on PATH and
-        // is dead weight when none is. An explicit `[tools.load_mode] eval`
-        // entry still wins, and a switch that turns the tool off removes it
-        // before the tier matters.
-        if core_listed
-            && tool_config.eval
-            && load_tiers.explicit_tier(crate::tool::eval::NAME).is_none()
-            && crate::tool::eval::interpreter_on_path()
-        {
-            load_tiers.force_essential(crate::tool::eval::NAME);
-        }
         let memory_cfg = crate::config::config();
         let is_protocol_mode = std::env::var("HORON_AGENT_PROTOCOL_MODE")
             .ok()
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "acp" | "rpc"));
-        let initial_memory_enabled = memory_cfg.features.memory;
+        memory_runtime::keep_allowed_choice(&mut session);
+        tool_result_trim::adopt(&mut session);
+        crate::tool::bash::shell_dir::adopt(&mut session);
+        let initial_memory_enabled = memory_runtime::resolved_memory_enabled(&session, memory_cfg);
         // Resolve through the session context, not the config alone: a trusted
         // `.horon/memory.toml` pins the backend for this checkout, and the tool
         // policy, registry, and first turn must all agree on it before the
@@ -590,7 +568,7 @@ impl Agent {
             working_dir: session.working_dir.clone(),
             is_protocol_mode,
             memory_enabled: initial_memory_enabled,
-            backend_override: None,
+            backend_override: session.memory_backend,
             // `closes_after_run` is Agent state and is still `false` here, so a
             // build-time context is ephemeral exactly when the session is debug.
             ephemeral: session.is_debug,
@@ -691,7 +669,6 @@ impl Agent {
             announced_skills: HashSet::new(),
             announced_skills_scan_index: 0,
             memory_enabled: initial_memory_enabled,
-            memory_backend_override: None,
             memory_tool_policy,
             suppress_previous_memory_context: false,
             is_protocol_mode,
@@ -877,7 +854,7 @@ impl Agent {
     /// A session without the configured default model preset; user sessions use
     /// the constructors that apply it.
     pub fn new(provider: Arc<dyn Provider>, registry: Registry) -> Self {
-        Self::new_with_initial_ownership(provider, registry, None, None, true, None, false)
+        Self::new_with_initial_ownership(provider, registry, None, None, true, RoleTools::default(), false)
     }
 
     pub fn new_with_initial_working_dir(
@@ -885,7 +862,7 @@ impl Agent {
         registry: Registry,
         working_dir: Option<&str>,
     ) -> Self {
-        Self::new_with_initial_ownership(provider, registry, working_dir, None, true, None, true)
+        Self::new_with_initial_ownership(provider, registry, working_dir, None, true, RoleTools::default(), true)
     }
 
     /// A connection may only be a viewer attaching to an existing Agent.
@@ -895,7 +872,7 @@ impl Agent {
         registry: Registry,
         working_dir: Option<&str>,
     ) -> Self {
-        Self::new_with_initial_ownership(provider, registry, working_dir, None, false, None, true)
+        Self::new_with_initial_ownership(provider, registry, working_dir, None, false, RoleTools::default(), true)
     }
 
     pub(crate) fn new_with_parent_and_initial_working_dir(
@@ -903,11 +880,11 @@ impl Agent {
         registry: Registry,
         working_dir: Option<&str>,
         parent_id: Option<String>,
-        narrowed_tools: Option<HashSet<String>>,
+        role_tools: RoleTools,
     ) -> Self {
         let budget = parent_id.as_ref().and_then(|_| swarm_budget::ChildBudget::configured());
         let mut agent =
-            Self::new_with_initial_ownership(provider, registry, working_dir, parent_id, true, narrowed_tools, true);
+            Self::new_with_initial_ownership(provider, registry, working_dir, parent_id, true, role_tools, true);
         agent.swarm_budget = budget;
         agent
     }
@@ -929,23 +906,21 @@ impl Agent {
         working_dir: Option<&str>,
         parent_id: Option<String>,
         confirmed: bool,
-        narrowed_tools: Option<HashSet<String>>,
+        role_tools: RoleTools,
         default_preset: bool,
     ) -> Self {
         let start = Instant::now();
         let tool_selection = crate::config::config().tools.selection();
-        let narrowed = narrowed_tools.is_some();
-        let default_core_profile = !narrowed && Self::default_core_profile(&crate::config::config().tools);
+        let default_core_profile = Self::default_core_profile(&crate::config::config().tools);
         let root = parent_id.is_none();
         let mut session = Session::create(parent_id, None);
-        if let Some(working_dir) = working_dir {
-            session.working_dir = Some(working_dir.to_string());
-        }
+        session.working_dir = working_dir.map(str::to_string);
+        session.role_tools = (role_tools != RoleTools::default()).then_some(role_tools);
         let mut agent = Self::build_base(
             provider,
             registry,
             session,
-            narrowed_tools.or(tool_selection.allowed_tools),
+            tool_selection.allowed_tools,
             tool_selection.disabled_tools,
             default_core_profile,
         );
@@ -997,6 +972,7 @@ impl Agent {
         }
         agent.restore_session_model_from_session();
         agent.restore_reasoning_effort_from_session();
+        agent.restore_service_tier_from_session();
         agent.session.ensure_initial_session_context_message();
         agent.sync_memory_dedup_state_from_session();
         agent.seed_compaction_from_session();
@@ -1517,6 +1493,10 @@ impl Agent {
 
     pub(crate) fn set_working_dir_for_pending_context(&mut self, working_dir: Option<String>) {
         if working_dir.is_some() {
+            if self.session.working_dir != working_dir {
+                self.session.shell_dir = None;
+                crate::tool::bash::shell_dir::forget(&self.session.id);
+            }
             self.session.working_dir = working_dir;
             self.refresh_static_prompt_sources();
             self.unlock_tools();

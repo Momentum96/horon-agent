@@ -492,19 +492,18 @@ impl Agent {
         let worker_disabled = Arc::clone(&disabled);
         let worker_parent = parent_session_id.clone();
         // The blocking turn loop is not `Send` (it runs on an owned thread in the
-        // CLI and the swarm paths), so the advisor owns a dedicated thread with
-        // its own current-thread runtime instead of a spawned task. One thread
+        // CLI and the swarm paths), so the advisor owns a dedicated thread
+        // instead of a spawned task. It must not own a runtime too: a provider
+        // connection it opens would stall for every session once it is idle. One thread
         // also enforces "one advisor turn in flight" for free: later deltas wait
         // in the channel and are merged into the next turn.
         let worker_name = format!("advisor-{}", parent_session_id.chars().take(8).collect::<String>());
         let worker_child_session_id = child_session_id.clone();
         let spawned = std::thread::Builder::new().name(worker_name).spawn(move || {
-            let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            let runtime = match crate::off_runtime::handle() {
                 Ok(runtime) => runtime,
                 Err(error) => {
-                    logging::warn(&format!(
-                        "advisor runtime for session {worker_parent} could not start: {error}"
-                    ));
+                    logging::warn(&format!("advisor for session {worker_parent}: {error}"));
                     worker_disabled.store(true, Ordering::SeqCst);
                     advisor_sessions().remove(&worker_child_session_id);
                     return;
@@ -548,10 +547,31 @@ impl Agent {
 
     /// This session's own advisor choice; `None` follows `[advisor] enabled`.
     pub fn advisor_enabled(&self) -> Option<bool> {
-        self.advisor_enabled
+        self.advisor_enabled.or_else(|| {
+            // A choice saved before the administrator fixed the setting gives way.
+            let fixed = crate::config::Config::managed_file_for("advisor.enabled").is_some();
+            self.session.advisor.filter(|_| !fixed)
+        })
     }
 
-    /// Turning the advisor off drops its worker, so no new advisor work starts
+    /// Turn the advisor on or off for this session, also when it is opened again.
+    pub(crate) fn choose_advisor(&mut self, enabled: bool) -> anyhow::Result<()> {
+        let configured = crate::config::config().advisor.enabled;
+        crate::config::Managed::current().keep("advisor.enabled", enabled != configured)?;
+        let previous = self.session.advisor.replace(enabled);
+        if let Err(error) = self.save_session() {
+            self.session.advisor = previous;
+            return Err(error);
+        }
+        self.advisor_enabled = None;
+        if !enabled {
+            self.advisor = None;
+        }
+        Ok(())
+    }
+
+    /// The choice for as long as this agent lives, as `horon run --advisor` makes
+    /// it. Turning the advisor off drops its worker, so no new advisor work starts
     /// for this session. Other sessions keep following their own setting.
     pub fn set_advisor_enabled(&mut self, enabled: bool) {
         self.advisor_enabled = Some(enabled);
@@ -570,7 +590,7 @@ impl Agent {
         if is_advisor_session(&self.session.id) {
             return;
         }
-        if !self.advisor_enabled.unwrap_or(config.enabled) {
+        if !self.advisor_enabled().unwrap_or(config.enabled) {
             self.advisor = None;
             return;
         }

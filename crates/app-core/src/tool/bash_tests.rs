@@ -111,7 +111,7 @@ async fn test_foreground_timeout_promotes_and_command_keeps_running() {
     // No stdin channel and Direct mode -> plain foreground path. The command runs
     // longer than the timeout, so it should be promoted to background and keep
     // running to completion rather than being killed at the timeout.
-    let input = json!({"command": "sleep 0.5; echo fg_promote_ok", "timeout": 100});
+    let input = json!({"command": "sleep 2; echo fg_promote_ok", "timeout": 1000});
     let ctx = make_ctx(None);
 
     let result = tool
@@ -150,6 +150,87 @@ async fn test_foreground_timeout_promotes_and_command_keeps_running() {
         output.contains("fg_promote_ok"),
         "command should have continued after foreground timeout: {output}"
     );
+}
+
+#[tokio::test]
+async fn a_command_returns_when_its_shell_ends_and_its_helper_goes_on() {
+    if !horon_agent_platform::term::shell_is_posix() || !horon_agent_platform::process::process_groups_supported() {
+        return;
+    }
+    let input = json!({"command": "sleep 60 & echo ready; exit 3"});
+    let result = BashTool::new().execute(input, make_ctx(None)).await.expect("ran");
+    assert!(result.output.starts_with("ready"), "{}", result.output);
+    assert!(result.output.contains("Exit code: 3"), "{}", result.output);
+    let metadata = result.metadata.expect("metadata");
+    assert_eq!(metadata["exit_status"]["exit_code"], 3);
+    let task_id = metadata["task_id"].as_str().expect("the helper is a task").to_string();
+    assert!(result.output.contains(&task_id), "{}", result.output);
+    crate::background::global().cancel(&task_id).await.expect("cancelled");
+    assert_ne!(finished(&task_id).await.status, BackgroundTaskStatus::Running);
+}
+
+#[tokio::test]
+async fn a_short_timeout_preserves_exit_code_when_shell_ends_before_deadline_with_helper() {
+    if !horon_agent_platform::term::shell_is_posix() || !horon_agent_platform::process::process_groups_supported() {
+        return;
+    }
+    // Shell exits at ~500ms while the 1000ms deadline fires before the 1s
+    // post-exit HELPER_GRACE would expire, exercising deadline-after-exit.
+    let input = json!({"command": "sleep 0.5; sleep 60 & echo fail; exit 3", "timeout": 1000});
+    let result = BashTool::new().execute(input, make_ctx(None)).await.expect("ran");
+    assert!(result.output.starts_with("fail"), "{}", result.output);
+    assert!(result.output.contains("Exit code: 3"), "{}", result.output);
+    let metadata = result.metadata.expect("metadata");
+    assert_eq!(metadata["exit_status"]["exit_code"], 3);
+    assert_ne!(metadata["timeout_promoted"], true);
+    let task_id = metadata["task_id"].as_str().expect("the helper is a task").to_string();
+    crate::background::global().cancel(&task_id).await.expect("cancelled");
+    assert_ne!(finished(&task_id).await.status, BackgroundTaskStatus::Running);
+}
+
+#[tokio::test]
+async fn a_short_lived_helper_finishes_without_background_promotion() {
+    if !horon_agent_platform::term::shell_is_posix() || !horon_agent_platform::process::process_groups_supported() {
+        return;
+    }
+    let input = json!({"command": "sleep 0.1 & echo quick", "timeout": 10000});
+    let result = BashTool::new().execute(input, make_ctx(None)).await.expect("ran");
+    assert!(result.output.contains("quick"), "{}", result.output);
+    let metadata = result.metadata.unwrap_or_default();
+    assert_ne!(metadata["background"], true, "unexpected promotion: {metadata}");
+}
+
+#[test]
+fn a_timeout_under_a_second_is_read_as_seconds() {
+    let used = |asked| {
+        let timeout = resolve_bash_timeout(asked);
+        (timeout.duration.map(|duration| duration.as_secs()), timeout.note())
+    };
+    assert_eq!(used(None), (Some(120), String::new()));
+    assert_eq!(used(Some(0)), (None, String::new()));
+    assert_eq!(used(Some(5000)), (Some(5), String::new()));
+    let (seconds, note) = used(Some(60));
+    assert_eq!(seconds, Some(60));
+    assert!(note.contains("60 was read as seconds: 60000ms"), "{note}");
+    let (clamped_secs, clamped_note) = used(Some(900));
+    assert_eq!(clamped_secs, Some(600));
+    assert!(
+        clamped_note.contains("900 was read as seconds and clamped to 600000ms"),
+        "{clamped_note}"
+    );
+    assert!(used(Some(700_000)).1.contains("clamped to 600000ms"));
+}
+
+/// A server that a terminal client started shares that terminal, so a command
+/// that got the server's input would take the keys the user types.
+#[tokio::test]
+async fn a_command_does_not_get_the_input_of_this_process() {
+    if !std::path::Path::new("/proc/self/fd").exists() {
+        return;
+    }
+    let input = json!({"command": "readlink /proc/self/fd/0", "timeout": 10000});
+    let result = BashTool::new().execute(input, make_ctx(None)).await.expect("ran");
+    assert_eq!(result.output.trim(), "/dev/null");
 }
 
 #[tokio::test]
@@ -209,7 +290,7 @@ async fn test_background_command_respects_timeout() {
             json!({
                 "command": "sleep 5; echo should_not_print",
                 "run_in_background": true,
-                "timeout": 100,
+                "timeout": 1000,
                 "notify": false,
                 "wake": false,
             }),
@@ -236,7 +317,7 @@ async fn test_background_command_respects_timeout() {
         .output(&task_id)
         .await
         .expect("output should exist");
-    assert!(output.contains("timed out after 100ms"), "output was: {output}");
+    assert!(output.contains("timed out after 1000ms"), "output was: {output}");
     assert!(
         !output.contains("should_not_print"),
         "timed-out command should not complete normally: {output}"
@@ -825,7 +906,7 @@ mod bash_client_terminal {
         });
         let (ctx, _stdin_rx) = daemon_ctx(session);
         let result = BashTool::new()
-            .execute(json!({"command": "sleep 60", "timeout": 50}), ctx)
+            .execute(json!({"command": "sleep 60", "timeout": 1000}), ctx)
             .await
             .expect("timeout reports output after kill");
         assert!(result.output.contains("timed out"), "{}", result.output);

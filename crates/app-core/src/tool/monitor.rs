@@ -52,11 +52,12 @@ impl CommandPolicy for BashCommandPolicy {
     }
 
     fn working_dir(&self, requested: Option<&Path>, _session_id: &str) -> Option<PathBuf> {
-        match (requested, self.working_dir.as_deref()) {
-            (Some(path), Some(base)) if path.is_relative() => Some(base.join(path)),
-            (Some(path), _) => Some(path.to_path_buf()),
-            (None, Some(base)) => Some(base.to_path_buf()),
-            (None, None) => None,
+        match requested {
+            Some(path) => Some(horon_agent_tool_core::resolve_path_against(
+                self.working_dir.as_deref(),
+                path,
+            )),
+            None => self.working_dir.clone(),
         }
     }
 
@@ -173,8 +174,10 @@ impl Default for MonitorTool {
 struct MonitorInput {
     #[serde(default, rename = "accept_large_output")]
     _accept_large_output: Option<bool>,
-    /// create, list, inspect, cancel, or rearm
-    action: String,
+    /// create, list, inspect, cancel, or rearm. A call that names only what to
+    /// watch creates a monitor.
+    #[serde(default)]
+    action: Option<String>,
     /// file or command
     #[serde(default)]
     kind: Option<String>,
@@ -279,7 +282,17 @@ impl Tool for MonitorTool {
             Err(error) => return Ok(refusal(error)),
         };
 
-        match params.action.as_str() {
+        let names_a_watch = params.id.is_none() && (params.command.is_some() || params.path.is_some());
+        let action = match params.action.as_deref() {
+            Some(action) => action.to_string(),
+            None if names_a_watch => "create".to_string(),
+            None => {
+                return Ok(refusal(MonitorError::invalid(
+                    "name an action: create, list, inspect, cancel, or rearm",
+                )));
+            }
+        };
+        match action.as_str() {
             "create" => create(runtime, &ctx, params).await,
             "list" => {
                 let guard = runtime.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -360,7 +373,11 @@ async fn create(runtime: Arc<Mutex<MonitorRuntime>>, ctx: &ToolContext, params: 
         Some(None) => {
             return Ok(refusal(MonitorError::invalid("kind must be `file` or `command`")));
         }
-        None => return Ok(refusal(MonitorError::invalid("create needs a kind: file or command"))),
+        None => match (&params.command, &params.path) {
+            (Some(_), None) => MonitorKind::Command,
+            (None, Some(_)) => MonitorKind::File,
+            _ => return Ok(refusal(MonitorError::invalid("create needs a kind: file or command"))),
+        },
     };
     if let Some(policy) = params.restart_policy.as_deref()
         && RestartPolicy::parse(policy).is_none()

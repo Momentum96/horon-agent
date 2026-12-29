@@ -1454,6 +1454,7 @@ async fn spawn_assignment_session(ctx: &ToolContext, params: &CommunicateInput) 
         output_schema: None,
         // A plan assignment names no definition, so it keeps the profile.
         allowed_tools: None,
+        disallowed_tools: Vec::new(),
         // A plan assignment starts from an empty transcript.
         source_session: None,
         shared_context: None,
@@ -1714,14 +1715,22 @@ pub struct CommunicateTool {
 
 impl CommunicateTool {
     pub fn new() -> Self {
-        fn describe(swarm_prompt: &str) -> String {
+        fn describe(swarm_prompt: &str, path: &str) -> String {
             const BASE_DESCRIPTION: &str = "Coordinate worker agents on explicit swarm commands. Spawn workers with a prompt, message them, and manage swarm plans. Use task for ordinary subagents.";
-            format!("{BASE_DESCRIPTION}\n\nSwarm prompt (user-tunable via ~/.horon/swarm-prompt.md):\n{swarm_prompt}")
+            let body = if path == "~/.horon/swarm-prompt.md" {
+                Cow::Borrowed(swarm_prompt)
+            } else {
+                Cow::Owned(swarm_prompt.replace("~/.horon/swarm-prompt.md", path))
+            };
+            format!("{BASE_DESCRIPTION}\n\nSwarm prompt (user-tunable via {path}):\n{body}")
         }
-        static BUILT_IN: LazyLock<String> = LazyLock::new(|| describe(crate::prompt::DEFAULT_SWARM_PROMPT.trim()));
+        static BUILT_IN: LazyLock<String> =
+            LazyLock::new(|| describe(crate::prompt::DEFAULT_SWARM_PROMPT.trim(), "~/.horon/swarm-prompt.md"));
+        let path = crate::storage::home_file("swarm-prompt.md");
         let description = match crate::prompt::load_swarm_prompt(None) {
-            Cow::Borrowed(_) => Cow::Borrowed(BUILT_IN.as_str()),
-            Cow::Owned(prompt) => Cow::Owned(describe(&prompt)),
+            Cow::Borrowed(_) if path == "~/.horon/swarm-prompt.md" => Cow::Borrowed(BUILT_IN.as_str()),
+            Cow::Borrowed(prompt) => Cow::Owned(describe(prompt, &path)),
+            Cow::Owned(prompt) => Cow::Owned(describe(&prompt, &path)),
         };
         Self { description }
     }

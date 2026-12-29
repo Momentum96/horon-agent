@@ -375,7 +375,7 @@ pub(crate) fn named_path_texts<'a>(tool: &str, input: &'a Value) -> Vec<Cow<'a, 
             // (`agent://`, `artifact://`, `history://`, `horon://`, `issue://`, `memory://`, `pr://`, `rule://`, `skill://`), not a file
             // in the working directory; a deny rule on the literal text would
             // reject the whole read. The `skill://` reader checks the real file.
-            if is_local_uri(path) {
+            if path.trim().is_empty() || is_local_uri(path) {
                 continue;
             }
             let effective = if tool == "read" {
@@ -386,13 +386,10 @@ pub(crate) fn named_path_texts<'a>(tool: &str, input: &'a Value) -> Vec<Cow<'a, 
             named.push(effective);
         }
     }
-    if tool == "ast_grep" {
+    if matches!(tool, "ast_grep" | "ast_edit") {
         for key in ["path", "paths"] {
             push_string_or_array(object.get(key), &mut named);
         }
-    }
-    if tool == "ast_edit" {
-        push_string_or_array(object.get("paths"), &mut named);
     }
     if tool == "generate_image" {
         push_string_or_array(object.get("input"), &mut named);
@@ -475,7 +472,7 @@ fn push_string_or_array<'a>(value: Option<&'a Value>, out: &mut Vec<&'a str>) {
 /// from a `read` argument so `restricted_paths` and path policies match the
 /// underlying file (`.env:1-5` -> `.env`, `secret.db:keys` -> `secret.db`,
 /// `secret.zip:a.txt:1-5` -> `secret.zip`).
-fn read_target_path_text(raw: &str) -> &str {
+pub(super) fn read_target_path_text(raw: &str) -> &str {
     let without_selector = super::read_selector::strip_selector_suffix(raw);
     for (index, _) in without_selector.rmatch_indices(':') {
         let prefix = &without_selector[..index];
@@ -522,14 +519,7 @@ pub(crate) fn named_paths(tool: &str, input: &Value, working_dir: Option<&Path>)
 }
 
 fn resolve_against(path: &str, working_dir: Option<&Path>) -> PathBuf {
-    if Path::new(path).is_absolute() {
-        PathBuf::from(path)
-    } else {
-        match working_dir {
-            Some(base) => base.join(path),
-            None => PathBuf::from(path),
-        }
-    }
+    horon_agent_tool_core::resolve_path_against(working_dir, Path::new(path))
 }
 
 /// Paths a tool call names in its input, labelled by the input key they
@@ -876,6 +866,13 @@ mod path_policy_tests {
         );
         assert_eq!(
             named_path_texts(
+                "ast_edit",
+                &json!({"pattern": "a", "rewrite": "b", "path": "secrets/auth.py"})
+            ),
+            vec!["secrets/auth.py"]
+        );
+        assert_eq!(
+            named_path_texts(
                 "generate_image",
                 &json!({"prompt": "edit", "input": ["secrets/private.png", "photo.png"]})
             ),
@@ -1097,6 +1094,25 @@ mod path_policy_tests {
             .is_some(),
             "browser file:// URL with ?query targeting .env must trigger restricted_paths"
         );
+        let ast_path_call = json!({"pattern": "a", "rewrite": "b", "path": ".env"});
+        assert!(
+            crate::approval_grants::restricted_match("ast_edit", &ast_path_call, Some(&workspace)).is_some(),
+            "ast_edit with path alias targeting .env must trigger restricted_paths"
+        );
+        let ast_paths = named_paths("ast_edit", &ast_path_call, Some(&workspace));
+        assert!(matches!(
+            crate::approval::evaluate(crate::approval::ApprovalCall {
+                tool: "ast_edit",
+                effects: crate::tool::ast_tools::AstEditTool::new().effects_for_input(&ast_path_call),
+                mode: crate::config::ApprovalMode::Write,
+                dual_confirm: &[],
+                danger: None,
+                bash_pattern: None,
+                paths: &ast_paths,
+                restricted: None,
+            }),
+            crate::approval::ApprovalEvaluation::RequiresApproval { .. }
+        ));
 
         // Hosted workspace containment must also reject TAB-header escape diffs.
         let escape_tab = "---\ta/../outside.txt\n+++\tb/../outside.txt\n@@ -1 +1 @@\n-a\n+b\n";
@@ -1131,5 +1147,35 @@ mod path_policy_tests {
                 "apply_patch through dangling symlink to .env must trigger restricted_paths"
             );
         }
+    }
+
+    #[test]
+    fn resolve_path_strips_redundant_curdir_segments_without_collapsing_parents() {
+        let base = Path::new("/work");
+        let ctx = ToolContext {
+            session_id: "resolve-path-test".into(),
+            message_id: "m".into(),
+            tool_call_id: "c".into(),
+            working_dir: Some(base.to_path_buf()),
+            stdin_request_tx: None,
+            graceful_shutdown_signal: None,
+            execution_mode: crate::tool::ToolExecutionMode::Direct,
+        };
+        for (input, expected) in [
+            ("./a.txt", "/work/a.txt"),
+            ("././a.txt", "/work/a.txt"),
+            (".", "/work"),
+            ("./sub/./a.txt", "/work/sub/a.txt"),
+            ("sub/./a.txt", "/work/sub/a.txt"),
+            ("sub/.", "/work/sub"),
+            ("/work/./a.txt", "/work/a.txt"),
+            ("link/../a.txt", "/work/link/../a.txt"),
+            ("../a.txt", "/work/../a.txt"),
+        ] {
+            assert_eq!(ctx.resolve_path(Path::new(input)), PathBuf::from(expected), "{input}");
+            assert_eq!(resolve_against(input, Some(base)), PathBuf::from(expected), "{input}");
+        }
+        assert_eq!(resolve_against(".", None), PathBuf::from("."));
+        assert_eq!(resolve_against("", None), PathBuf::from(""));
     }
 }

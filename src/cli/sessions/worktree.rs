@@ -147,7 +147,7 @@ fn finish(json_output: bool, report: Value, lines: Vec<String>) -> Result<()> {
     Ok(())
 }
 
-/// `sessions worktrees`: the worktrees of the repository around the current directory.
+/// `horon session worktrees`: the worktrees of the repository around the current directory.
 pub(super) fn list(home: &Path, json_output: bool) -> Result<()> {
     let cwd = std::env::current_dir()?.display().to_string();
     let recorded = all_records(home);
@@ -192,7 +192,7 @@ pub(super) fn list(home: &Path, json_output: bool) -> Result<()> {
     finish(json_output, json!({ "worktrees": rows }), lines)
 }
 
-/// `sessions move-to-worktree`: preview, apply, or undo a move.
+/// `horon session move-to-worktree`: preview, apply, or undo a move.
 pub(super) fn move_session(
     home: &Path,
     session_ref: &str,
@@ -225,15 +225,16 @@ pub(super) fn move_session(
                 record.previous_working_dir
             ),
             format!(
-                "the worktree {} and its branch are kept; remove it with `sessions remove-worktree`",
+                "the worktree {} and its branch are kept; remove it with `horon session remove-worktree`",
                 record.worktree_path
             ),
         ];
         if apply {
             if writer_is_active(home, &id)? {
-                bail!("session {id} has a live writer; end it before moving its working directory");
+                bail!(super::OPEN_ELSEWHERE);
             }
             session.working_dir = Some(record.previous_working_dir.clone());
+            session.shell_dir = None;
             session.save()?;
             write_record_for_worktree(home, &MoveRecord { moved: false, ..record }, Some(&stored.file_path))?;
             lines.push("moved back.".into());
@@ -255,7 +256,7 @@ pub(super) fn move_session(
         "session_id": id, "action": "move", "from": current, "branch": branch,
         "worktree": planned.display().to_string(), "base_commit": head,
         "uncommitted_paths_left_behind": changed, "applied": apply,
-        "undo": format!("horon sessions move-to-worktree {id} --undo --apply"),
+        "undo": format!("horon session move-to-worktree {id} --undo --apply"),
     });
     let mut lines = vec![
         format!(
@@ -265,14 +266,14 @@ pub(super) fn move_session(
         format!(
             "{changed} uncommitted path(s) in {current} stay there: they are not copied to the worktree and not touched"
         ),
-        format!("undo: horon sessions move-to-worktree {id} --undo --apply"),
+        format!("undo: horon session move-to-worktree {id} --undo --apply"),
     ];
     if !apply {
         lines.push("preview only; add --apply to create the worktree and move the session".into());
         return finish(json_output, report, lines);
     }
     if writer_is_active(home, &id)? {
-        bail!("session {id} has a live writer; end it before moving its working directory");
+        bail!(super::OPEN_ELSEWHERE);
     }
     let created = git_worktree::create(&current, branch)?;
     write_record_for_worktree(
@@ -287,6 +288,7 @@ pub(super) fn move_session(
         None,
     )?;
     session.working_dir = Some(created.path.clone());
+    session.shell_dir = None;
     if let Err(error) = session.save() {
         write_record_for_worktree(
             home,
@@ -299,17 +301,21 @@ pub(super) fn move_session(
             },
             None,
         )?;
-        return Err(error.context(format!(
+        let detail = format!(
             "the worktree {} was created but the session was not moved",
             created.path
-        )));
+        );
+        if super::is_open_elsewhere(&error) {
+            return Err(anyhow::anyhow!("{}: {detail}", super::OPEN_ELSEWHERE));
+        }
+        return Err(error.context(detail));
     }
     report["worktree"] = json!(created.path);
     lines.push(format!("moved. resume with: horon --resume {id}"));
     finish(json_output, report, lines)
 }
 
-/// `sessions remove-worktree`: remove a worktree a move created, never past uncommitted work.
+/// `horon session remove-worktree`: remove a worktree a move created, never past uncommitted work.
 pub(super) fn remove(home: &Path, path: &str, apply: bool, json_output: bool) -> Result<()> {
     let resolved = super::resolve_path(path)?;
     let target = super::canonical_output_path(resolved)
@@ -321,11 +327,11 @@ pub(super) fn remove(home: &Path, path: &str, apply: bool, json_output: bool) ->
         .filter(|stored| same_worktree_path(&stored.record.worktree_path, &target))
         .collect();
     let Some(first) = matches.first() else {
-        bail!("{target} was not created by `sessions move-to-worktree`; it is not removed");
+        bail!("{target} was not created by `horon session move-to-worktree`; it is not removed");
     };
     if let Some(active) = matches.iter().find(|stored| stored.record.moved) {
         bail!(
-            "session {} still works in {target}; run `sessions move-to-worktree {} --undo --apply` first",
+            "session {} still works in {target}; run `horon session move-to-worktree {} --undo --apply` first",
             active.record.session_id,
             active.record.session_id
         );

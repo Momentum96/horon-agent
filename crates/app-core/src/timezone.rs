@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::sync::{LazyLock, RwLock};
 
+use crate::i18n::in_language;
 use anyhow::{Result, bail};
 use horon_agent_time::{OffsetDateTime, Timezone, TimezoneSetting, TimezoneSource};
 use serde_json::{Value, json};
@@ -160,13 +161,53 @@ fn status_payload(session_id: &str) -> (Value, String) {
         "session_override": session_override.map(|s| s.as_str()),
     });
 
+    let lang = crate::i18n::effective_language_for_session(session_id);
     let scope = if session_override.is_some() {
-        "session override"
+        in_language!(
+            lang,
+            "this session",
+            "이 세션",
+            "このセッション",
+            "本会话",
+            "esta sesión"
+        )
     } else {
-        "global"
+        in_language!(
+            lang,
+            "all sessions",
+            "모든 세션",
+            "すべてのセッション",
+            "所有会话",
+            "todas las sesiones"
+        )
     };
-    let message = format!("Timezone: {} ({}) [{} · {}]", display, offset, source.label(), scope);
+    let message = in_language!(
+        lang,
+        "Timezone: {display} ({offset}), for {scope}.",
+        "시간대: {display} ({offset}), {scope}에 적용됩니다.",
+        "タイムゾーン: {display} ({offset})、対象: {scope}。",
+        "时区：{display} ({offset})，适用于{scope}。",
+        "Zona horaria: {display} ({offset}), para {scope}."
+    );
     (data, message)
+}
+
+fn parse_timezone_setting(session_id: &str, value: &str) -> Result<TimezoneSetting> {
+    TimezoneSetting::parse_strict(value).map_err(|err| {
+        let input = err.input();
+        let lang = crate::i18n::effective_language_for_session(session_id);
+        anyhow::anyhow!(
+            "{}",
+            in_language!(
+                lang,
+                "unsupported timezone '{input}': expected auto or a valid IANA timezone name (for example Asia/Seoul, America/New_York, Europe/London, or UTC)",
+                "지원하지 않는 시간대 '{input}': auto 또는 유효한 IANA 시간대 이름(예: Asia/Seoul, America/New_York, Europe/London, UTC)을 입력하세요.",
+                "未対応のタイムゾーン '{input}': auto または有効な IANA タイムゾーン名（例: Asia/Seoul, America/New_York, Europe/London, UTC）を指定してください。",
+                "不支持的时区 '{input}'：请输入 auto 或有效的 IANA 时区名称（例如 Asia/Seoul、America/New_York、Europe/London 或 UTC）。",
+                "zona horaria no admitida '{input}': se esperaba auto o un nombre IANA válido (por ejemplo Asia/Seoul, America/New_York, Europe/London o UTC)."
+            )
+        )
+    })
 }
 
 /// Lock-free execution handler for [`horon_agent_harness_api::RuntimeCommand::Timezone`]
@@ -180,61 +221,108 @@ pub fn execute_command(session_id: &str, args: &[String]) -> Result<(Value, Stri
         [arg] if arg.trim().eq_ignore_ascii_case("reset") => {
             crate::config::Config::set_timezone_setting(TimezoneSetting::Auto)?;
             set_session_timezone_override(session_id, None);
-            let (data, status) = status_payload(session_id);
-            Ok((data, format!("Reset timezone to auto. {status}")))
+            Ok(status_payload(session_id))
         }
         [verb, value] if verb.trim().eq_ignore_ascii_case("session") => {
             if value.trim().eq_ignore_ascii_case("clear") || value.trim().eq_ignore_ascii_case("default") {
                 set_session_timezone_override(session_id, None);
-                let (data, status) = status_payload(session_id);
-                return Ok((data, format!("Cleared session timezone override. {status}")));
+                return Ok(status_payload(session_id));
             }
-            let parsed = TimezoneSetting::parse_strict(value).map_err(anyhow::Error::new)?;
+            let parsed = parse_timezone_setting(session_id, value)?;
             let configured = crate::config::config().timezone_setting();
             crate::config::Managed::current().keep("display.timezone", parsed != configured)?;
             set_session_timezone_override(session_id, Some(parsed));
-            let (data, status) = status_payload(session_id);
-            Ok((data, format!("Updated session timezone. {status}")))
+            Ok(status_payload(session_id))
         }
         [value] => {
-            let parsed = TimezoneSetting::parse_strict(value).map_err(anyhow::Error::new)?;
+            let parsed = parse_timezone_setting(session_id, value)?;
             crate::config::Config::set_timezone_setting(parsed)?;
             set_session_timezone_override(session_id, None);
-            let (data, status) = status_payload(session_id);
-            Ok((data, format!("Updated timezone. {status}")))
+            Ok(status_payload(session_id))
         }
-        _ => bail!("Usage: /timezone [status|auto|<IANA-timezone>|session <auto|clear|IANA-timezone>|reset]"),
+        _ => {
+            let lang = crate::i18n::effective_language_for_session(session_id);
+            bail!(
+                "{}",
+                in_language!(
+                    lang,
+                    "Usage: /timezone [status|auto|<IANA-timezone>|session <auto|clear|IANA-timezone>|reset]",
+                    "사용법: /timezone [status|auto|<IANA-시간대>|session <auto|clear|IANA-시간대>|reset]",
+                    "使い方: /timezone [status|auto|<IANA-タイムゾーン>|session <auto|clear|IANA-タイムゾーン>|reset]",
+                    "用法：/timezone [status|auto|<IANA-时区>|session <auto|clear|IANA-时区>|reset]",
+                    "Uso: /timezone [status|auto|<zona-IANA>|session <auto|clear|zona-IANA>|reset]"
+                )
+            );
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use horon_agent_tool_types::{Language, LanguageSetting};
+
+    struct SessionLangGuard(String);
+    impl SessionLangGuard {
+        fn set(session_id: &str, lang: Language) -> Self {
+            crate::i18n::set_session_language_override(session_id, Some(LanguageSetting::Explicit(lang)));
+            Self(session_id.to_string())
+        }
+    }
+    impl Drop for SessionLangGuard {
+        fn drop(&mut self) {
+            crate::i18n::set_session_language_override(&self.0, None);
+        }
+    }
 
     #[test]
     fn command_validates_rejects_invalid_and_updates_session_and_global_state() {
         let _sandbox = crate::auth::test_sandbox::AuthTestSandbox::new().expect("sandbox");
         let sid = "tz-cmd-test-session";
+        let _lang = SessionLangGuard::set(sid, Language::En);
         clear_session_timezone(sid);
 
         let err = execute_command(sid, &["Mars/Olympus".to_string()]).expect_err("invalid timezone must be rejected");
         assert!(err.to_string().contains("Mars/Olympus"), "{err}");
+        assert!(err.to_string().contains("unsupported timezone"), "{err}");
+
+        let usage = execute_command(sid, &["a".to_string(), "b".to_string(), "c".to_string()])
+            .expect_err("extra arguments must show usage");
+        assert!(usage.to_string().contains("Usage: /timezone"), "{usage}");
 
         let (data, msg) = execute_command(sid, &["asia/seoul".to_string()]).expect("set global seoul");
         assert_eq!(data["setting"], "Asia/Seoul");
         assert_eq!(data["effective"], "Asia/Seoul");
         assert_eq!(data["source"], "user");
-        assert!(msg.contains("Asia/Seoul"), "{msg}");
+        assert!(msg.contains("Asia/Seoul") && msg.contains("all sessions"), "{msg}");
 
-        let (data, _) =
+        let (data, msg) =
             execute_command(sid, &["session".to_string(), "America/New_York".to_string()]).expect("set session ny");
         assert_eq!(data["effective"], "America/New_York");
         assert_eq!(data["session_override"], "America/New_York");
+        assert!(msg.contains("this session"), "{msg}");
 
-        let (data, _) = execute_command(sid, &["reset".to_string()]).expect("reset auto");
+        // Korean session messages and errors localize independently of host locale.
+        let _ko = SessionLangGuard::set(sid, Language::Ko);
+        let (_, ko_status) = execute_command(sid, &["status".to_string()]).expect("ko status");
+        assert!(
+            ko_status.contains("시간대:") && ko_status.contains("이 세션"),
+            "{ko_status}"
+        );
+        let ko_err = execute_command(sid, &["Mars/Olympus".to_string()]).expect_err("ko invalid");
+        assert!(
+            ko_err.to_string().contains("지원하지 않는 시간대") && ko_err.to_string().contains("Mars/Olympus"),
+            "{ko_err}"
+        );
+        let ko_usage =
+            execute_command(sid, &["a".to_string(), "b".to_string(), "c".to_string()]).expect_err("ko usage");
+        assert!(ko_usage.to_string().contains("사용법: /timezone"), "{ko_usage}");
+
+        let (data, ko_reset) = execute_command(sid, &["reset".to_string()]).expect("reset auto");
         assert_eq!(data["setting"], "auto");
         assert_eq!(data["source"], "device");
         assert!(data["session_override"].is_null());
+        assert!(ko_reset.contains("모든 세션"), "{ko_reset}");
 
         clear_session_timezone(sid);
     }

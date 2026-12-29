@@ -1,6 +1,7 @@
 mod model_preset;
 
 use super::*;
+use anyhow::Context as _;
 
 impl Agent {
     pub(super) fn capture_compaction_route(&mut self) {
@@ -103,23 +104,27 @@ impl Agent {
     /// charge it to the run's spend ledger.
     pub(super) fn set_last_usage(&mut self, usage: TokenUsage) {
         self.last_usage = usage;
-        if !crate::spend_cap::is_active() {
+        let paid_by_ambient = self.is_paid_by_ambient();
+        if !crate::spend_cap::is_active() && !paid_by_ambient {
             return;
         }
         let source_key = self.pricing_source_key();
         let model = self.provider_model();
         let usage = &self.last_usage;
-        crate::spend_cap::settle(
-            &format!("{model} on route {source_key}"),
-            crate::provider::pricing::metered_usage_cost_usd(
-                &source_key,
-                &model,
-                usage.input_tokens,
-                usage.output_tokens,
-                usage.cache_read_input_tokens.unwrap_or(0),
-                usage.cache_creation_input_tokens.unwrap_or(0),
-            ),
+        let (read, written) = (
+            usage.cache_read_input_tokens.unwrap_or(0),
+            usage.cache_creation_input_tokens.unwrap_or(0),
         );
+        let (input, output) = (usage.input_tokens, usage.output_tokens);
+        let cost = crate::provider::pricing::metered_usage_cost_usd(&source_key, &model, input, output, read, written);
+        crate::spend_cap::settle(&format!("{model} on route {source_key}"), cost);
+        if paid_by_ambient {
+            let provider_key = self.provider.session_provider_key();
+            let total_tokens = billed_usage_tokens(&source_key, provider_key.as_deref(), input, output, read, written);
+            if let Err(error) = crate::ambient::budget::settle(total_tokens, cost) {
+                logging::warn(&format!("Ambient spending was not written down: {error:#}"));
+            }
+        }
     }
 
     /// The route the agent's requests are priced under. A direct profile has its
@@ -149,7 +154,24 @@ impl Agent {
     /// request once the run's spend ceiling is reached.
     pub(super) fn begin_request(&mut self) -> Result<()> {
         self.last_status_detail = None;
-        crate::spend_cap::admit()
+        self.admit_request()
+    }
+
+    /// Refuse a request that the run's ceiling or ambient mode's budget no
+    /// longer covers.
+    pub(crate) fn admit_request(&self) -> Result<()> {
+        crate::spend_cap::admit()?;
+        if !self.is_paid_by_ambient() {
+            return Ok(());
+        }
+        let limits = crate::ambient::budget::Limits::configured();
+        crate::ambient::budget::admit(limits)?;
+        self.verify_spend_cap_route(limits.usd)
+            .context("[ambient] daily_budget_usd (api_daily_budget limits tokens instead)")
+    }
+
+    fn is_paid_by_ambient(&self) -> bool {
+        crate::ambient::budget::pays_for(&self.session.id, self.session.parent_id.as_deref())
     }
 
     /// Reject `--max-cost` upfront when running against a non-local, authenticated
@@ -267,6 +289,32 @@ impl Agent {
         // see the same eager entry the definition list now uses.
         crate::tool::register_session_load_tiers(&self.session.id, self.load_tiers.clone());
         crate::tool::allow_session_tool(&self.session.id, name);
+    }
+
+    /// Widen this ambient cycle's tool surface by one ambient-only tool while
+    /// respecting `[tools] disabled`, explicit `[tools.load_mode]` entries,
+    /// and an explicit empty allow-list (`profile = "none"` /
+    /// `disable_base_tools = true`).
+    pub(crate) fn allow_ambient_tool(&mut self, name: &str) {
+        let name = name.trim();
+        if name.is_empty() || self.disabled_tools.contains(name) {
+            return;
+        }
+        let explicit = self.load_tiers.overrides().get(&name.to_ascii_lowercase()).copied();
+        if explicit == Some(crate::config::LoadMode::Off) {
+            return;
+        }
+        if let Some(allowed) = self.allowed_tools.as_mut() {
+            if allowed.is_empty() {
+                return;
+            }
+            allowed.insert(name.to_string());
+        }
+        if explicit.is_none() {
+            self.load_tiers.force_essential(name);
+            crate::tool::register_session_load_tiers(&self.session.id, self.load_tiers.clone());
+        }
+        crate::tool::session_policy::allow_session_ambient_tool(&self.session.id, name);
     }
 
     /// Widen this session's allow-list for a user-installed package tool
@@ -445,6 +493,34 @@ impl Agent {
         crate::session_effort::record_session_effort(&self.session.id, self.session.reasoning_effort.as_deref());
     }
 
+    /// Send this session's requests with `tier`, also after a restart.
+    pub(crate) fn set_service_tier(&mut self, tier: &str) -> Result<()> {
+        crate::config::Managed::current().service_tier(tier)?;
+        self.provider.set_service_tier(tier)?;
+        let previous = self.session.service_tier.replace(tier.to_string());
+        if let Err(error) = self.save_session() {
+            self.session.service_tier = previous;
+            self.restore_service_tier_from_session();
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Take over the tier the session was stored with. An administrator or a
+    /// model without tiers can rule it out since.
+    pub(super) fn restore_service_tier_from_session(&self) {
+        self.provider.clear_service_tier();
+        let Some(tier) = &self.session.service_tier else {
+            return;
+        };
+        let allowed = crate::config::Managed::current().service_tier(tier);
+        if let Err(error) = allowed.and_then(|()| self.provider.set_service_tier(tier)) {
+            crate::logging::warn(&format!(
+                "The service tier {tier:?} of this session is not used: {error:#}"
+            ));
+        }
+    }
+
     pub fn set_reasoning_effort(&mut self, effort: &str) -> Result<Option<String>> {
         anyhow::ensure!(!effort.trim().is_empty(), "the reasoning effort cannot be empty");
         self.provider.set_reasoning_effort(effort)?;
@@ -582,9 +658,22 @@ impl Agent {
             return;
         }
         self.session.working_dir = Some(dir.to_string());
-        self.refresh_agents_md_snapshot();
-        self.session.refresh_initial_session_context_message();
+        self.working_dir_changed();
         self.log_env_snapshot("working_dir");
+    }
+
+    /// Bring what the agent keeps about its folder in line with the session's.
+    /// Returns `true` when the initial session-context message was rewritten in
+    /// place and needs to be persisted on disk.
+    pub(super) fn working_dir_changed(&mut self) -> bool {
+        self.session.shell_dir = None;
+        crate::tool::bash::shell_dir::forget(&self.session.id);
+        crate::memory::clear_pending_memory(&self.session.id);
+        self.refresh_agents_md_snapshot();
+        let context_refreshed = self.session.refresh_initial_session_context_message();
+        self.recompute_memory_tool_policy();
+        self.sync_memory_context_registration();
+        context_refreshed
     }
 
     /// Get the working directory for this session
@@ -699,4 +788,51 @@ fn named_profile_route(provider_key: Option<&str>) -> Option<String> {
         .providers
         .contains_key(profile)
         .then(|| format!("openai-compatible:{profile}"))
+}
+
+/// Total tokens billed for one response without double-counting cached subsets.
+///
+/// OpenAI (Chat Completions and Responses) and Gemini report `input_tokens`
+/// inclusive of cached tokens, whereas Anthropic reports uncached `input_tokens`
+/// separately from `cache_read` and `cache_creation`.
+pub(crate) fn billed_usage_tokens(
+    source_key: &str,
+    provider_key: Option<&str>,
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_creation: u64,
+) -> u64 {
+    let named_type = provider_key
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .and_then(|key| {
+            crate::config::config()
+                .providers
+                .get(key)
+                .map(|cfg| cfg.provider_type.clone())
+        });
+    let split = match named_type {
+        Some(crate::config::NamedProviderType::AnthropicCompatible) => true,
+        Some(
+            crate::config::NamedProviderType::OpenAiCompatible
+            | crate::config::NamedProviderType::OpenAiResponses
+            | crate::config::NamedProviderType::GeminiCompatible,
+        ) => false,
+        Some(crate::config::NamedProviderType::OpenRouter) | None => {
+            if source_key.starts_with("anthropic:") || source_key.starts_with("claude:") {
+                true
+            } else if source_key.starts_with("openai:") || source_key.starts_with("gemini:") {
+                false
+            } else {
+                cache_creation > 0 || cache_read > input
+            }
+        }
+    };
+    let base = input.saturating_add(output);
+    if split {
+        base.saturating_add(cache_read).saturating_add(cache_creation)
+    } else {
+        base
+    }
 }

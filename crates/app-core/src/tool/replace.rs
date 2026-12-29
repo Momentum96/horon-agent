@@ -211,11 +211,12 @@ impl Tool for ReplaceTool {
         let mut changes = Vec::new();
         let mut skipped = Vec::new();
         let walk_mode = !root.is_file();
+        let withheld = crate::restricted_paths::Withheld::default();
         let _locks = super::file_lock::lock_all(files.iter().cloned()).await;
         for file in files {
             if walk_mode
                 && (super::path_policy::enforce_path("write", &file, &ctx).is_err()
-                    || crate::approval_grants::restricted_path_match(&file, ctx.working_dir.as_deref()).is_some())
+                    || withheld.covers(&file, ctx.working_dir.as_deref()))
             {
                 continue;
             }
@@ -251,27 +252,30 @@ impl Tool for ReplaceTool {
             if !skipped.is_empty() {
                 let listing: Vec<String> = skipped.iter().map(|display| format!("  - {display}")).collect();
                 anyhow::bail!(
-                    "No editable matches: {} matched file{} are auto-generated and were skipped. Nothing written.\n{}",
+                    "No editable matches: {} matched file{} are auto-generated and were skipped. Nothing written.\n{}{}",
                     skipped.len(),
                     plural_s(skipped.len()),
-                    listing.join("\n")
+                    listing.join("\n"),
+                    withheld.note()
                 );
             }
             anyhow::bail!(
-                "No matches for {:?} under {}. Nothing written.",
+                "No matches for {:?} under {}. Nothing written.{}",
                 params.pattern,
-                root.display()
+                root.display(),
+                withheld.note()
             );
         }
         if let Some(expected) = params.expected_count
             && expected != total
         {
             anyhow::bail!(
-                "Expected {expected} match{} but found {total} across {} file{}. Nothing written.\n{}",
+                "Expected {expected} match{} but found {total} across {} file{}. Nothing written.\n{}{}",
                 plural_es(expected),
                 changes.len(),
                 plural_s(changes.len()),
-                summary_lines(&changes)
+                summary_lines(&changes),
+                withheld.note()
             );
         }
 
@@ -303,6 +307,8 @@ impl Tool for ReplaceTool {
                 body.push_str(&format!("  - {display}\n"));
             }
         }
+
+        body.push_str(withheld.note());
 
         if !params.dry_run {
             let config_watch = super::config_edit_notice::ConfigEditWatch::begin();
@@ -362,8 +368,8 @@ fn collect_files(root: &Path, glob: Option<&str>) -> Result<Vec<PathBuf>> {
     if root.is_file() {
         return Ok(vec![root.to_path_buf()]);
     }
-    let pattern = glob
-        .map(|glob| glob::Pattern::new(glob).with_context(|| format!("invalid glob: {glob}")))
+    let globs = glob
+        .map(|glob| crate::globs::Globs::new(glob).with_context(|| format!("invalid glob: {glob}")))
         .transpose()?;
     let options = glob::MatchOptions {
         require_literal_separator: true,
@@ -382,14 +388,16 @@ fn collect_files(root: &Path, glob: Option<&str>) -> Result<Vec<PathBuf>> {
         if entry.metadata().is_ok_and(|meta| meta.len() > MAX_FILE_BYTES) {
             continue;
         }
-        if let Some(pattern) = &pattern {
+        if let Some(globs) = &globs {
             let relative = path.strip_prefix(root).unwrap_or(path);
-            let matches = pattern.matches_path_with(relative, options)
-                // `*.rs` should also match nested files, like ripgrep's -g.
-                || (!pattern.as_str().contains('/')
-                    && relative
-                        .file_name()
-                        .is_some_and(|name| pattern.matches_with(&name.to_string_lossy(), options)));
+            let matches = globs.any(|pattern| {
+                pattern.matches_path_with(relative, options)
+                    // `*.rs` should also match nested files, like ripgrep's -g.
+                    || (!pattern.as_str().contains('/')
+                        && relative
+                            .file_name()
+                            .is_some_and(|name| pattern.matches_with(&name.to_string_lossy(), options)))
+            });
             if !matches {
                 continue;
             }

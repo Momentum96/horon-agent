@@ -8,7 +8,7 @@ tern plugin install ./packages/tern-plugin
 
 설치 직후 또는 다음 실행 때 Tern이 플러그인을 불러옵니다. 설정 → 에이전트 → 사용자 지정 에이전트에 **Horon**이 추가됩니다. 기존 기본값은 유지합니다. 새 에이전트 블록에서도 Horon을 쓰려면 기본 에이전트로 선택합니다. 명령 자동 연결은 **새 셸**부터 적용됩니다.
 
-새 대화에는 [Horon](https://horon.ai)의 워드마크와 실행 중인 버전이 나타납니다. 첫 메시지를 보내면 도트로 그린 하늘이 사라지고 대화가 시작됩니다. 설정 → 에이전트 → 채팅에서 작업 접기와 변경 내역 표시 방식을 조정합니다. 전체 기능에는 Tern 1.0.3 이상과 Python 3.11 이상을 권장합니다. Python이 없으면 `horon acp`를 직접 실행하므로 플러그인의 추가 변환은 적용되지 않습니다.
+새 대화에는 [Horon](https://horon.ai)의 워드마크와 실행 중인 버전이 나타납니다. 첫 메시지를 보내면 도트로 그린 하늘이 사라지고 대화가 시작됩니다. Horon이 실행 중인 탭과 패널 목록, 보관한 카드에는 모든 에이전트가 함께 쓰는 Tern 기본 아이콘 대신 horon.ai의 부엉이 눈 아이콘이 나옵니다. 설정 → 에이전트 → 채팅에서 작업 접기와 변경 내역 표시 방식을 조정합니다. 전체 기능에는 Tern 1.0.3 이상과 Python 3.11 이상을 권장합니다. Python이 없으면 `horon acp`를 직접 실행하므로 플러그인의 추가 변환은 적용되지 않습니다.
 
 | Tern 명령 팔레트 | 셸 명령 | 동작 |
 |---|---|---|
@@ -19,7 +19,21 @@ tern plugin install ./packages/tern-plugin
 | Horon: Open terminal | `tern plain horon` 또는 `TERN_TSP=0 horon` | Horon의 터미널 화면과 단축키를 사용합니다. |
 | 셸 명령 | `horon run '저장소를 요약해 줘'` | 한 번 실행하고 종료 코드를 반환합니다. |
 
-새 셸에서는 `horon --resume ID`, `horon --model MODEL`, `horon --add-dir PATH`를 사용할 수 있습니다. 모드까지 지정하려면 `tern acp horon --mode ask-commands --model MODEL`을 실행합니다. Tern이 채팅 화면과 파일 첨부, 승인 요청, 중단, 저장한 세션 복원을 담당합니다. Horon은 [ACP 연결 프로그램](../docs-site/ko/reference/protocol/acp.mdx)으로 표준 입출력을 주고받습니다. 채팅에서 `/model`, `/models`, `/effort`로 모델과 추론 수준을 조정합니다. Horon에 설정한 제공자와 `[acp]` 도구 목록, `[tools] approval_mode`가 적용됩니다. 명령 실행과 파일 쓰기 전에 묻도록 하려면 `[tools]` 아래에 `approval_mode = "write"`를 지정합니다. 플러그인은 자동으로 승인하지 않습니다. 실행 중인 응답은 Esc로 중단합니다. 닫은 채팅은 세션 목록에서 다시 엽니다.
+새 셸에서는 `horon --resume ID`, `horon --model MODEL`, `horon --add-dir PATH`를 사용할 수 있습니다. 모드까지 지정하려면 `tern acp horon --mode ask-commands --model MODEL`을 실행합니다. Tern이 채팅 화면과 파일 첨부, 승인 요청, 중단, 저장한 세션 복원을 담당합니다. Horon은 [ACP 연결 프로그램](../docs-site/ko/reference/protocol/acp.mdx)으로 표준 입출력을 주고받습니다. `/`를 입력하면 [명령](#명령) 목록이 나옵니다. Horon에 설정한 제공자와 `[acp]` 도구 목록, `[tools] approval_mode`가 적용됩니다. 명령 실행과 파일 쓰기 전에 묻도록 하려면 `[tools]` 아래에 `approval_mode = "write"`를 지정합니다. 플러그인은 자동으로 승인하지 않습니다. 실행 중인 응답은 Esc로 중단합니다. 닫은 채팅은 세션 목록에서 다시 엽니다.
+
+## 명령
+
+`/`를 입력하면 Horon의 명령이 저마다 다른 아이콘과 함께 나옵니다. 이름 일부를 입력해 목록을 좁히거나 `/commands`를 보내 전체 목록에서 고릅니다.
+
+- `/switch`, `/effort`처럼 값이 정해진 명령은 이름 아래에 모든 값이 나옵니다. 줄을 고른 뒤 Enter를 한 번 더 누르면 실행합니다.
+- 이름만 보내면 선택 창에서 값을 고릅니다.
+- 두 번째 값도 이름 아래에 나옵니다. `/irc`에는 `irc policy ask`가, `/persona`에는 페르소나마다 `persona use`가 보입니다. Tern은 띄어쓰기를 입력하면 목록을 닫으므로 그 전에 줄을 고릅니다. `/irc policy`나 `/subagents set`까지만 보내면 빠진 값을 선택 창이 차례로 묻습니다.
+- `/skill:`을 입력하면 스킬 목록이 나옵니다. Tern은 한 번에 50줄까지 보여 주므로 이름 일부를 입력하거나 `/skills`를 보내 전체에서 고릅니다. `/skill:review 마지막 커밋`처럼 이름 뒤에 맡길 일을 씁니다. 같은 이름의 명령이 없으면 `/review-notes`처럼 이름만 써도 됩니다.
+- 명령 파일과 설치한 패키지의 명령도 함께 나옵니다.
+- `/settings`, `/keys`, `/voice`처럼 터미널 화면이 필요한 명령은 이 세션을 터미널에서 여는 명령줄을 알려 줍니다.
+- `/agent_models`는 Horon의 `/agents`입니다. Tern이 `/agents`를 실행 중인 하위 에이전트 목록에 씁니다.
+
+`/model`, `/new` 같은 Tern 자체 명령은 전체 목록에서 아이콘이 나오고, 목록을 좁히면 Tern의 기본 빗금으로 보입니다.
 
 ## 화면에 표시되는 항목
 
@@ -39,8 +53,10 @@ tern plugin install ./packages/tern-plugin
 
 ## 진행 상황과 사용량
 
-- 입력창 위의 하위 작업을 클릭하거나 `/agents`에서 선택하면 지시 내용과 도구 진행, 답변을 읽을 수 있습니다. Esc를 누르면 부모 대화로 돌아갑니다. 새 데몬은 완성된 줄을 민감한 값이 가려진 상태로 보냅니다. 이전 데몬은 작업 진행과 최종 답변만 보낼 수 있습니다. 백그라운드 작업은 데몬이 보낸 미리보기까지 표시합니다.
-- 플러그인은 `extended` 연결로 작업 업데이트를 받고 명시한 `[acp] profile`과 환경 변수 설정을 우선합니다. Python 3.11 이상에서 별도로 `[acp] tool_profile`을 지정하지 않았다면 새 데몬을 시작할 때 터미널의 도구 프로필을 요청합니다. 이미 실행 중인 데몬이나 `minimal` 같은 제한은 그대로 유지합니다.
+- 입력창 위의 하위 작업을 클릭하거나 `/agents`에서 선택하면 지시 내용과 도구 호출, 그 결과, 답변을 읽을 수 있습니다. 카드에는 지금 실행하는 명령이나 파일이 나옵니다. Esc를 누르면 부모 대화로 돌아갑니다. swarm 워커와 그 워커가 띄운 워커도 같은 방식으로 표시됩니다.
+- 백그라운드 하위 작업이 끝나거나 실패하거나 중단되면 대화에 한 줄이 남고, 그 결과를 받은 Horon의 답변이 이어집니다.
+- 하위 작업의 도구 입력과 결과, 답변은 민감한 값을 가리고 길이를 줄여 Tern에 보냅니다. 플러그인보다 오래된 데몬은 도구 이름과 최종 답변만 보낼 수 있습니다.
+- 플러그인은 `extended` 연결로 작업 업데이트를 받고 명시한 `[acp] profile`과 환경 변수 설정을 우선합니다. Python 3.11 이상에서 `[acp] tool_profile`이 자동 생성된 값인 `acp` 그대로라면 새 데몬을 시작할 때 `task`가 포함된 터미널의 도구 프로필을 요청합니다. 이미 실행 중인 데몬이나 `minimal` 같은 제한은 그대로 유지합니다.
 - Magpie 프로필에서는 같은 세션의 오늘 사용 기록과 제공자별 구독 한도를 조회합니다. 명령 팔레트의 **위젯 편집**에서 Horon 사용량을 추가합니다. 여러 계정의 잔량은 합치지 않습니다. 다른 프로필에서 같은 제공자의 Magpie 한도를 보려면 `HORON_TERN_QUOTA_PROVIDER`에 제공자 ID를 지정합니다.
 - 다른 모델은 Horon의 로컬 가격표에 일치하는 단가가 있으면 이번 연결의 예상 비용을 달러로 표시합니다. 금액은 실제 청구서와 다를 수 있습니다. 기록이나 단가가 없으면 금액을 표시하지 않습니다.
 
@@ -53,6 +69,6 @@ tern plugin install ./packages/tern-plugin
 
 ## 개발
 
-Rust로 작성한 하늘 생성기를 바꾼 뒤 `make sky`로 `sky-dots.css`를 다시 만듭니다. Tern이 각 창 크기에 맞춰 도트와 별, 수평선을 그립니다. `wordmark.css`는 공식 사이트 첫 화면에 있는 벡터 경로 6개를 담고 있으며 테마에 맞춰 글자색이 바뀝니다.
+`icon.css`에는 `icons/tile.svg`와 `icons/horon.svg`가 들어 있습니다. 둘 중 하나를 바꾸면 다시 인코딩해 넣고 `make test`로 일치하는지 확인합니다. Rust로 작성한 하늘 생성기를 바꾼 뒤 `make sky`로 `sky-dots.css`를 다시 만듭니다. Tern이 각 창 크기에 맞춰 도트와 별, 수평선을 그립니다. `wordmark.css`는 공식 사이트 첫 화면에 있는 벡터 경로 6개를 담고 있으며 테마에 맞춰 글자색이 바뀝니다.
 
 개발할 때 `tern plugin link ./packages/tern-plugin`으로 폴더를 연결하고 `tern plugin unlink horon`으로 해제합니다. Tern은 폴더를 그대로 설치합니다. 별도 빌드나 서비스가 필요 없습니다. 이 폴더에서 `make check`로 Luau 컴파일과 타입 검사, ShellCheck, 임시 설치와 가상 터미널 검사를 실행합니다. Unix 환경에 Tern, Luau, luau-lsp, ShellCheck, make, Python 3.10 이상이 필요합니다. `make smoke`에는 Horon과 데스크톱 세션도 필요합니다. 독립된 Tern 창에서 로컬 시험 서버와 통신합니다.

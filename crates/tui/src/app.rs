@@ -35,7 +35,6 @@ pub(crate) use self::opening::Opening;
 pub(crate) use self::settings::PreviewChange;
 
 mod action;
-mod argument_values;
 mod blocks;
 mod commands;
 mod copy;
@@ -365,6 +364,8 @@ pub struct App {
     pub(crate) suggestions: Suggestions,
     /// The Vim keys of the draft, off unless `editor.vim` turns them on.
     pub(crate) vim: crate::vim::Vim,
+    /// Whether a `!command` waits or runs.
+    pub(crate) local_shell: bool,
     /// Whether `editor.suggestions` allows local draft suggestions.
     pub(crate) suggestions_enabled: bool,
     /// The slash commands in force, re-read when a command directory changes.
@@ -565,6 +566,7 @@ impl App {
             render_cache: crate::render_cache::RenderCache::default(),
             suggestions: Suggestions::new(),
             vim: crate::vim::Vim::default(),
+            local_shell: false,
             suggestions_enabled: false,
             commands: Registry::default(),
             skills: Vec::new(),
@@ -826,6 +828,7 @@ impl App {
                 self.apply_turn_done(*pending_soft_interrupts, *message_pending);
             }
             ApiEvent::TurnStopped { reason, message, .. } => {
+                let shown = crate::i18n::turn_failure(self.language, message);
                 // Nothing more arrives for the text the turn was writing.
                 self.transcript.text_done();
                 self.transcript
@@ -862,10 +865,10 @@ impl App {
                 if matches!(reason, TurnStopReason::Interrupted) {
                     self.transcript
                         .push_notice(crate::i18n::interrupted(self.language, message));
-                } else if !matches!(self.transcript.items().last(), Some(crate::transcript::Item::Warning(previous)) if previous == message)
+                } else if !matches!(self.transcript.items().last(), Some(crate::transcript::Item::Warning(previous)) if *previous == shown)
                 {
                     // A provider error may already have printed this turn's stop reason.
-                    self.warn(message.clone());
+                    self.warn(shown);
                 }
                 self.stopped_warning = if matches!(reason, TurnStopReason::Interrupted) {
                     None
@@ -905,7 +908,12 @@ impl App {
                 if self.session_id.as_deref() == Some(session_id.as_str()) {
                     // Keep process notices distinct from the answer and let
                     // the current model message continue streaming below.
-                    self.transcript.push_live_notice(text.clone());
+                    match crate::report::Report::from_child(text) {
+                        Some(report) => self.transcript.push_live_report(report),
+                        None => self
+                            .transcript
+                            .push_live_notice(crate::i18n::daemon_catalog::notice(self.language, text)),
+                    }
                 }
             }
             ApiEvent::ApprovalPending {
@@ -1079,11 +1087,12 @@ impl App {
                 }
             }
             ApiEvent::Error { message, .. } => {
+                let shown = crate::i18n::turn_failure(self.language, message);
                 // Only the stop and done events close a turn. An error can also
                 // follow the stop, separated from its warning by the usage footer.
                 let previous = self.stopped_warning.take().and_then(|i| self.transcript.items().get(i));
-                if !matches!(previous, Some(crate::transcript::Item::Warning(text)) if text == message) {
-                    self.warn(message.clone());
+                if !matches!(previous, Some(crate::transcript::Item::Warning(text)) if *text == shown) {
+                    self.warn(shown);
                 }
                 self.unsolicited_error();
             }

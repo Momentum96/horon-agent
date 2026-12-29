@@ -187,6 +187,7 @@ State lives in a process-global map keyed by session id. It is not a field on th
 - `state_for` returns `Off` for a session with no entry (`crates/app-core/src/plan_mode.rs:116`).
 - `set_state` stores no `Off`; it removes the entry (`crates/app-core/src/plan_mode.rs:127`).
 - `clear_state` removes the session entry (`crates/app-core/src/plan_mode.rs:138`).
+- `keep.rs` keeps the plan mode that `/plan on` started in `$HORON_HOME/plan-mode/<session>.json`, with the plan that waits for an answer and the approved one. An agent built for the session after a restart takes it up, and an answer given in between counts. A record that cannot be read keeps the session read-only until `/plan off`. The plan mode of `horon run --plan` ends with that run and is not recorded.
 - `transition` changes the state and records the transition in the session replay timeline (`crates/app-core/src/plan_mode.rs:253`).
 
 `block_message` writes the refusal text (`crates/app-core/src/plan_mode.rs:241`). One paragraph says what was refused, that nothing changed, and the two ways out. It also notes that resending the same call gives the same result.
@@ -237,7 +238,7 @@ A grant is consulted only after `evaluate` said "ask" for a reason a grant can a
 
 The request carries its capability in `context.grant_capability` (`append` or `write`) so the writer that stores the grant needs only the queued request, never the registry. The paths come from the request snapshot the daemon built, never from the client, so a client cannot widen what its answer covers.
 
-`[tools] restricted_paths` is a list of globs matched against the path the model wrote, the path resolved against the working directory, and the canonical path. A pattern with no separator also matches the file name, so `secrets.env` covers `/srv/app/secrets.env`. A pattern that starts with `~/` covers the home directory, however the call spells the path. A pattern that cannot be parsed restricts every path, because an unreadable restriction must not become no restriction. `bash` names no paths here; `[[tools.bash_patterns]]` is its equivalent.
+`[tools] restricted_paths` is a list of globs matched against the path the model wrote, the path resolved against the working directory, and the canonical path. A pattern with no separator also matches the file name, so `secrets.env` covers `/srv/app/secrets.env`. A pattern that starts with `~/` covers the home directory, however the call spells the path. `{pem,key}` stands for either word, as in every glob a tool or a rule takes. Letters stored whole and in pieces (NFC and NFD, as macOS writes names) count as the same. A pattern that cannot be parsed restricts every path, because an unreadable restriction must not become no restriction. A search, a listing or a `replace` over a folder leaves such files out and says that it did, without their names; a call that names one asks. `bash` names no paths here; `[[tools.bash_patterns]]` is its equivalent.
 
 In ACP, the two scoped options (`allow-path`, `allow-folder`) are offered only on a v2 session and only when the call names one path. A v1 session offers the four options it always has.
 
@@ -251,7 +252,10 @@ Auto-approval writes an audit record. It creates no new file or queue and uses t
 
 A provider's JSON writer sometimes types an argument wrong: `"true"` where a
 boolean belongs, `"5000"` where a number does. Before a tool runs, the dispatcher
-coerces the value the schema names and records what it changed. A call that
+coerces the value the schema names and records what it changed. An argument sent
+under a neighbouring name, such as `filePath` or `path` for a required
+`file_path`, gets the name the schema has, before the approval and path checks. A
+call that
 matched the schema on the first try takes no repair path and no allocation.
 
 A repaired call leaves three traces:
@@ -332,7 +336,7 @@ The Codex envelope (`*** Begin Patch`) is preflighted the same way (`crates/app-
 
 `read` prefixes each line with `{line:>5}#{tag}:{body}` when the call passes `hashline: true`, or omits `hashline` while `[tools] edit_mode` is `hashline`, the default (`crates/app-core/src/tool/read.rs:64` `ReadInput::hashline`). The tag is the first two bytes of the line's SHA-256 written as four lowercase hex digits (`crates/edit-safety/src/hashline.rs:27` `tag_for`). A 16-bit value is not a cryptographic commitment; it is a cheap marker for the line the model read.
 
-- A line longer than 2000 bytes is cut and receives the `----` tag (`read_selector.rs:15` `MAX_LINE_LEN`). That anchor names no content, so it cannot be used for an edit.
+- A line longer than 2000 bytes is cut, says how many bytes are missing, and receives the `----` tag (`read_selector.rs:15` `MAX_LINE_LEN`). That anchor names no content, so it cannot be used for an edit.
 - Hashline editing is a form of `edit`, not a tool of its own. `[tools] edit_mode` (`hashline` by default, or `replace`; `HORON_AGENT_EDIT_MODE` for one process) picks the schema and description `edit` is sent with (`crates/base/src/config/edit_mode.rs` `ToolConfig::edit_mode`). With `edit_mode` unset, a legacy `hashline_edit = false`, `disabled = ["hashline_edit"]` or `[tools.load_mode] hashline_edit = "off"` selects `replace`, and none of them removes `edit`.
 - `edit` accepts both forms in either mode: a call that fills `ops`, `move_to` or `delete` takes the hashline path, one that fills `old_string`, `new_string` or `edits` takes exact replacement, and one that fills both is refused (`crates/app-core/src/tool/edit_form.rs` `call_form`). A call to the former name `hashline_edit` resolves to `edit` (`crates/tool-types/src/lib.rs` `resolve_tool_name`), so stored sessions replay unchanged.
 - Hashline input is `file_path` plus an `ops` array. Each op has `start_anchor`, an optional `end_anchor`, and `new_text`.
@@ -435,6 +439,10 @@ file. The model reads a path with `read` if it needs the contents.
 | A URL-only `data` entry | Error. The tool never fetches a second host. |
 | Call runs past 180 s | Error. An image is slow, so the bound is generous, but it exists. |
 
+## Where a `bash` call starts
+
+A `bash` call starts in the directory the last one ended in, and the first one in the session's working directory. The directory is stored with the session (`crates/app-core/src/tool/bash/shell_dir.rs`), so it is still the same after a daemon restart, a resume, a fork or `run --continue`. A session that works in another directory from now on starts there again, and so does one whose directory is gone. `[tools] bash_session_cwd = false` pins every call to the working directory.
+
 ## Login files and the daemon's commands
 
 A daemon that launchd, a service manager or a desktop app started has nothing of what the user's shell sets up, often not even their `PATH`. So it starts its `bash` commands with what a login shell ends up with (`crates/app-core/src/tool/bash/login_state.rs`). One login shell reads the files and reports its variables, functions, aliases and options. What differs from a plain shell goes into the environment of each command, and what only a shell can hold into `$HORON_HOME/state/login-shell.bash`, which bash reads first because `BASH_ENV` names it.
@@ -494,6 +502,8 @@ Set `run_in_background: true` and `notify_pattern` to receive matching stdout or
 The session that launched the job receives up to 20 matching lines. Each notice identifies the job and its output stream. A last line without a newline is eligible. The output remains available through `wait action=output`, and `notify` still controls the separate completion notice. These live notices do not wake the model.
 
 ## Waiting on background work
+
+`wait action=list` shows this session's background tasks and what other sessions still run, and counts what ended in other sessions. `session_only: true` keeps to this session and `session_only: false` lists everything.
 
 `wait action=wait` blocks on background tasks. Two optional flags widen it to other events, and a call that sets neither keeps the behaviour it always had (`crates/app-core/src/tool/bg_wait.rs`).
 
@@ -661,7 +671,7 @@ The path-denial policy (`path_policy`) treats `skill://` and `rule://` (alongsid
 
 `{"action": "install", "name": "<endorsed name>"}` installs an endorsed catalog entry from the fixed repository its source names; the model never supplies a command. `{"action": "install", "source": "<git URL or path>", "ref": "<branch, tag, or commit>"}` installs any other skill, and `name` beside `source` chooses one skill inside a repository that holds several. The clone is shallow, lands in a staging directory beside the target, and moves into place with one rename only after its `SKILL.md` parsed and its name validated, so a refused install writes nothing. The name comes from the frontmatter, a description is taken from it as well, and `install-lock.json` in the managed directory records the name, source, requested ref, and resolved commit of every install. The installer lives in `crates/base/src/skill_install.rs`.
 
-From the command line, `horon skills list [--json]` shows each skill with its path and, for an installed one, the source and commit recorded in the install lock. `horon skills install <source> [--ref REF] [--name NAME] --approve` runs the same installer as `manage_skill install`. A local folder that is not a git repository is copied and recorded as `local-copy`; `--ref` takes a branch, a tag or a commit. Without `--approve` nothing is written. It also needs `[tools] managed_skills = true`.
+From the command line, `horon skills list [--json]` shows each skill with its path and, for an installed one, the source and commit recorded in the install lock. A `SKILL.md` that cannot be used is named with the reason on standard error, and `horon agents list` does the same for subagent definitions. `horon skills install <source> [--ref REF] [--name NAME] --approve` runs the same installer as `manage_skill install`. A local folder that is not a git repository is copied and recorded as `local-copy`; `--ref` takes a branch, a tag or a commit. Without `--approve` nothing is written. It also needs `[tools] managed_skills = true`.
 
 A source is accepted only as an `https://`, `ssh://` or `file://` URL, a `user@host:path` remote, or an existing local directory. A leading `-`, a `transport::address` remote such as `ext::`, and unencrypted `http://` or `git://` are refused before any directory is created, so a refused source leaves no partial skill. The clone lands in a staging directory and one rename moves the finished skill into place. No install script runs, and an existing skill is never overwritten. Registry search and publication are not part of this command.
 
@@ -982,6 +992,8 @@ A call given `accept_large_output: true` and `read`'s text files are not condens
 
 Set `[tools] read_default_limit = 300` to change the default page size for `read` without an explicit `limit` or end line. The default is 5,000 lines. Configured values are clamped to 1–5,000. Explicit `limit` values must be `1` or greater (`limit = 0` is refused). Explicit limits, line ranges, and path selectors keep their own behavior. A partial page reports where to continue.
 
+While the working directory of a session does not exist, file tools refuse a path in it (`crates/app-core/src/tool/gone_dir.rs`), so a write does not bring a renamed project folder back. The message names `horon session move`.
+
 Mutating file tools (`write`, `edit`, `apply_patch`, `replace`, `patch`) write outside the working directory in a process that serves its own operator, by absolute path, `~/`, `..` segments or symbolic links, the same reach `bash` has; the approval mode and `[tools] restricted_paths` decide whether such a call asks first. A hosted process (`HORON_AGENT_HOSTING_MODE` set), or one whose hosting policy failed to resolve, enforces canonical workspace containment (including granted `--add-dir` roots) across `..` segments and symbolic links (`crates/app-core/src/tool/path_policy.rs` `workspace_containment_applies`). They refuse read-only addresses such as `skill://` and `history://`. `webfetch` rejects loopback, private, link-local/metadata, reserved IPs, `.localhost`/`.local`/`.internal` hostnames, and DNS-resolved or redirected private targets.
 
 ### Markdown heading outlines
@@ -1119,7 +1131,7 @@ The tool is a thin adapter (`crates/app-core/src/tool/aux_complete.rs:116`). It 
 
 When a credential leaves for the provider, a placeholder goes instead of the real value. Its shape is `«SECRET:<label>:<base>»`. `label` is the detection rule's name, and `base` is a 12-character string that corresponds to one real value. `base` is the first 8 bytes of an HMAC-SHA256 computed with the 32-byte key stored in `secret-placeholder.key` in the horon-agent home, written in base 36 (`A`–`Z`, `0`–`9`). The key file is created with mode 0600 and recreated when missing. If it cannot be created, each process uses a new temporary key and logs a warning.
 
-The same real value always receives the same placeholder. A value appearing several times in a conversation keeps its placeholder, so the cached prompt prefix does not shift. Because the key stays on disk, a session reopened after a restart restores the earlier placeholders too. Building a session vault pre-registers environment variables whose names contain `KEY`, `SECRET`, `TOKEN`, `PASSWORD`, `PASS`, `AUTH`, `CREDENTIAL`, or `PRIVATE` and whose value is at least 8 characters, so credentials from the environment also resolve after a restart.
+The same real value always receives the same placeholder. A value appearing several times in a conversation keeps its placeholder, so the cached prompt prefix does not shift. The values themselves are kept in memory only. Because the key stays on disk, a session reopened after a restart gives a value the same placeholder as before, once a tool shows the value again. Until then a call that would write, run or send the placeholder is refused and asks the model to read the value's source once more (`crates/app-core/src/tool/lost_secret.rs`). Building a session vault pre-registers environment variables whose names contain `KEY`, `SECRET`, `TOKEN`, `PASSWORD`, `PASS`, `AUTH`, `CREDENTIAL`, or `PRIVATE` and whose value is at least 8 characters, so credentials from the environment also resolve after a restart.
 
 There are three modes (`crates/config-types/src/lib.rs:502`).
 

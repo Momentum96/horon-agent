@@ -93,7 +93,19 @@ fn has_ended(pid: i32) -> bool {
 /// instead of being answered with a signal to the leader alone: a caller told
 /// the group stopped would leave every child of that leader running.
 pub(crate) fn signal_detached_process_group(pid: u32, signal: i32) -> io::Result<()> {
-    let group = unsafe { libc::kill(-(pid as i32), signal) };
+    let Ok(pgid) = i32::try_from(pid) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "process group id overflows i32",
+        ));
+    };
+    if pgid <= 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to signal process group <= 1",
+        ));
+    }
+    let group = unsafe { libc::kill(-pgid, signal) };
     if group == 0 {
         return Ok(());
     }
@@ -271,8 +283,17 @@ pub(crate) fn atomic_symlink_swap(src: &Path, dst: &Path, temp: &Path) -> io::Re
 /// crash restore, etc.) so the new client survives if the invoking horon-agent
 /// process exits or its terminal closes.
 pub(crate) fn spawn_detached(cmd: &mut Command) -> io::Result<Child> {
+    detach_from_terminal(cmd);
+    cmd.spawn()
+}
+
+/// Start the child in a session of its own, which has no terminal and is a
+/// process group too.
+pub(crate) fn detach_from_terminal(cmd: &mut Command) {
     use std::os::unix::process::CommandExt;
 
+    // Safety: the closure runs between fork and exec and only calls `setsid`,
+    // which is async-signal-safe.
     unsafe {
         cmd.pre_exec(|| {
             if libc::setsid() == -1 {
@@ -281,8 +302,6 @@ pub(crate) fn spawn_detached(cmd: &mut Command) -> io::Result<Child> {
             Ok(())
         });
     }
-
-    cmd.spawn()
 }
 
 /// Spawn a fire-and-forget child that must never flash a console window.

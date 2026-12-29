@@ -147,6 +147,7 @@ fn list(roots: &Roots, json: bool, out: &mut impl Write) -> Result<()> {
     // the runtime would use, as the listing did before it showed settings.
     let config = Config::load();
     let definitions = roots.discover();
+    crate::unusable_files::warn_on_stderr(crate::unusable_files::Kind::Agent);
     if json {
         let entries: Vec<Value> = definitions
             .iter()
@@ -193,6 +194,7 @@ fn find(roots: &Roots, name: &str) -> Result<AgentDefinition> {
     if let Some(definition) = definitions.iter().find(|definition| definition.name == name) {
         return Ok(definition.clone());
     }
+    crate::unusable_files::warn_on_stderr(crate::unusable_files::Kind::Agent);
     let known: Vec<_> = definitions.iter().map(|definition| definition.name.as_str()).collect();
     bail!("Unknown subagent '{name}'. Known subagents: {}", known.join(", "))
 }
@@ -249,6 +251,13 @@ fn write_entry(out: &mut impl Write, definition: &AgentDefinition, selection: &S
     if let Some(tools) = &definition.tools {
         writeln!(out, "  configured tools: {tools:?}")?;
     }
+    let without = Vec::from_iter(definition.without());
+    if !without.is_empty() {
+        writeln!(out, "  tools taken away: {without:?}")?;
+    }
+    for note in definition.notes() {
+        writeln!(out, "    {note}")?;
+    }
     Ok(())
 }
 
@@ -276,6 +285,8 @@ fn entry_json(definition: &AgentDefinition, selection: &Selection, with_prompt: 
         "builtin": store::is_builtin(&definition.name),
         "description": definition.description,
         "tools": definition.tools,
+        "without": definition.without(),
+        "notes": definition.notes(),
         "model": selection.model,
         "model_from": selection.model_from.as_str(),
         "effort": selection.effort,

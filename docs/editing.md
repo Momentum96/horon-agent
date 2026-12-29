@@ -19,7 +19,7 @@
 - Text comes with line numbers, at most 256 KiB per call; the result names the next `start_line` when there is more. Default page size is 5,000 lines (`[tools] read_default_limit`).
 - Reading a file again: an unchanged range already shown comes back as one line saying so; a whole-file reread of a changed file comes back as a diff. `full: true` always sends the body.
 - `read` also opens URLs such as `skill://` and `horon://`, archives, SQLite files, PDFs and images ([read-addresses.md](read-addresses.md)).
-- Lines over 2,000 bytes are cut.
+- Lines over 2,000 bytes are cut, with the number of bytes left out.
 - A UTF-8 byte order mark is not shown. `edit` and `apply_patch` match the text without it and leave it in the file; `write` stores exactly the content it is given.
 - A named pipe, a socket or a device is refused, because reading one may never end.
 
@@ -33,6 +33,8 @@
 | The file uses CRLF and `old_string` has LF | Matched as CRLF; the file keeps CRLF |
 | `edits` given and the shorthand fields are empty strings | The shorthand is ignored |
 | `[tools] enforce_seen_line_guard = true` and the lines were not read | Refused until you `read` that range |
+
+The model gets back up to 30 of the changed lines and both ends of the edited region. The complete diff of `edit`, `write` and `apply_patch` stays in the stored result for clients to draw and is not sent to the model, which wrote it.
 
 ## Jupyter notebooks
 
@@ -109,6 +111,7 @@ A template metavariable the pattern does not capture is refused, as is a capture
 ## Guards on every write
 
 - `~/…` and `file://…` name the file they stand for, in every tool that takes a path. A folder that is really called `~` is `./~`. Addresses such as `skill://` and `history://` are read-only.
+- macOS programs store a name such as `한글.txt` or `café.md` with its letters in pieces. A path with whole letters finds that file, a search finds text in either form, an edit or a V4A patch finds such letters inside a file and writes the new text the same way, and writing to it changes that file and makes no second one. A shell command still needs the stored name; a pattern such as `*.txt` matches it.
 - Paths outside the workspace are writable by absolute path, `~/`, `..` or a symlink, the same as from `bash`; `[tools] approval_mode` and `restricted_paths` decide whether the call asks first ([safety.md](safety.md)). A hosted process (`HORON_AGENT_HOSTING_MODE` set) keeps writes inside the workspace and `--add-dir` roots, across `..` and symlinks.
 - Files marked as generated are refused when `[tools] block_auto_generated = true` (the default).
 - Deleting a protected path (the workspace root, home, system folders) is refused ([safety.md](safety.md)).

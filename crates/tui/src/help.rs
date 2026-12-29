@@ -11,7 +11,7 @@
 
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 use crate::commands::{Entry, Group, Registry};
 use crate::keys::{ACTIONS, Bindings};
@@ -179,7 +179,8 @@ Local shell (runs in this terminal, in the client's working directory; never
 sent to the model, the session or the daemon):
   !command       run command and keep its output in the transcript
   !!command      run command without keeping the command or its output
-                 (exit status is still shown); a command is stopped after 10s
+                 (exit status is still shown); esc stops a command, and
+                 one that runs for 10s is stopped
 ";
 
 /// Rows the popup may show at once.
@@ -191,9 +192,34 @@ pub const POPUP_ROWS: usize = 8;
 /// Spaces between the two columns of a listing.
 const GAP: usize = 2;
 
+/// The command here that does what other terminal agents call `name`, for a
+/// name too far from ours to pass for a typo.
+fn own_name(name: &str) -> Option<&'static str> {
+    Some(match name.to_ascii_lowercase().as_str() {
+        "config" | "statusline" | "theme" | "themes" | "vim" => "settings",
+        "bashes" | "tasks" => "jobs",
+        "checkpoint" | "rewind" | "undo" => "fork",
+        "cost" | "tokens" | "usage" => "stats",
+        "history" | "sessions" => "resume",
+        "keybindings" | "keymap" | "shortcuts" => "keys",
+        "models" => "model",
+        "reset" => "new",
+        "status" => "session",
+        "title" => "rename",
+        "upgrade" => "update",
+        _ => return None,
+    })
+}
+
 /// Localized unknown-command message shared by `/help` and the resolver.
-pub(crate) fn unknown_in(lang: horon_agent_tool_types::Language, name: &str) -> String {
-    crate::i18n::ui(lang, crate::i18n::UiKey::HelpUnknownCommand).replace("{name}", name)
+pub(crate) fn unknown_in(lang: horon_agent_tool_types::Language, name: &str, entries: &[Entry]) -> String {
+    let mut text = crate::i18n::ui(lang, crate::i18n::UiKey::HelpUnknownCommand).replace("{name}", name);
+    let names = || entries.iter().map(|entry| entry.name.as_str());
+    let same_job = names().find(|own| Some(*own) == own_name(name));
+    if let Some(meant) = same_job.or_else(|| crate::fuzzy::closest(name, names())) {
+        text.push_str(&crate::i18n::help_catalog::did_you_mean(lang, meant));
+    }
+    text
 }
 
 /// `/help <command>`: one command's label, description and group, localized.
@@ -294,6 +320,32 @@ pub(crate) fn key_text_in(lang: horon_agent_tool_types::Language, bindings: &Bin
     lines.join("\n")
 }
 
+/// What `/keys <text>` shows: the keys whose name, action or description holds
+/// `text`, each with the name that `keybindings.toml` calls its action.
+pub(crate) fn find_keys_in(lang: horon_agent_tool_types::Language, bindings: &Bindings, text: &str) -> Option<String> {
+    let wanted = text.to_lowercase();
+    let rows: Vec<Row> = ACTIONS
+        .iter()
+        .zip(key_rows_in(lang, bindings))
+        .filter(|(spec, row)| {
+            [spec.id, &row.left, &row.right]
+                .iter()
+                .any(|column| column.to_lowercase().contains(&wanted))
+        })
+        .map(|(spec, row)| Row {
+            left: format!("{} = {}", spec.id, row.left),
+            right: row.right,
+        })
+        .collect();
+    if rows.is_empty() {
+        return None;
+    }
+    let width = column(&rows);
+    let header = crate::i18n::ui(lang, crate::i18n::UiKey::HelpKeysHeader);
+    let lines = rows.iter().map(|row| format!("\n{}", aligned(row, width)));
+    Some(format!("{header}:{}", lines.collect::<String>()))
+}
+
 /// Every command as one row, in the order the sections print them.
 pub fn command_rows(entries: &[Entry]) -> Vec<Row> {
     entries
@@ -371,7 +423,10 @@ fn aligned(row: &Row, width: usize) -> String {
 /// starts with a slash rather than a command.
 pub fn prefix(draft: &str) -> Option<&str> {
     let rest = draft.trim_start().strip_prefix('/')?;
-    if rest.starts_with('/') || rest.contains(char::is_whitespace) {
+    if rest.starts_with('/')
+        || rest.contains(char::is_whitespace)
+        || (rest.contains('/') && !rest.starts_with("skill:"))
+    {
         return None;
     }
     Some(rest)
@@ -648,10 +703,7 @@ fn label_spans(
     styles: [Style; 2],
     ellipsis: &'static str,
 ) -> Vec<Span<'static>> {
-    let chars: Vec<(char, usize)> = label
-        .chars()
-        .map(|character| (character, UnicodeWidthChar::width(character).unwrap_or(0)))
-        .collect();
+    let chars: Vec<(char, usize)> = crate::columns::columns(label).collect();
     let total: usize = chars.iter().map(|(_, cells)| cells).sum();
     let mut from = 0;
     let mut to = chars.len();
@@ -664,6 +716,10 @@ fn label_spans(
             while from > 0 && used + chars[from - 1].1 <= keep {
                 from -= 1;
                 used += chars[from].1;
+            }
+            // Nothing of a cluster that was cut stays.
+            while from < chars.len() && chars[from].1 == 0 {
+                from += 1;
             }
         } else {
             to = 0;

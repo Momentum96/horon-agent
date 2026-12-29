@@ -38,11 +38,17 @@ impl Agent {
             .map(|skill| {
                 serde_json::json!({
                     "name": skill.name, "description": skill.description, "category": skill.category,
-                    "source": skill.source, "install": skill.install, "installed": registry.contains(skill.name),
+                    "source": skill.display_source(), "install": skill.install, "installed": registry.contains(skill.name),
                 })
             })
             .collect();
-        serde_json::json!({"skills": skills, "endorsed": endorsed, "active_skill": self.active_skill})
+        serde_json::json!({
+            "skills": skills, "endorsed": endorsed, "active_skill": self.active_skill,
+            "unusable": crate::unusable_files::for_session(
+                crate::unusable_files::Kind::Skill,
+                self.working_dir().map(std::path::Path::new),
+            ),
+        })
     }
 
     pub(crate) fn runtime_agent_model_overrides(&self) -> serde_json::Value {
@@ -181,7 +187,7 @@ impl Agent {
         &self,
         messages: std::sync::Arc<[Message]>,
     ) -> Option<crate::memory::PendingMemory> {
-        if !self.memory_enabled {
+        if !self.memory_enabled() {
             return None;
         }
 

@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 mod filter;
-mod frontmatter;
+pub(crate) mod frontmatter;
 mod overlay_cache;
 mod sources;
 
@@ -64,7 +64,7 @@ impl Rule {
             }
         }
 
-        let content = std::fs::read_to_string(&self.path)?;
+        let content = crate::prompt::instruction_text::read_or_say(&self.path)?;
         let parsed_body: Arc<str> = Arc::from(frontmatter::body_of(&content));
         let mut guard = self.body.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some((cached_stamp, cached_body)) = guard.as_ref()
@@ -289,7 +289,7 @@ pub fn effective_for_session(working_dir: Option<&Path>, is_subagent: bool) -> V
 }
 
 /// Display labels of rule sources that currently hold rule files for `working_dir`.
-pub fn present_sources(working_dir: Option<&Path>) -> Vec<&'static str> {
+pub fn present_sources(working_dir: Option<&Path>) -> Vec<String> {
     let omp_user = crate::config::config().rules.omp_user;
     sources::resolve(working_dir, omp_user)
         .into_iter()
@@ -297,6 +297,6 @@ pub fn present_sources(working_dir: Option<&Path>) -> Vec<&'static str> {
             sources::EntryKind::Dir => !sources::rule_files(&source.path).is_empty(),
             sources::EntryKind::Sticky(_) => source.path.is_file(),
         })
-        .map(|source| source.label)
+        .map(|source| source.label.into_owned())
         .collect()
 }

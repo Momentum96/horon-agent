@@ -145,6 +145,26 @@ impl Timezone {
         lookup_iana(candidate)
     }
 
+    /// The zone a POSIX rule in `TZ` describes, such as `"KST-9"`: the plain
+    /// offset zone when the rule never changes, else a zone with an equivalent rule.
+    fn from_posix_rule(raw: &str) -> Option<Self> {
+        let rule = PosixTz::parse(raw)?;
+        match rule.fixed_offset() {
+            Some(0) => return Some(Self::UTC),
+            // `Etc/GMT` names count westwards, as the rule itself does.
+            Some(offset) if offset % 3600 == 0 => {
+                if let Some(zone) = lookup_iana(&format!("Etc/GMT{:+}", -offset / 3600)) {
+                    return Some(zone);
+                }
+            }
+            _ => {}
+        }
+        IANA_ZONES.iter().find_map(|&(name, rule_idx)| {
+            let posix_rule = POSIX_RULES[usize::from(rule_idx)];
+            (posix_rule == raw || PosixTz::parse(posix_rule) == Some(rule)).then_some(Self { name, posix_rule })
+        })
+    }
+
     /// Canonical IANA name (for example `"Asia/Seoul"`).
     pub const fn as_str(self) -> &'static str {
         self.name
@@ -338,7 +358,7 @@ fn cmp_ascii_case_insensitive(a: &str, b: &str) -> std::cmp::Ordering {
 /// Detect the effective host [`Timezone`] and raw OS/env tag.
 ///
 /// Precedence:
-/// 1. `TZ` environment variable (if set and parses to a known IANA timezone).
+/// 1. `TZ` environment variable (a known IANA timezone or a POSIX rule).
 /// 2. `os_native_tz()` (macOS CoreFoundation, Linux `/etc/localtime` /
 ///    `/etc/timezone` / `/etc/sysconfig/clock`, Windows `GetDynamicTimeZoneInformation`).
 /// 3. Fallback: `(Timezone::UTC, None)`.
@@ -349,7 +369,7 @@ pub fn detect_timezone_from_sources(
     if let Some(raw) = env("TZ") {
         let trimmed = raw.trim();
         if !trimmed.is_empty()
-            && let Some(tz) = Timezone::from_os_tag(trimmed)
+            && let Some(tz) = Timezone::from_os_tag(trimmed).or_else(|| Timezone::from_posix_rule(trimmed))
         {
             return (tz, Some(trimmed.to_string()));
         }

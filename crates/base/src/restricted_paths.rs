@@ -7,6 +7,7 @@
 //! enforce the exact same restriction set from one implementation.
 
 use crate::config::config;
+use horon_agent_core::names::composed;
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
@@ -15,7 +16,7 @@ use std::sync::{Arc, LazyLock, RwLock};
 
 static WARNED_RESTRICTED_PATTERN: AtomicBool = AtomicBool::new(false);
 
-type CompiledRestricted = Result<Arc<[glob::Pattern]>, usize>;
+type CompiledRestricted = Result<Arc<[crate::globs::Globs]>, usize>;
 
 struct RestrictedPatternCache {
     key: Vec<String>,
@@ -226,6 +227,62 @@ pub fn restricted_path_match(path: &Path, working_dir: Option<&Path>) -> Option<
     restricted_candidates_match(configured, &candidates)
 }
 
+/// Whether a walk left something out for `[tools] restricted_paths`.
+///
+/// An answer that only says "nothing" reads as nothing being there, so it says
+/// this too. The names stay out of it.
+pub struct Withheld {
+    active: bool,
+    hit: AtomicBool,
+}
+
+impl Default for Withheld {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Withheld {
+    /// Snapshot whether `[tools] restricted_paths` has any configured patterns.
+    pub fn new() -> Self {
+        Self {
+            active: !config().tools.restricted_paths.is_empty(),
+            hit: AtomicBool::new(false),
+        }
+    }
+
+    /// Whether `[tools] restricted_paths` is non-empty for this walk.
+    pub fn active(&self) -> bool {
+        self.active
+    }
+
+    /// Whether at least one path was withheld during this walk.
+    pub fn any(&self) -> bool {
+        self.hit.load(Ordering::Relaxed)
+    }
+
+    /// Whether `path` is one to leave out.
+    pub fn covers(&self, path: &Path, working_dir: Option<&Path>) -> bool {
+        if !self.active {
+            return false;
+        }
+        let covered = restricted_path_match(path, working_dir).is_some();
+        if covered {
+            self.hit.store(true, Ordering::Relaxed);
+        }
+        covered
+    }
+
+    /// The line that ends the answer, or nothing.
+    pub fn note(&self) -> &'static str {
+        if self.any() {
+            "\nFiles that match `restricted_paths` were left out; name one by its path to ask for it."
+        } else {
+            ""
+        }
+    }
+}
+
 /// Match `candidates` against `configured` restricted path patterns, returning
 /// the first pattern that matches (or the first unparseable pattern, failing
 /// closed so a typo never disables restrictions).
@@ -237,10 +294,13 @@ pub fn restricted_candidates_match(configured: &[String], candidates: &[String])
         Ok(patterns) => patterns,
         Err(index) => return Some(configured[index].clone()),
     };
-    patterns
-        .iter()
-        .enumerate()
-        .find_map(|(index, pattern)| matches_any(pattern, candidates).then(|| configured[index].clone()))
+    // A name reads the same whether the disk stores its letters whole or not.
+    let candidates: Vec<String> = candidates.iter().map(|path| composed(path).into_owned()).collect();
+    patterns.iter().enumerate().find_map(|(index, pattern)| {
+        pattern
+            .any(|one| matches_any(one, &candidates))
+            .then(|| configured[index].clone())
+    })
 }
 
 fn canonical_target(path: &Path) -> Option<PathBuf> {
@@ -305,10 +365,10 @@ fn compile_restricted(configured: &[String]) -> CompiledRestricted {
         return cached.compiled.clone();
     }
     let mut patterns = Vec::with_capacity(configured.len());
-    let mut compiled = Ok(Arc::<[glob::Pattern]>::from([]));
+    let mut compiled = Ok(Arc::<[crate::globs::Globs]>::from([]));
     let mut failed = false;
     for (index, pattern) in configured.iter().enumerate() {
-        match glob::Pattern::new(&with_home(pattern)) {
+        match crate::globs::Globs::new_with(pattern, |alt| composed(&with_home(alt)).into_owned()) {
             Ok(pattern) => patterns.push(pattern),
             Err(error) => {
                 if !WARNED_RESTRICTED_PATTERN.swap(true, Ordering::Relaxed) {
@@ -350,5 +410,52 @@ mod tests {
         );
         let other = home.join("ssh.md").to_string_lossy().into_owned();
         assert_eq!(restricted_candidates_match(&configured, &[other]), None);
+
+        let configured = ["**/*.{pem,key}".to_string()];
+        for path in ["/srv/tls/site.key", "/srv/site.pem"] {
+            assert!(restricted_candidates_match(&configured, &[path.to_string()]).is_some());
+        }
+        assert_eq!(
+            restricted_candidates_match(&configured, &["/srv/keys.md".to_string()]),
+            None
+        );
+
+        // `~/` inside brace alternatives must expand to `$HOME` on every arm.
+        let home_braces = ["{~/.ssh/**,~/.aws/**}".to_string()];
+        let ssh_key = home.join(".ssh").join("id_ed25519").to_string_lossy().into_owned();
+        let aws_creds = home.join(".aws").join("credentials").to_string_lossy().into_owned();
+        assert_eq!(
+            restricted_candidates_match(&home_braces, &[ssh_key]).as_deref(),
+            Some("{~/.ssh/**,~/.aws/**}")
+        );
+        assert_eq!(
+            restricted_candidates_match(&home_braces, &[aws_creds]).as_deref(),
+            Some("{~/.ssh/**,~/.aws/**}")
+        );
+
+        // Character classes with `{,}` stay valid (never fail closed), while >256 alternatives fail closed.
+        let class_pat = ["file[{,}]bar".to_string()];
+        assert!(restricted_candidates_match(&class_pat, &["/tmp/file,bar".to_string()]).is_some());
+        assert_eq!(
+            restricted_candidates_match(&class_pat, &["/tmp/unrelated.txt".to_string()]),
+            None
+        );
+        let too_many = ["{a,b}".repeat(9)];
+        assert_eq!(
+            restricted_candidates_match(&too_many, &["/tmp/anything.txt".to_string()]).as_deref(),
+            Some(too_many[0].as_str())
+        );
+
+        // The same name with its letters whole and in pieces.
+        let (whole, pieces) = (
+            "비밀.txt".to_string(),
+            "\u{1107}\u{1175}\u{1106}\u{1175}\u{11af}.txt".to_string(),
+        );
+        for (pattern, path) in [(&whole, &pieces), (&pieces, &whole)] {
+            assert_eq!(
+                restricted_candidates_match(std::slice::from_ref(pattern), std::slice::from_ref(path)).as_ref(),
+                Some(pattern)
+            );
+        }
     }
 }

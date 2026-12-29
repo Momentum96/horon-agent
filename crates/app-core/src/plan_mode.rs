@@ -14,6 +14,23 @@ use horon_agent_tool_types::Language;
 use crate::tool::ToolEffects;
 
 static UNATTENDED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+static RUN_SCOPED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+
+/// Mark `session_id` as a one-shot `--plan` run whose transitions stay in
+/// memory and must never create or overwrite an existing persisted plan record.
+pub fn mark_run_scoped(session_id: &str) {
+    RUN_SCOPED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(session_id.to_string());
+}
+
+pub(super) fn is_run_scoped(session_id: &str) -> bool {
+    RUN_SCOPED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(session_id)
+}
 
 /// The caller opted this session into approving the plan it submits, with no
 /// one answering the queued request. Plan mode, the read-only state and the
@@ -88,7 +105,7 @@ impl PlanState {
 }
 
 /// A plan the model submitted and the user has not answered yet.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SubmittedPlan {
     /// Permission request that carries the approval.
     pub request_id: String,
@@ -133,6 +150,8 @@ pub fn set_state(session_id: &str, state: PlanState) {
     } else {
         states.insert(session_id.to_string(), state);
     }
+    drop(states);
+    keep::update(session_id);
 }
 
 /// Forget everything recorded for `session_id`: the state, a plan awaiting an
@@ -154,14 +173,21 @@ pub fn clear_state(session_id: &str) {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .remove(session_id);
+    RUN_SCOPED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(session_id);
 }
 
 /// Record a submitted plan that is waiting for the user's answer.
 pub fn record_submission(session_id: &str, plan: SubmittedPlan) {
-    pending_plans()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(session_id.to_string(), plan);
+    let changed = {
+        let mut plans = pending_plans().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        plans.insert(session_id.to_string(), plan.clone()).as_ref() != Some(&plan)
+    };
+    if changed && state_for(session_id) == PlanState::PendingApproval {
+        keep::update(session_id);
+    }
 }
 
 /// Drop the pending plan without touching the state.
@@ -284,6 +310,15 @@ fn plan_usage(lang: Language) -> &'static str {
         Language::Zh => "用法: /plan [on|off|status|review|approve|reject [原因]]",
         Language::Es => "Uso: /plan [on|off|status|review|approve|reject [motivo]]",
     }
+}
+
+/// Whether `/plan <args>` mutates session plan state rather than only reading
+/// status or reviewing a pending plan.
+pub fn command_mutates_state(args: &[String]) -> bool {
+    matches!(
+        args.first().map(|arg| arg.trim().to_ascii_lowercase()).as_deref(),
+        Some("on" | "enable" | "enabled" | "off" | "disable" | "disabled" | "approve" | "reject")
+    )
 }
 
 /// `/plan` and its arguments, executed through the existing slash-command channel.
@@ -631,6 +666,10 @@ fn report(session_id: &str, enabled: bool, lang: Language) -> String {
     }
     report
 }
+
+mod keep;
+pub use keep::save;
+pub(crate) use keep::{inherit, restore};
 
 #[cfg(test)]
 #[path = "plan_mode_tests.rs"]

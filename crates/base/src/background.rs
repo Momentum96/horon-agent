@@ -18,6 +18,7 @@ use tokio::sync::{Mutex, RwLock, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Duration, Instant as TokioInstant, MissedTickBehavior};
 
+mod left_groups;
 mod lifecycle;
 mod model;
 
@@ -171,6 +172,9 @@ pub struct BackgroundTaskManager {
     /// Serializes progress status read-modify-write cycles so concurrent output
     /// readers cannot overwrite a newer high-water mark with a stale update.
     progress_updates: Arc<Mutex<()>>,
+    /// Process groups of finished commands whose helpers go on, such as a
+    /// server started with `&`. They end with the live tasks.
+    left_groups: left_groups::LeftGroups,
     /// Live stall watchdogs by task id. Each entry is a spawned monitor that
     /// fires a [`BusEvent::BackgroundTaskStalled`] after its task produces no
     /// output bytes and no progress events for the configured window.
@@ -212,6 +216,7 @@ impl BackgroundTaskManager {
         Self {
             tasks: Arc::new(RwLock::new(HashMap::new())),
             progress_updates: Arc::new(Mutex::new(())),
+            left_groups: left_groups::LeftGroups::default(),
             stall_watchdogs: Arc::new(RwLock::new(HashMap::new())),
             output_dir,
             retention,
@@ -286,37 +291,25 @@ impl BackgroundTaskManager {
         }
     }
 
-    /// Startup/reload sweep: mark orphaned non-detached `Running` status
-    /// files as `Failed` with a "server reloaded" note.
+    /// Startup/reload sweep: mark the `Running` tasks whose server is gone as
+    /// `Failed`, by the rules of [`Self::status_is_reconcilable_orphan`], then
+    /// keep an eye on the commands that outlived it.
     ///
-    /// Only owner-tagged files are considered, using the liveness rules of
-    /// [`Self::status_is_reconcilable_orphan`]. Files without owner metadata
-    /// (written by older builds, or by processes that legitimately still run
-    /// them) are left untouched: every process of this user shares the task
-    /// dir, so nothing else tells a phantom from a live task. Returns the count.
-    pub async fn reconcile_orphaned_tasks(&self) -> usize {
-        let mut reconciled = 0;
-        let Ok(mut entries) = fs::read_dir(&self.output_dir).await else {
-            return reconciled;
-        };
-        while let Ok(Some(entry)) = entries.next_entry().await {
-            let path = entry.path();
-            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-                continue;
+    /// Such a command is left alone while it runs. Without the watch, its
+    /// session would learn that it is over only when something asks about it.
+    pub async fn end_orphaned_tasks(&self) {
+        const LOOK_AGAIN: Duration = Duration::from_secs(5);
+        let mut outlived = self.list().await;
+        loop {
+            outlived.retain(Self::outlived_its_owner);
+            if outlived.is_empty() {
+                return;
             }
-            let Some(status) = self.read_status_file(&path).await else {
-                continue;
-            };
-            if !Self::status_is_reconcilable_orphan(&status) {
-                continue;
+            tokio::time::sleep(LOOK_AGAIN).await;
+            for task in &outlived {
+                self.status(&task.task_id).await;
             }
-            if self.tasks.read().await.contains_key(&status.task_id) {
-                continue;
-            }
-            self.finalize_orphaned_status_if_needed(status, &path).await;
-            reconciled += 1;
         }
-        reconciled
     }
 
     pub fn reserve_task_info(&self) -> Result<BackgroundTaskInfo> {
@@ -495,10 +488,9 @@ impl BackgroundTaskManager {
     /// Whether the process that owns this task is still alive.
     ///
     /// A persisted `Running` status outlives its task: a cancelled task and a
-    /// task whose process died both leave the file behind, and an in-process
-    /// task that recorded a child pid is deliberately skipped by the orphan
-    /// reconciler. The live map answers for this process; a process check
-    /// answers for another one.
+    /// task whose process died both leave the file behind, and a child that
+    /// outlives its owner keeps the orphan reconciler away. The live map answers
+    /// for this process; a process check answers for another one.
     pub fn task_owner_is_live(&self, task: &TaskStatusFile) -> bool {
         match task.owner_pid {
             Some(owner) if owner == std::process::id() => self.is_live_task(&task.task_id),
@@ -974,6 +966,7 @@ impl BackgroundTaskManager {
             // compiler, a test runner — would keep running orphaned, and the
             // shell never gets the chance to run a TERM trap.
             if let Some(pid) = prior_status.as_ref().and_then(|status| status.pid) {
+                self.unleave_group(pid);
                 let _ = tokio::task::spawn_blocking(move || {
                     horon_agent_platform::terminate_process_group(pid, graceful_timeout)
                 })
@@ -1043,6 +1036,7 @@ impl BackgroundTaskManager {
             let Some(pid) = status.pid else {
                 return Ok(false);
             };
+            self.unleave_group(pid);
 
             // Confirmed running and detached: this call is what ends it, so the
             // transition below is a cancellation.
@@ -1078,6 +1072,16 @@ impl BackgroundTaskManager {
         }
     }
 
+    /// Leave the process group `pid` running until [`Self::stop_live_tasks`].
+    pub fn leave_group(&self, pid: u32) {
+        self.left_groups.leave(pid);
+    }
+
+    /// Stop tracking a left process group once a task owns or cancels it.
+    pub fn unleave_group(&self, pid: u32) {
+        self.left_groups.remove(pid);
+    }
+
     /// Stop every live in-process task because this process goes away, `why`.
     ///
     /// Neither `exec` nor `exit` runs destructors, so without this the spawned
@@ -1090,19 +1094,22 @@ impl BackgroundTaskManager {
     ///
     /// Returns the number of tasks finalized.
     pub async fn stop_live_tasks(&self, why: &str) -> usize {
-        let tasks: Vec<RunningTask> = {
-            let mut map = self.tasks.write().await;
-            map.drain().map(|(_, task)| task).collect()
-        };
-        let mut groups = Vec::new();
+        let left = self.left_groups.take_live();
+        let tasks: Vec<RunningTask> = self.tasks.write().await.drain().map(|(_, task)| task).collect();
+        let end =
+            |pid| tokio::task::spawn_blocking(move || horon_agent_platform::terminate_process_group(pid, CANCEL_GRACE));
+        let mut seen = std::collections::HashSet::with_capacity(left.len() + tasks.len());
+        let mut groups: Vec<_> = left.into_iter().filter(|pid| seen.insert(*pid)).map(end).collect();
         for task in &tasks {
-            let status = self.read_status_file(&task.status_path).await;
-            let live = status.filter(|status| status.status == BackgroundTaskStatus::Running);
+            let live = self
+                .read_status_file(&task.status_path)
+                .await
+                .filter(|status| status.status == BackgroundTaskStatus::Running);
             task.handle.abort();
-            if let Some(pid) = live.and_then(|status| status.pid) {
-                groups.push(tokio::task::spawn_blocking(move || {
-                    horon_agent_platform::terminate_process_group(pid, CANCEL_GRACE)
-                }));
+            if let Some(pid) = live.and_then(|status| status.pid)
+                && seen.insert(pid)
+            {
+                groups.push(end(pid));
             }
         }
         futures::future::join_all(groups).await;

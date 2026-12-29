@@ -434,7 +434,10 @@ fn mcp_report_and_note_prefix_localize_without_changing_english() {
     use crate::i18n::{Language, format_mcp_report};
     use crate::sdk_bridge::{McpProbeReport, McpReport, McpServerRow};
 
-    let empty = McpReport::List(Vec::new());
+    let empty = McpReport::List {
+        servers: Vec::new(),
+        unusable: Vec::new(),
+    };
     assert_eq!(
         format_mcp_report(Language::En, &empty),
         "Trusted MCP servers\nNo servers in the trusted configuration."
@@ -444,18 +447,46 @@ fn mcp_report_and_note_prefix_localize_without_changing_english() {
         "신뢰된 MCP 서버\n신뢰된 설정에 등록된 서버가 없습니다."
     );
 
-    let populated = McpReport::List(vec![McpServerRow {
+    let row = |connection: Option<&str>| McpServerRow {
         name: "docs".to_string(),
         transport: "stdio".to_string(),
         enabled: true,
-    }]);
+        connection: connection.map(str::to_string),
+    };
+    let populated = McpReport::List {
+        servers: vec![row(None)],
+        unusable: vec![("/w/mcp.json".to_string(), "trailing comma".to_string())],
+    };
     assert_eq!(
         format_mcp_report(Language::En, &populated),
-        "Trusted MCP servers\ndocs · stdio · enabled"
+        "Trusted MCP servers\ndocs · stdio · enabled\nnot used: /w/mcp.json: trailing comma"
     );
     assert_eq!(
         format_mcp_report(Language::Ko, &populated),
-        "신뢰된 MCP 서버\ndocs · stdio · 활성"
+        "신뢰된 MCP 서버\ndocs · stdio · 활성\n쓰지 않음: /w/mcp.json: trailing comma"
+    );
+
+    let connections = McpReport::List {
+        servers: vec![
+            row(Some("connected")),
+            row(Some("connecting")),
+            row(Some("failed")),
+            McpServerRow {
+                name: "off".to_string(),
+                transport: "stdio".to_string(),
+                enabled: false,
+                connection: Some("connected".to_string()),
+            },
+        ],
+        unusable: Vec::new(),
+    };
+    assert_eq!(
+        format_mcp_report(Language::En, &connections),
+        "Trusted MCP servers\ndocs · stdio · connected\ndocs · stdio · connecting\ndocs · stdio · not connected; /mcp probe docs says why\noff · stdio · disabled"
+    );
+    assert_eq!(
+        format_mcp_report(Language::Ko, &connections),
+        "신뢰된 MCP 서버\ndocs · stdio · 연결됨\ndocs · stdio · 연결 중\ndocs · stdio · 연결 안 됨, 이유는 /mcp probe docs\noff · stdio · 비활성"
     );
 
     let probe = McpReport::Probe(Box::new(McpProbeReport {

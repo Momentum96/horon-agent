@@ -8,11 +8,10 @@ use crate::session::{Session, SessionStatus, StoredMessage};
 use anyhow::{Context, Result};
 use horon_agent_import_core::{
     ClaudeCodeContent, ClaudeCodeContentBlock, ClaudeCodeEntry, ClaudeCodeSessionInfo, SessionIndexEntry,
-    SessionsIndex, claude_code_session_info_from_index, claude_text_from_content, claude_title_candidate,
-    clean_optional_text, codex_title_candidate, collect_files_recursive, collect_recent_files_recursive,
-    extract_external_text_from_json, extract_opencode_part_text, extract_text_from_json_value,
-    ordered_claude_code_message_entries, parse_rfc3339_json, parse_rfc3339_string, resolve_claude_session_path,
-    truncate_title, truncate_title_text,
+    SessionsIndex, claude_code_session_info_from_index, claude_text_from_content, clean_optional_text,
+    collect_files_recursive, collect_recent_files_recursive, extract_external_text_from_json,
+    extract_opencode_part_text, extract_text_from_json_value, ordered_claude_code_message_entries, parse_rfc3339_json,
+    parse_rfc3339_string, resolve_claude_session_path, title_candidate, truncate_title, truncate_title_text,
 };
 pub use horon_agent_import_core::{
     cursor_cwd_from_transcript_path, cursor_session_id_from_path,
@@ -154,7 +153,7 @@ fn claude_code_session_info_from_file(
                     .then_some(entry.message.as_ref())
                     .flatten()
                     .and_then(|message| claude_text_from_content(&message.content))
-                    .and_then(|text| claude_title_candidate(&text))
+                    .and_then(|text| title_candidate(&text))
             })
         })
         .or_else(|| indexed.and_then(|entry| clean_optional_text(entry.summary.clone())))
@@ -759,7 +758,7 @@ fn import_claude_entries(ordered_entries: &[&ClaudeCodeEntry], session_id: &str,
                 .then_some(entry.message.as_ref())
                 .flatten()
                 .and_then(|message| claude_text_from_content(&message.content))
-                .and_then(|text| claude_title_candidate(&text))
+                .and_then(|text| title_candidate(&text))
         })
         .or_else(|| {
             // Try to get from index
@@ -907,54 +906,48 @@ pub fn import_codex_session_from_path(path: &Path, session_id_hint: Option<&str>
         if trimmed.is_empty() {
             continue;
         }
-        // Codex rollouts are dominated by reasoning, world-state, tool-output,
-        // and other records. Only message records carry a user/assistant
-        // role, so reject the rest before serde allocates their often-large JSON.
-        if !json_line_has_message_role(trimmed) {
+        // Codex rollouts are dominated by reasoning, world-state and other
+        // records. Reject them before serde allocates their often-large JSON.
+        if !json_line_has_message_role(trimmed) && !codex::may_hold_a_tool(trimmed) {
+            // The model stands in a short record of its own at each turn.
+            if model.is_none() && trimmed.contains("\"turn_context\"") {
+                model = serde_json::from_str::<serde_json::Value>(trimmed)
+                    .ok()
+                    .and_then(|value| Some(value["payload"]["model"].as_str()?.to_string()));
+            }
             continue;
         }
         let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
             continue;
         };
         let line_type = value.get("type").and_then(|v| v.as_str()).unwrap_or_default();
-        let (role, content_value, timestamp_value, model_value) = if line_type == "message" {
-            let Some(role) = value.get("role").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            (
-                role,
-                value.get("content").unwrap_or(&serde_json::Value::Null),
-                value.get("timestamp"),
-                value.get("model"),
-            )
-        } else if line_type == "response_item" {
-            let Some(payload) = value.get("payload") else {
-                continue;
-            };
-            if payload.get("type").and_then(|v| v.as_str()) != Some("message") {
-                continue;
-            }
-            let Some(role) = payload.get("role").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            (
-                role,
-                payload.get("content").unwrap_or(&serde_json::Value::Null),
-                value.get("timestamp").or_else(|| payload.get("timestamp")),
-                payload.get("model"),
-            )
+        let item = if line_type == "response_item" {
+            &value["payload"]
         } else {
-            continue;
+            &value
         };
-
-        let role = match role {
-            "user" => Role::User,
-            "assistant" => Role::Assistant,
+        if let Some((role, block)) = codex::tool_block(item) {
+            session.append_stored_message(StoredMessage {
+                id: crate::id::new_id("msg"),
+                role,
+                content: vec![block],
+                timestamp: parse_rfc3339_json(value.get("timestamp")),
+                ..StoredMessage::default()
+            });
+            continue;
+        }
+        if item["type"].as_str() != Some("message") {
+            continue;
+        }
+        let role = match item["role"].as_str() {
+            Some("user") => Role::User,
+            Some("assistant") => Role::Assistant,
             _ => continue,
         };
+        let content_value = &item["content"];
         let text = extract_text_from_json_value(content_value);
         if title.is_none() && role == Role::User {
-            title = codex_title_candidate(&text);
+            title = title_candidate(&text);
         }
         if working_dir.is_none() {
             let cwd_text = extract_text_from_json_value(content_value);
@@ -966,9 +959,9 @@ pub fn import_codex_session_from_path(path: &Path, session_id_hint: Option<&str>
             }
         }
         if model.is_none() {
-            model = model_value.and_then(|v| v.as_str()).map(|s| s.to_string());
+            model = item["model"].as_str().map(|s| s.to_string());
         }
-        let timestamp = parse_rfc3339_json(timestamp_value);
+        let timestamp = parse_rfc3339_json(value.get("timestamp").or_else(|| item.get("timestamp")));
         if timestamp.is_some() {
             updated_at = timestamp;
         }
@@ -1242,6 +1235,7 @@ pub fn import_cursor_session_from_path(session_path: &Path, session_id_hint: Opt
     finalize_imported_session(session, created_at, Some(created_at))
 }
 
+mod codex;
 mod refresh;
 mod takeover;
 pub use takeover::take_over_live_claude_session;

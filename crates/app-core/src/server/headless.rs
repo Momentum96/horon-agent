@@ -5,6 +5,7 @@ use crate::server::{
     SessionInterruptQueues, SwarmMember, VersionedPlan, broadcast_swarm_status, register_background_tool_signal,
     register_session_interrupt_queue, swarm_id_for_session,
 };
+use crate::session_scope::RoleTools;
 use crate::tool::Registry;
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
@@ -43,6 +44,8 @@ pub(super) struct SpawnExtras {
     pub output_schema: Option<serde_json::Value>,
     /// Tool allow list for the child; `None` keeps the configured profile.
     pub allowed_tools: Option<Vec<String>>,
+    /// Tools the definition takes away from the child.
+    pub disallowed_tools: Vec<String>,
     /// Session whose transcript a consult child forks; it reads only.
     pub source_session: Option<String>,
     /// Background for the child's system prompt; see `spawn_context`.
@@ -116,9 +119,9 @@ pub(super) async fn create_headless_session(
     // JSON Schema the child's `yield` tool validates its result against. The
     // spawn path has already rejected an uncompilable schema.
     output_schema: Option<serde_json::Value>,
-    // Tool allow list resolved from a named agent definition. `None` keeps the
+    // What a named agent definition leaves the child. The default keeps the
     // configured profile, which is what a spawn without `agent` wants.
-    narrowed_tools: Option<HashSet<String>>,
+    mut role_tools: RoleTools,
     // Session a consult child forks its transcript from; the fork is refused
     // unless that session is in the caller's spawn tree.
     source_session: Option<String>,
@@ -167,33 +170,26 @@ pub(super) async fn create_headless_session(
     // shell, or reach the network. Narrow its tools here, where every spawn
     // path converges, so a wire client naming a source session directly cannot
     // widen them.
-    let narrowed_tools = if consult_source.is_some() {
-        Some(
-            crate::session_scope::CONSULT_TOOLS
-                .iter()
-                .map(|tool| (*tool).to_string())
-                .collect(),
-        )
-    } else {
-        narrowed_tools.map(|mut tools| {
-            let tool_cfg = &crate::config::config().tools;
-            let irc_disabled = tool_cfg
-                .disabled
-                .iter()
-                .any(|entry| entry.eq_ignore_ascii_case(crate::config::IRC_TOOL));
-            if tool_cfg.irc && !irc_disabled {
-                tools.insert(crate::config::IRC_TOOL.to_string());
-            }
-            tools
-        })
-    };
+    if consult_source.is_some() {
+        let tools = crate::session_scope::CONSULT_TOOLS.iter();
+        role_tools.allowed = Some(tools.map(|tool| (*tool).to_string()).collect());
+    } else if let Some(tools) = role_tools.allowed.as_mut() {
+        let tool_cfg = &crate::config::config().tools;
+        let irc_disabled = tool_cfg
+            .disabled
+            .iter()
+            .any(|entry| entry.eq_ignore_ascii_case(crate::config::IRC_TOOL));
+        if tool_cfg.irc && !irc_disabled {
+            tools.insert(crate::config::IRC_TOOL.to_string());
+        }
+    }
     let working_dir_string = working_dir.as_ref().map(|dir| dir.to_string_lossy().into_owned());
     let mut new_agent = Agent::new_with_parent_and_initial_working_dir(
         Arc::clone(&provider),
         registry,
         working_dir_string.as_deref(),
         report_back_to_session_id.clone(),
-        narrowed_tools,
+        role_tools,
     );
     // A worker follows its coordinator's preset; a session without one keeps the
     // default its constructor applied.
@@ -206,7 +202,9 @@ pub(super) async fn create_headless_session(
         // with: a later agent built for this session must narrow itself too.
         new_agent.mark_consult();
     }
-    new_agent.set_memory_enabled(memory_enabled);
+    if consult_source.as_ref().is_none_or(|source| !source.memory_off) {
+        new_agent.set_memory_enabled(memory_enabled);
+    }
     // Inline swarm mode renders a live gallery of worker viewports in the
     // coordinator TUI; enable the per-agent output tap so this worker streams a
     // throttled output tail onto the bus.
@@ -335,6 +333,17 @@ pub(super) async fn create_headless_session(
         }
     }
 
+    let friendly_name = crate::id::extract_session_name(&client_session_id)
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| client_session_id[..8.min(client_session_id.len())].to_string());
+    if let Some(parent) = report_back_to_session_id.as_deref() {
+        new_agent.set_child_feed(crate::tool::acp_session::child_feed::ChildFeed::for_worker(
+            &client_session_id,
+            parent,
+            &friendly_name,
+        ));
+    }
+
     let agent = Arc::new(Mutex::new(new_agent));
     {
         let mut sessions_guard = sessions.write().await;
@@ -386,9 +395,6 @@ pub(super) async fn create_headless_session(
     } else {
         None
     };
-    let friendly_name = crate::id::extract_session_name(&client_session_id)
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| client_session_id[..8.min(client_session_id.len())].to_string());
 
     {
         let now = Instant::now();

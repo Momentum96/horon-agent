@@ -27,7 +27,31 @@ mod worktree;
 const BUNDLE_KIND: &str = "horon-agent-session-bundle";
 const BUNDLE_VERSION: u32 = 1;
 
+/// Why a command cannot change a session that something else is writing.
+pub(crate) const OPEN_ELSEWHERE: &str =
+    "the session is open in horon-tui or another Horon process; leave it there and try again";
+
+pub(crate) fn is_open_elsewhere(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<store::StoreError>().is_some_and(|cause| {
+            cause.code == store::StoreErrorCode::Busy && cause.message.starts_with("session writer")
+        })
+    })
+}
+
+pub(crate) fn rewrite_open_elsewhere(error: anyhow::Error) -> anyhow::Error {
+    if is_open_elsewhere(&error) {
+        anyhow::anyhow!(OPEN_ELSEWHERE)
+    } else {
+        error
+    }
+}
+
 pub(crate) fn run_session_command(command: SessionCommand) -> Result<()> {
+    run(command).map_err(rewrite_open_elsewhere)
+}
+
+fn run(command: SessionCommand) -> Result<()> {
     match command {
         SessionCommand::Rename {
             session,
@@ -39,9 +63,12 @@ pub(crate) fn run_session_command(command: SessionCommand) -> Result<()> {
         SessionCommand::Move(args) => {
             super::commands::run_session_move_command(&args.session, &args.to, args.apply, args.json)
         }
-        SessionCommand::Inspect { session, json } => branches::inspect(&home()?, &session, json),
-        SessionCommand::Recovery { session, json } => recovery::run(&home()?, &session, json),
-        SessionCommand::Doctor { session, json } => doctor(&home()?, session.as_deref(), json),
+        SessionCommand::Inspect { session, json } => branches::inspect(&home()?, &one_readonly(&session)?, json),
+        SessionCommand::Recovery { session, json } => recovery::run(&home()?, &one_readonly(&session)?, json),
+        SessionCommand::Doctor { session, json } => {
+            let session = session.as_deref().map(one_readonly).transpose()?;
+            doctor(&home()?, session.as_deref(), json)
+        }
         SessionCommand::Migrate {
             session,
             all,
@@ -77,7 +104,7 @@ pub(crate) fn run_session_command(command: SessionCommand) -> Result<()> {
             let output = options.output.as_deref().map(resolve_path).transpose()?;
             anonymize::run(
                 &store_paths(&home()?),
-                &parse_id(&options.session)?,
+                &parse_id(&one_readonly(&options.session)?)?,
                 output.as_deref(),
                 &anonymize::Options {
                     with_children: options.with_children,
@@ -88,7 +115,7 @@ pub(crate) fn run_session_command(command: SessionCommand) -> Result<()> {
                 options.json,
             )
         }
-        SessionCommand::Export { session, output, json } => export(&home()?, &session, &output, json),
+        SessionCommand::Export { session, output, json } => export(&home()?, &one_readonly(&session)?, &output, json),
         SessionCommand::Import { input, json } => import(&home()?, &input, json),
         SessionCommand::ImportTranscript(options) => {
             transcript::run(&options.file, options.format.as_deref(), options.apply, options.json)
@@ -98,15 +125,27 @@ pub(crate) fn run_session_command(command: SessionCommand) -> Result<()> {
             output,
             head,
             json,
-        } => export_legacy(&home()?, &session, &output, head.as_deref(), json),
-        SessionCommand::Select { session, head, json } => branches::select(&home()?, &session, &head, json),
-        SessionCommand::RecoverTo { session, output, json } => recover_to(&home()?, &session, &output, json),
-        SessionCommand::Archive { session, json } => archive(&home()?, &session, true, json),
-        SessionCommand::Restore { session, json } => archive(&home()?, &session, false, json),
+        } => export_legacy(&home()?, &one_readonly(&session)?, &output, head.as_deref(), json),
+        SessionCommand::Select { session, head, json } => branches::select(&home()?, &one(&session)?, &head, json),
+        SessionCommand::RecoverTo { session, output, json } => {
+            recover_to(&home()?, &one_readonly(&session)?, &output, json)
+        }
+        SessionCommand::Archive { session, json } => archive(&home()?, &one(&session)?, true, json),
+        SessionCommand::Restore { session, json } => archive(&home()?, &one(&session)?, false, json),
         // `delete` is async and talks to the daemon, so dispatch.rs intercepts it
         // before this match. Reaching here would mean the interception regressed.
         SessionCommand::Delete { .. } => unreachable!("session delete is dispatched before run_session_command"),
     }
+}
+
+/// The session with this ID, memorable name or whole title.
+fn one(session: &str) -> Result<String> {
+    session::require_one_session(session.trim())
+}
+
+/// Read-only counterpart of [`one`] for inspection, diagnostic, and salvage commands.
+fn one_readonly(session: &str) -> Result<String> {
+    session::require_one_session_readonly(session.trim())
 }
 
 fn home() -> Result<PathBuf> {
@@ -257,12 +296,8 @@ pub(crate) fn list_sessions_for_resume() -> Result<()> {
     }
     let tz = crate::config::config().effective_timezone();
     for row in rows {
-        let title = row
-            .title
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .unwrap_or("(untitled)");
+        let first_words = row.title.as_deref().map(str::trim).filter(|value| !value.is_empty());
+        let title = row.given_title().or(first_words).unwrap_or("(untitled)");
         let dir = row.working_dir.as_deref().unwrap_or("-");
         let updated = tz.format_wall_clock(row.updated_at);
         println!("{}\t{}\t{}\t{}", row.session_id.as_str(), title, dir, updated);
@@ -509,7 +544,7 @@ fn migrate(home: &Path, options: MigrateOptions, json_output: bool) -> Result<()
             Ok(report) => reports.push(report),
             Err(error) => failures.push(json!({
                 "session_id": id.as_str(),
-                "error": error.to_string(),
+                "error": rewrite_open_elsewhere(error).to_string(),
             })),
         }
     }
@@ -631,7 +666,7 @@ fn export(home: &Path, session: &str, output: &str, json_output: bool) -> Result
     };
     if layout != store::reader::SourceLayout::Canonical {
         bail!(
-            "session {} still uses the legacy layout; run `sessions migrate --apply` first",
+            "session {0} still uses the legacy layout; run `horon session migrate {0} --apply` first",
             id.as_str()
         );
     }
@@ -1042,7 +1077,9 @@ fn recover_to(home: &Path, session: &str, output: &str, json_output: bool) -> Re
             source_root.display()
         );
     }
-    let report = store::recover_to(&paths, &id, &store::SessionPaths::new(&destination))?;
+    let original = paths.session_dir(&id)?;
+    let report = store::recover_to(&paths, &id, &store::SessionPaths::new(&destination))
+        .with_context(|| format!("nothing of session {} was recovered", id.as_str()))?;
     let output = json!({
         "session_id": id.as_str(),
         "output": destination.display().to_string(),
@@ -1063,6 +1100,14 @@ fn recover_to(home: &Path, session: &str, output: &str, json_output: bool) -> Re
             id.as_str(),
             destination.display()
         );
+        if let Some(damage) = &report.damage {
+            println!("left out: everything from the damage on ({})", damage.message);
+            println!(
+                "to go on with the recovered copy: run `horon server stop`, move {} somewhere else, and move {} to its place",
+                original.display(),
+                destination.join(id.as_str()).display()
+            );
+        }
     }
     Ok(())
 }
@@ -1075,7 +1120,7 @@ fn archive(home: &Path, session: &str, archived: bool, json_output: bool) -> Res
     };
     if layout != store::reader::SourceLayout::Canonical {
         bail!(
-            "session {} still uses the legacy layout; run `sessions migrate --apply` first",
+            "session {0} still uses the legacy layout; run `horon session migrate {0} --apply` first",
             id.as_str()
         );
     }

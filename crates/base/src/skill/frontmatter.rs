@@ -29,6 +29,29 @@ pub(crate) struct SkillFrontmatter {
     pub(crate) description: String,
     #[serde(rename = "allowed-tools")]
     pub(crate) allowed_tools: Option<AllowedTools>,
+    #[serde(
+        rename = "disable-model-invocation",
+        alias = "disable_model_invocation",
+        alias = "disableModelInvocation",
+        default
+    )]
+    disable_model_invocation: serde_yaml::Value,
+}
+
+impl SkillFrontmatter {
+    /// Whether the author keeps the skill for the user to start.
+    pub(crate) fn user_only(&self) -> bool {
+        match &self.disable_model_invocation {
+            serde_yaml::Value::Bool(set) => *set,
+            serde_yaml::Value::String(text) => {
+                let trimmed = text.trim();
+                ["true", "yes", "on"]
+                    .iter()
+                    .any(|yes| trimmed.eq_ignore_ascii_case(yes))
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -83,9 +106,13 @@ pub(crate) struct ParsedFrontmatter {
     pub(crate) body: String,
 }
 
+/// The closing delimiter with the line break before it: three dashes inside a
+/// description do not end the frontmatter.
+const CLOSING: &str = "\n---";
+
 /// Parse YAML frontmatter from markdown.
 pub(crate) fn parse_text(content: &str) -> Result<ParsedFrontmatter> {
-    let content = content.trim();
+    let content = content.trim_start_matches(BYTE_ORDER_MARK).trim();
 
     if !content.starts_with("---") {
         anyhow::bail!("Missing YAML frontmatter");
@@ -93,13 +120,13 @@ pub(crate) fn parse_text(content: &str) -> Result<ParsedFrontmatter> {
 
     let rest = &content[3..];
     let end = rest
-        .find("---")
+        .find(CLOSING)
         .ok_or_else(|| anyhow::anyhow!("Unclosed frontmatter"))?;
 
     let yaml = &rest[..end];
-    let body = rest[end + 3..].trim().to_string();
+    let body = rest[end + CLOSING.len()..].trim().to_string();
 
-    let frontmatter: SkillFrontmatter = serde_yaml::from_str(yaml)?;
+    let frontmatter: SkillFrontmatter = crate::markdown_header::read(yaml)?;
 
     Ok(ParsedFrontmatter { frontmatter, body })
 }
@@ -191,11 +218,17 @@ fn frontmatter_prefix(buf: &[u8]) -> Option<&[u8]> {
         return None;
     }
     let rest = start + 3;
-    let closing = buf[rest..].windows(3).position(|window| window == b"---")?;
-    Some(&buf[start..rest + closing + 3])
+    let closing = buf[rest..]
+        .windows(CLOSING.len())
+        .position(|window| window == CLOSING.as_bytes())?;
+    Some(&buf[start..rest + closing + CLOSING.len()])
 }
 
-/// Byte offset of the first non-whitespace character.
+/// What some editors on Windows put in front of a file.
+const BYTE_ORDER_MARK: char = '\u{feff}';
+
+/// Byte offset of the first character that is neither whitespace nor a byte
+/// order mark.
 ///
 /// This matches the `str::trim()` that [`parse_text`] applies, so a file whose
 /// frontmatter only starts after a non-ASCII space (a no-break space, say) is
@@ -216,10 +249,102 @@ fn skip_leading_whitespace(buf: &[u8]) -> Option<usize> {
             });
             decoded?
         };
-        if !ch.is_whitespace() {
+        if !ch.is_whitespace() && ch != BYTE_ORDER_MARK {
             return Some(start);
         }
         start += width;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dashes_in_a_description_and_a_byte_order_mark_leave_the_skill_whole() {
+        for (mark, eol) in [("", "\n"), ("\u{feff}", "\r\n")] {
+            let file = [
+                "---",
+                "name: split",
+                "description: Cuts --- and keeps",
+                "---",
+                "Do it.",
+                "---",
+                "More.",
+            ];
+            let file = format!("{mark}{}", file.join(eol));
+            let found = scan(file.as_bytes()).unwrap().expect("closed frontmatter");
+            assert_eq!(found.description, "Cuts --- and keeps");
+            let parsed = parse_text(&file).unwrap();
+            assert_eq!(parsed.frontmatter.description, "Cuts --- and keeps");
+            assert!(
+                parsed.body.starts_with("Do it.") && parsed.body.ends_with("More."),
+                "{}",
+                parsed.body
+            );
+        }
+    }
+
+    #[test]
+    fn a_skill_kept_for_the_user_says_so_in_any_spelling() {
+        let user_only = |line: &str| {
+            let text = format!("---\nname: a\ndescription: Deploy: staging & prod\n{line}\n---\nbody");
+            super::parse_text(&text).unwrap().frontmatter.user_only()
+        };
+        assert!(user_only("disable-model-invocation: true"));
+        assert!(user_only("disable-model-invocation: \" true \""));
+        assert!(user_only("disable-model-invocation: \"yes\""));
+        assert!(user_only("disable-model-invocation: on"));
+        assert!(user_only("disable_model_invocation: true"));
+        assert!(user_only("disableModelInvocation: true"));
+        assert!(!user_only("disable-model-invocation: false"));
+        assert!(!user_only("disable-model-invocation: [1, 2]"));
+        assert!(!user_only("disable-model-invocation: 42"));
+        assert!(!user_only("license: MIT"));
+    }
+
+    #[test]
+    fn project_overlay_offered_hides_user_only_while_list_and_get_keep_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let public_dir = root.join(".claude/skills/public-skill");
+        let hidden_dir = root.join(".claude/skills/deploy-prod");
+        std::fs::create_dir_all(&public_dir).unwrap();
+        std::fs::create_dir_all(&hidden_dir).unwrap();
+        std::fs::write(
+            public_dir.join("SKILL.md"),
+            "---\nname: public-skill\ndescription: General helper\n---\nHelp.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            hidden_dir.join("SKILL.md"),
+            "---\nname: deploy-prod\ndescription: Deploy: production release\ndisable-model-invocation: true\n---\nShip it.\n",
+        )
+        .unwrap();
+
+        let registry = crate::skill::SkillRegistry::load_project_overlay(Some(root)).unwrap();
+        assert!(registry.get("public-skill").is_some_and(|skill| !skill.user_only));
+        assert!(registry.get("deploy-prod").is_some_and(|skill| skill.user_only));
+        assert_eq!(registry.list().len(), 2);
+
+        let offered: Vec<&str> = registry
+            .offered()
+            .into_iter()
+            .map(|skill| skill.name.as_str())
+            .collect();
+        assert_eq!(offered, vec!["public-skill"]);
+
+        let infos: Vec<crate::prompt::SkillInfo> = registry
+            .offered()
+            .into_iter()
+            .map(|skill| crate::prompt::SkillInfo {
+                name: skill.name.clone(),
+                description: skill.description.clone(),
+            })
+            .collect();
+        let section = crate::prompt::build_available_skills_section(&infos).unwrap();
+        assert!(section.contains("public-skill"), "{section}");
+        assert!(!section.contains("deploy-prod"), "{section}");
+    }
 }

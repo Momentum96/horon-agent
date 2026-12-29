@@ -13,6 +13,7 @@ use super::turn_execution::resume_probe;
 use crate::logging;
 use crate::message::ToolCall;
 use crate::session::Session;
+use crate::tool::bash::shell_dir;
 use anyhow::Result;
 use horon_agent_session_store::{StoreError, StoreErrorCode};
 use std::collections::HashSet;
@@ -105,7 +106,7 @@ impl Agent {
     /// not land. The barrier stays closed on failure, because work on a
     /// non-durable restore is what this forbids.
     pub(crate) fn finish_resume_persistence(&mut self) -> Result<()> {
-        self.commit_resume(Session::save)
+        self.save_in_its_folder(|agent| agent.commit_resume(Session::save))
     }
 
     /// [`Self::finish_resume_persistence`] through `save`.
@@ -156,10 +157,47 @@ impl Agent {
     /// that commit: it writes the whole session, including the mutation that
     /// asked for it, and fires `session_start` once.
     pub(crate) fn save_session(&mut self) -> Result<()> {
-        if self.pending_resume.is_some() {
-            return self.finish_resume_persistence();
+        self.save_in_its_folder(|agent| {
+            if agent.pending_resume.is_some() {
+                return agent.finish_resume_persistence();
+            }
+            agent.session.save()
+        })
+    }
+
+    /// Adopt linear metadata-only edits written by another process (`horon
+    /// session move` or `rename`) before an attach, turn start, or save runs, so
+    /// pre-turn hooks, MCP tools, and memory contexts see the new folder right away.
+    pub(crate) fn sync_outside_metadata(&mut self) {
+        let folder = self.session.working_dir.clone();
+        match self.session.sync_outside_metadata() {
+            Ok(true) if self.session.working_dir != folder => {
+                self.working_dir_changed();
+            }
+            Ok(_) => {}
+            Err(error) => {
+                logging::warn(&format!(
+                    "Could not check outside metadata edits for {}: {error:#}",
+                    self.session.id
+                ));
+            }
         }
-        self.session.save()
+    }
+
+    /// Run `save`, then go on in the folder the session has: `horon session
+    /// move` may have given it another one since it was read.
+    fn save_in_its_folder(&mut self, save: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+        self.sync_outside_metadata();
+        shell_dir::store(&mut self.session);
+        let folder = self.session.working_dir.clone();
+        let saved = save(self);
+        if self.session.working_dir != folder && self.working_dir_changed() && saved.is_ok() {
+            // A concurrent move landed between `sync_outside_metadata` and
+            // `save` on a 0-message session and rewrote `messages[0]`: flush it
+            // now so the session is not left dirty for `release_idle_writer`.
+            return self.session.save();
+        }
+        saved
     }
 
     /// Save what the next model request is built from, without waiting for the
@@ -171,13 +209,15 @@ impl Agent {
     /// changes anything runs after [`Self::save_before_calls`], and the turn ends
     /// with [`Self::confirm_conversation`].
     pub(crate) fn save_session_ahead(&mut self) -> Result<()> {
-        if self.pending_resume.is_some() {
-            // A `session_start` hook acts outside the session on the strength of
-            // this commit, so with one configured the disk confirms it first.
-            let confirmed = crate::hooks::hook_configured("session_start");
-            return self.commit_resume(if confirmed { Session::save } else { Session::save_ahead });
-        }
-        self.session.save_ahead()
+        self.save_in_its_folder(|agent| {
+            if agent.pending_resume.is_some() {
+                // A `session_start` hook acts outside the session on the strength of
+                // this commit, so with one configured the disk confirms it first.
+                let confirmed = crate::hooks::hook_configured("session_start");
+                return agent.commit_resume(if confirmed { Session::save } else { Session::save_ahead });
+            }
+            agent.session.save_ahead()
+        })
     }
 
     /// Save an answer that asks for `calls`, before any of them runs.

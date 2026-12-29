@@ -2,12 +2,14 @@
 //! them.
 
 use crate::args::GrepArgs;
+use crate::names;
 use crate::structure::{StructureItem, extract_file_structure};
 use crate::workspace::{FileEntry, SearchScope, map_files, read_text_file};
 use anyhow::{Result, anyhow};
 use memchr::memmem::Finder;
 use regex::{Regex, RegexBuilder};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const OTHER_SYMBOLS_LIMIT: usize = 4;
 const DENSE_MATCH_LIMITED_GROUPING_THRESHOLD: usize = 12;
@@ -25,6 +27,10 @@ pub struct GrepResult {
     pub files: Vec<FileMatches>,
     pub total_files: usize,
     pub total_matches: usize,
+    /// How many text files the search read.
+    pub searched_files: usize,
+    /// How many files matched the path scope but were skipped as binary/unreadable.
+    pub skipped_binary: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,7 +102,16 @@ fn run_grep_inner(
         no_ignore: args.no_ignore,
         allow_path,
     };
-    let mut files = map_files(&scope, |file| search_file(file, &matcher, args.paths_only))?;
+    let searched = AtomicUsize::new(0);
+    let skipped_binary = AtomicUsize::new(0);
+    let mut files = map_files(&scope, |file| {
+        let Some(text) = read_text_file(&file.path) else {
+            skipped_binary.fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        searched.fetch_add(1, Ordering::Relaxed);
+        search_file(file, &text, &matcher, args.paths_only)
+    })?;
     // No two files share a display path, so this order is total.
     files.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(GrepResult {
@@ -105,13 +120,14 @@ fn run_grep_inner(
         root: root.display().to_string(),
         total_files: files.len(),
         total_matches: files.iter().map(|file| file.matches.len()).sum(),
+        searched_files: searched.into_inner(),
+        skipped_binary: skipped_binary.into_inner(),
         files,
     })
 }
 
-fn search_file(entry: &FileEntry, matcher: &Matcher, path_only: bool) -> Option<FileMatches> {
-    let text = read_text_file(&entry.path)?;
-    if !matcher.may_match(&text) {
+fn search_file(entry: &FileEntry, text: &str, matcher: &Matcher, path_only: bool) -> Option<FileMatches> {
+    if !matcher.may_match(text) {
         return None;
     }
     let mut found = text.lines().enumerate().filter(|(_, line)| matcher.is_match(line));
@@ -148,7 +164,7 @@ fn search_file(entry: &FileEntry, matcher: &Matcher, path_only: bool) -> Option<
         ));
     }
 
-    let structure = extract_file_structure(&entry.path, &entry.relative_path, &text);
+    let structure = extract_file_structure(&entry.path, &entry.relative_path, text);
     let grouping = group_matches(&structure.items, &matches);
     Some(FileMatches {
         path: entry.display_path(),
@@ -212,17 +228,35 @@ enum Matcher {
 
 impl Matcher {
     fn new(query: &str, regex: bool) -> Result<Self> {
-        if !regex {
+        let spellings = names::spellings(query);
+        if !regex && spellings.len() == 1 {
             return Ok(Self::Literal {
                 text: query.to_string(),
                 finder: Box::new(Finder::new(query).into_owned()),
             });
         }
-        let line = Regex::new(query).map_err(|err| {
+        let mut line = Regex::new(&if regex { query.to_string() } else { regex::escape(query) }).map_err(|err| {
             anyhow!(
                 "invalid regex: {err}\n\nhint: omit regex=true (or escape special characters) to search for this text literally"
             )
         })?;
+        // A range such as `[가-힣]` has no meaning for letters in pieces.
+        if spellings.len() > 1 && !(regex && query.contains('[')) {
+            let either = spellings
+                .iter()
+                .map(|text| {
+                    if regex {
+                        format!("(?:{text})")
+                    } else {
+                        regex::escape(text)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("|");
+            line = Regex::new(&either)?;
+        }
+        let query = line.as_str().to_string();
+        let query = query.as_str();
         let text = match RegexBuilder::new(query).multi_line(true).crlf(true).build() {
             Ok(text) if holds_for_text(query) => Some(text),
             _ => None,

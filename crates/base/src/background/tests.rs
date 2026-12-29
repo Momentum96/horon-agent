@@ -73,6 +73,57 @@ async fn ending_the_process_ends_a_task_with_its_children_and_records_why() -> R
     Ok(())
 }
 
+#[tokio::test]
+async fn ending_the_process_ends_what_a_finished_command_left_running() -> Result<()> {
+    if !horon_agent_platform::process::process_groups_supported() {
+        return Ok(());
+    }
+    let tmp = tempdir()?;
+    let manager = BackgroundTaskManager::with_output_dir(tmp.path().to_path_buf());
+    let mut command = std::process::Command::new("sh");
+    command.args(["-c", "sleep 60 &"]);
+    horon_agent_platform::process::isolate_process_group(&mut command);
+    let started = std::time::Instant::now();
+    let mut child = command.stdout(std::process::Stdio::piped()).spawn()?;
+    let output = child.stdout.take().ok_or_else(|| anyhow!("no output"))?;
+    assert!(child.wait()?.success());
+    manager.leave_group(child.id());
+
+    manager.stop_live_tasks("the run ended").await;
+
+    // The pipe ends only once `sleep` is gone.
+    assert_eq!(std::io::read_to_string(output)?, "");
+    assert!(started.elapsed() < Duration::from_secs(30));
+
+    // Invalid PGIDs (0, 1, overflow) must be refused at the platform boundary
+    // and never signalled on shutdown.
+    for invalid in [0, 1, u32::MAX] {
+        let err =
+            horon_agent_platform::signal_detached_process_group(invalid, 0).expect_err("invalid PGID must be refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        manager.leave_group(invalid);
+    }
+    assert_eq!(manager.stop_live_tasks("noop").await, 0);
+
+    // Once a left group is transferred via `unleave_group`, `stop_live_tasks`
+    // must no longer terminate it as an untracked left group.
+    let mut handed = std::process::Command::new("sh");
+    handed.args(["-c", "sleep 60 >/dev/null 2>&1 &"]);
+    horon_agent_platform::process::isolate_process_group(&mut handed);
+    let mut child = handed.spawn()?;
+    let pid = child.id();
+    assert!(child.wait()?.success());
+    manager.leave_group(pid);
+    manager.unleave_group(pid);
+    assert_eq!(manager.stop_live_tasks("run ended").await, 0);
+    assert!(
+        horon_agent_platform::signal_detached_process_group(pid, 0).is_ok(),
+        "unleft group must survive stop_live_tasks until its new owner stops it"
+    );
+    horon_agent_platform::terminate_process_group(pid, Duration::from_secs(1));
+    Ok(())
+}
+
 /// A task that could not write its files would run unseen, so it is refused.
 #[tokio::test]
 async fn a_task_is_refused_when_its_directory_is_not_usable() -> Result<()> {
@@ -103,8 +154,7 @@ async fn reconcile_marks_orphan_from_reloaded_process_failed() -> Result<()> {
     orphan.owner_instance = Some("previous-process-image".to_string());
     write_status_fixture(&manager, &orphan).await;
 
-    let reconciled = manager.reconcile_orphaned_tasks().await;
-    assert_eq!(reconciled, 1);
+    manager.end_orphaned_tasks().await;
 
     let status = manager
         .status("orphan1aaaa")
@@ -117,6 +167,39 @@ async fn reconcile_marks_orphan_from_reloaded_process_failed() -> Result<()> {
         "error should explain the reload orphaning, got: {error}"
     );
     assert!(status.completed_at.is_some());
+    Ok(())
+}
+
+/// A command whose server died with it is over, whatever its record says. One
+/// that outlived its server is still running.
+#[tokio::test]
+async fn a_command_that_died_with_its_server_is_not_listed_as_running() -> Result<()> {
+    let tmp = tempdir()?;
+    let manager = BackgroundTaskManager::with_output_dir(tmp.path().to_path_buf());
+    for (id, child) in [
+        ("dead1aaaaaa", i32::MAX.unsigned_abs() - 1),
+        ("alive1aaaaa", std::process::id()),
+    ] {
+        let mut task = running_status_fixture(id, "session-orphan");
+        task.owner_pid = Some(std::process::id());
+        task.owner_instance = Some("previous-process-image".to_string());
+        task.pid = Some(child);
+        write_status_fixture(&manager, &task).await;
+    }
+
+    let states: Vec<_> = manager
+        .list()
+        .await
+        .into_iter()
+        .map(|task| (task.task_id, task.status))
+        .collect();
+    assert_eq!(
+        states,
+        [
+            ("dead1aaaaaa".to_string(), BackgroundTaskStatus::Failed),
+            ("alive1aaaaa".to_string(), BackgroundTaskStatus::Running),
+        ]
+    );
     Ok(())
 }
 

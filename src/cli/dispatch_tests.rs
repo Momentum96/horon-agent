@@ -32,6 +32,18 @@ fn continue_selects_latest_unarchived_session_in_workspace() -> Result<()> {
             session.record_archive(true, "test")?;
         }
     }
+    // A child of an agent is not the person's conversation; a fork is.
+    let child = |id: &str, activity: i64, branch: bool| -> Result<()> {
+        let parent = Some("session_continue_latest".to_owned());
+        let mut session = session::Session::create_with_id(id.to_owned(), parent, None);
+        session.working_dir = Some(cwd.display().to_string());
+        session.last_active_at = Some(baseline + horon_agent_time::Duration::seconds(activity));
+        if branch {
+            session.mark_branch();
+        }
+        session.save()
+    };
+    child("session_continue_worker", 6000, false)?;
     // One damaged session must not hide the others.
     session::settle_derived_files();
     let log = home.join("sessions/session_continue_damaged/events.jsonl");
@@ -42,10 +54,74 @@ fn continue_selects_latest_unarchived_session_in_workspace() -> Result<()> {
             "session_continue_latest"
         );
     }
+    child("session_continue_fork", 2500, true)?;
+    assert_eq!(latest_workspace_session(&home, &cwd, false)?, "session_continue_fork");
     let empty = cwd.join("empty");
     assert_eq!(
         latest_workspace_session(&home, &empty, false).unwrap_err().to_string(),
         format!("No eligible saved session in workspace {}", empty.display())
+    );
+    let renamed = cwd.with_extension("renamed");
+    std::fs::rename(&cwd, &renamed)?;
+    let error = latest_workspace_session(&home, &renamed, false)
+        .unwrap_err()
+        .to_string();
+    std::fs::rename(&renamed, &cwd)?;
+    assert!(
+        error.contains("session move session_continue_fork . --apply"),
+        "{error}"
+    );
+
+    // An empty or relative stored working_dir must never produce a bogus `None == None`
+    // move hint when `--continue` runs at a filesystem root or matching leaf name.
+    let save_with_dir = |id: &str, dir: String, activity: i64| -> Result<()> {
+        let mut session = session::Session::create_with_id(id.to_owned(), None, None);
+        session.working_dir = Some(dir);
+        session.add_message(
+            Role::User,
+            vec![ContentBlock::Text {
+                text: "saved conversation".to_owned(),
+                cache_control: None,
+            }],
+        );
+        session.last_active_at = Some(baseline + horon_agent_time::Duration::seconds(activity));
+        session.save()
+    };
+    save_with_dir("session_continue_empty_dir", String::new(), 9000)?;
+    save_with_dir("session_continue_relative", "empty".to_owned(), 9500)?;
+    let root_path = std::path::Path::new("/");
+    let root_err = latest_workspace_session(&home, root_path, false)
+        .unwrap_err()
+        .to_string();
+    assert!(!root_err.contains("session move"), "{root_err}");
+    let empty_err = latest_workspace_session(&home, &empty, false).unwrap_err().to_string();
+    assert!(!empty_err.contains("session move"), "{empty_err}");
+
+    // A session saved with an uncanonicalized parent path (such as a symlinked
+    // parent on Unix or non-verbatim path on Windows) still produces the move
+    // hint after the folder is renamed and `cwd` is canonicalized.
+    let real_parent = other.path().join("real-parent");
+    std::fs::create_dir_all(&real_parent)?;
+    let renamed_sibling = real_parent.join("sibling-after-rename");
+    std::fs::create_dir_all(&renamed_sibling)?;
+    let link_parent = other.path().join("parent-link");
+    let uncanonical_parent =
+        if horon_agent_platform::fs::symlink_file(&real_parent, &link_parent).is_ok() && link_parent.is_dir() {
+            link_parent
+        } else {
+            real_parent.join(".")
+        };
+    save_with_dir(
+        "session_continue_symlink_parent",
+        uncanonical_parent.join("missing-before-rename").display().to_string(),
+        9900,
+    )?;
+    let linked_err = latest_workspace_session(&home, &renamed_sibling.canonicalize()?, false)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        linked_err.contains("session move session_continue_symlink_parent . --apply"),
+        "{linked_err}"
     );
     Ok(())
 }

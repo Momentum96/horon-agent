@@ -99,6 +99,22 @@ fn leaving_does_not_wait_for_the_connection() {
         client.press(KeyCode::Char('d'), KeyModifiers::CONTROL),
         Some(Action::Quit)
     );
+
+    let mut korean = connecting();
+    korean.press(KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(
+        korean.press(KeyCode::Char('ㅇ'), KeyModifiers::CONTROL),
+        Some(Action::Quit),
+        "ctrl+d reported as Korean ctrl+ㅇ also leaves while connecting"
+    );
+
+    let mut korean_cancel = connecting();
+    korean_cancel.press(KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(
+        korean_cancel.press(KeyCode::Char('ㅊ'), KeyModifiers::CONTROL),
+        Some(Action::Quit),
+        "ctrl+c reported as Korean ctrl+ㅊ also leaves while connecting"
+    );
 }
 
 #[test]
@@ -108,4 +124,30 @@ fn a_failed_connection_ends_the_client_with_its_reason() {
     assert!(!client.app.running);
     assert_eq!(client.app.exit_code, 1);
     assert_eq!(client.app.take_connect_failure().as_deref(), Some("no harness"));
+}
+
+#[test]
+fn a_session_whose_folder_is_gone_says_so_on_this_machine_only() {
+    use crate::transcript::Item;
+    let folder = tempfile::tempdir().unwrap();
+    let gone = folder.path().join("renamed-{id}").display().to_string();
+    let file_path = folder.path().join("not-a-dir");
+    std::fs::write(&file_path, "file").unwrap();
+    let regular_file = file_path.display().to_string();
+    let here = folder.path().display().to_string();
+    for (directory, local, warns) in [
+        (&gone, true, true),
+        (&gone, false, false),
+        (&regular_file, true, true),
+        (&here, true, false),
+    ] {
+        let mut app = App::new(String::new(), mpsc::channel().1);
+        app.session_id = Some("session_moved".to_string());
+        app.workspace_is_local = local;
+        app.apply_session_directory(Some(directory));
+        let said = app.transcript.items().iter().any(|item| {
+            matches!(item, Item::Warning(text) if text.contains(directory) && text.contains("session move session_moved"))
+        });
+        assert_eq!(said, warns, "{directory} {local}");
+    }
 }

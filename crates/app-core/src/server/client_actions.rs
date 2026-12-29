@@ -53,10 +53,20 @@ pub(super) async fn handle_notify_session(request: Request, ctx: NotifySessionCo
     // resume the session itself, at once when it is not live and otherwise
     // when it has left its reconnect grace.
     let may_queue = target_has_client && !only_if_idle;
+    let notice = ServerEvent::Notification {
+        from_session: "schedule".to_string(),
+        from_name: Some("scheduled task".to_string()),
+        notification_type: NotificationType::Message {
+            scope: Some("scheduled".to_string()),
+            tldr: Some(crate::ambient::scheduled_notice(&message)),
+        },
+        message: message.clone(),
+    };
     let ran_immediately = if target_has_client || only_if_idle {
         super::live_turn::run_live_system_turn_if_idle(
             &session_id,
             &message,
+            notice.clone(),
             ctx.sessions,
             super::live_turn::LiveTurnSwarmContext::new(
                 ctx.swarm_members,
@@ -78,21 +88,7 @@ pub(super) async fn handle_notify_session(request: Request, ctx: NotifySessionCo
         let members = ctx.swarm_members.read().await;
         if members.contains_key(&session_id) {
             drop(members);
-            fanout_session_event(
-                ctx.swarm_members,
-                &session_id,
-                ServerEvent::Notification {
-                    from_session: "schedule".to_string(),
-                    from_name: Some("scheduled task".to_string()),
-                    notification_type: NotificationType::Message {
-                        scope: Some("scheduled".to_string()),
-                        tldr: None,
-                    },
-                    message: message.clone(),
-                },
-            )
-            .await
-                > 0
+            fanout_session_event(ctx.swarm_members, &session_id, notice).await > 0
         } else {
             false
         }
@@ -146,16 +142,15 @@ pub(super) async fn handle_set_feature(
     match feature {
         FeatureToggle::Memory => {
             let mut agent_guard = agent.lock().await;
-            if enabled {
-                // An explicit enable restores the last backend or selects the
-                // policy fallback, so the toggle cannot leave the session at
-                // `enabled = true` with an `off` backend.
-                agent_guard.enable_memory().await;
+            let persist = if enabled {
+                agent_guard.enable_memory().await.map(|_| ())
             } else {
-                agent_guard.set_memory_enabled(false);
-                // Disabling memory resolves the session to `off`, so the tool
-                // surface follows the toggle instead of keeping the wiki tool.
+                let res = agent_guard.turn_memory_off();
                 agent_guard.sync_memory_backend_tools().await;
+                res
+            };
+            if let Err(err) = persist {
+                crate::logging::warn(&format!("Failed to persist memory toggle: {err}"));
             }
             drop(agent_guard);
             if !enabled {
@@ -603,6 +598,7 @@ fn clone_split_session(
         child.compaction = parent.compaction.clone();
     }
     child.inherit_cache_root(&parent);
+    child.mark_branch();
     child.system_prompt = parent.system_prompt.clone();
     child.working_dir = parent.working_dir.clone();
     child.model = parent.model.clone();
@@ -614,16 +610,27 @@ fn clone_split_session(
     // A normal parent does not become consult, but a consult parent can never
     // be copied into a wider child: the classification only ever narrows.
     child.consult = consult || parent.consult;
+    child.inherit_choices(&parent);
+    if boundary.is_some() {
+        child.shell_dir = None;
+    }
     // The parent agent keeps ownership of any in-flight request; tell the
     // forked agent so it treats the next prompt as fresh work instead of
     // continuing (and duplicating) the parent's current turn.
     child.append_fork_notice(parent_session_id, parent.display_name());
-    crate::i18n::inherit_session_language(parent_session_id, &child.id);
-    crate::persona_session::inherit_session_persona(parent_session_id, &child.id, crate::persona::RenderMode::Full);
     child.save()?;
-
+    inherit_live_session_state(parent_session_id, &child);
     let name = child.display_name().to_string();
     Ok((child.id.clone(), name))
+}
+
+fn inherit_live_session_state(parent_session_id: &str, child: &Session) {
+    crate::i18n::inherit_session_language(parent_session_id, &child.id);
+    crate::timezone::inherit_session_timezone(parent_session_id, &child.id);
+    crate::persona_session::inherit_session_persona(parent_session_id, &child.id, crate::persona::RenderMode::Full);
+    if !child.consult {
+        crate::plan_mode::inherit(parent_session_id, &child.id);
+    }
 }
 
 /// Clone the parent's messages that came before `boundary_message_id`.
@@ -662,6 +669,7 @@ fn create_transfer_child_session(
     let todos = crate::todo::load_todos(parent_session_id).unwrap_or_default();
     let mut child = Session::create(Some(parent_session_id.to_string()), None);
     child.inherit_cache_root(parent);
+    child.mark_branch();
     child.replace_messages(Vec::new());
     child.compaction = compaction;
     child.system_prompt = parent.system_prompt.clone();
@@ -669,20 +677,15 @@ fn create_transfer_child_session(
     child.model = parent.model.clone();
     child.provider_key = parent.provider_key.clone();
     child.route_api_method = parent.route_api_method.clone();
-    child.subagent_model = parent.subagent_model.clone();
-    child.model_preset = parent.model_preset.clone();
-    child.improve_mode = parent.improve_mode;
-    child.autoreview_enabled = parent.autoreview_enabled;
-    child.autojudge_enabled = parent.autojudge_enabled;
     // A handoff of a read-only consult child is still a consult child.
     child.consult = parent.consult;
+    child.inherit_choices(parent);
     child.provider_session_id = None;
     child.status = crate::session::SessionStatus::Closed;
     // Copied before the child is saved, so a handoff never loses it.
     crate::spawn_context::copy(parent_session_id, &child.id)?;
-    crate::i18n::inherit_session_language(parent_session_id, &child.id);
-    crate::persona_session::inherit_session_persona(parent_session_id, &child.id, crate::persona::RenderMode::Full);
     child.save()?;
+    inherit_live_session_state(parent_session_id, &child);
     crate::todo::save_todos(&child.id, &todos)?;
     Ok((child.id.clone(), child.display_name().to_string()))
 }

@@ -2,7 +2,7 @@
 use crate::blobs::{Disk, checked_file, existing_or_new_file};
 use crate::cache_io::{Stamp, decode, encode, publish_derived};
 use crate::catalog_row::CatalogEntry;
-pub use crate::catalog_row::{SessionListing, SkippedEntry, Summary};
+pub use crate::catalog_row::{BRANCH_EXTENSION, SessionListing, SkippedEntry, Summary};
 use crate::checkpoint::SessionCache;
 use crate::*;
 use std::collections::BTreeMap;
@@ -513,4 +513,22 @@ fn catalog_error(operation: &str, mut error: StoreError) -> StoreError {
 /// Returns the same errors as [`list_with_skipped`].
 pub fn list(paths: &SessionPaths, probe: ReadProbe) -> Result<Vec<Summary>, StoreError> {
     Ok(list_with_skipped(paths, probe)?.rows)
+}
+
+/// Read already-published catalog rows without locking or writing any file.
+pub fn cached_rows_readonly(paths: &SessionPaths) -> BTreeMap<SessionId, Summary> {
+    let probe = ReadProbe::default();
+    let Ok(bytes) = probe.read(&paths.root().join(".catalog.index.jsonl")) else {
+        return BTreeMap::new();
+    };
+    let Ok(entries) = rows(&bytes) else {
+        return BTreeMap::new();
+    };
+    let mut out = BTreeMap::new();
+    for (id, entry) in entries {
+        if let Ok(row) = entry.materialize(paths, &probe) {
+            out.insert(id, row);
+        }
+    }
+    out
 }

@@ -3,7 +3,9 @@
 use crate::tool::ToolContext;
 use horon_agent_agent_runtime::InterruptSignal;
 use horon_agent_platform::process::ProcessGroupGuard;
+use std::process::ExitStatus;
 use std::time::Duration;
+use tokio::sync::oneshot;
 use tokio::task::{AbortHandle, JoinError, JoinHandle};
 
 pub(super) fn prepare(
@@ -140,41 +142,111 @@ impl Drop for CancelOnDrop {
     }
 }
 
-/// A deadline yields the live worker for promotion; shutdown stops and joins it.
+/// How long the output of a command stays idle after its shell ended before a
+/// process still holding the pipes is promoted as a background helper.
+const HELPER_GRACE: Duration = Duration::from_secs(1);
+
+/// Hard cap after shell exit when a helper keeps streaming output nonstop.
+const HELPER_MAX_WAIT: Duration = Duration::from_secs(3);
+
+/// Brief drain if the foreground deadline fires after the shell already exited,
+/// so lines written just before exit reach the output capture.
+const DEADLINE_AFTER_EXIT_DRAIN: Duration = Duration::from_millis(50);
+
+/// Poll interval while checking whether post-exit output has gone idle.
+const HELPER_POLL: Duration = Duration::from_millis(50);
+
+/// What became of a foreground command.
+pub(super) enum Waited<T> {
+    Ended(Result<T, JoinError>),
+    /// It still runs at its deadline.
+    Deadline,
+    /// Its shell ended, and a process it started, such as a server, goes on.
+    HelperLeft(ExitStatus),
+}
+
+/// A deadline or a helper that goes on yields the live worker for promotion;
+/// shutdown stops and joins it. `shell` tells when the shell ended.
 pub(super) async fn wait<T>(
     shutdown: Option<&InterruptSignal>,
     timeout: Option<Duration>,
+    shell: oneshot::Receiver<ExitStatus>,
+    activity: &super::live_output::PromotedCommand,
     worker: &mut JoinHandle<T>,
     owner: &mut CancelOnDrop,
-) -> anyhow::Result<Option<Result<T, JoinError>>> {
-    tokio::select! {
-        biased;
-        _ = async {
-            match shutdown {
-                Some(signal) => signal.notified().await,
-                None => std::future::pending::<()>().await,
-            }
-        } => {
-            owner.cancel();
-            if let Err(error) = worker.await
-                && !error.is_cancelled()
-            {
-                crate::logging::warn(&format!("Could not join the foreground worker during shutdown: {error}"));
-            }
-            anyhow::bail!("Foreground shell stopped during shutdown");
+) -> anyhow::Result<Waited<T>> {
+    let shutdown_fut = async {
+        match shutdown {
+            Some(signal) => signal.notified().await,
+            None => std::future::pending::<()>().await,
         }
-        result = async {
-            if let Some(duration) = timeout {
-                match tokio::time::timeout(duration, &mut *worker).await {
-                    Ok(result) => Some(result),
-                    Err(_deadline) => {
-                        crate::logging::debug("Foreground shell reached its handoff deadline");
-                        None
-                    }
-                }
+    };
+    let deadline_fut = async {
+        match timeout {
+            Some(duration) => tokio::time::sleep(duration).await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::pin!(shutdown_fut, deadline_fut, shell);
+
+    let mut shell_open = true;
+    let mut shell_status: Option<ExitStatus> = None;
+    let mut shell_exited_at: Option<tokio::time::Instant> = None;
+    let mut deadline_hit = false;
+    let mut deadline_after_exit: Option<tokio::time::Instant> = None;
+
+    loop {
+        let poll_sleep = async {
+            if shell_status.is_some() {
+                tokio::time::sleep(HELPER_POLL).await;
             } else {
-                Some((&mut *worker).await)
+                std::future::pending::<()>().await;
             }
-        } => Ok(result),
+        };
+        tokio::select! {
+            biased;
+            _ = &mut shutdown_fut => {
+                owner.cancel();
+                if let Err(error) = worker.await
+                    && !error.is_cancelled()
+                {
+                    crate::logging::warn(&format!("Could not join the foreground worker during shutdown: {error}"));
+                }
+                anyhow::bail!("Foreground shell stopped during shutdown");
+            }
+            result = &mut *worker => return Ok(Waited::Ended(result)),
+            res = &mut shell, if shell_open => {
+                shell_open = false;
+                if let Ok(status) = res {
+                    shell_status = Some(status);
+                    shell_exited_at = Some(tokio::time::Instant::now());
+                }
+            }
+            () = &mut deadline_fut, if !deadline_hit => {
+                deadline_hit = true;
+                if shell_status.is_none() {
+                    crate::logging::debug("Foreground shell reached its handoff deadline");
+                    return Ok(Waited::Deadline);
+                }
+                deadline_after_exit = Some(tokio::time::Instant::now());
+            }
+            () = poll_sleep, if shell_status.is_some() => {}
+        }
+
+        if let (Some(status), Some(exited_at)) = (shell_status, shell_exited_at) {
+            let elapsed = exited_at.elapsed();
+            let idle_since_exit = activity.idle_for().min(elapsed);
+            let promote = if let Some(hit_at) = deadline_after_exit {
+                idle_since_exit >= DEADLINE_AFTER_EXIT_DRAIN || hit_at.elapsed() >= DEADLINE_AFTER_EXIT_DRAIN * 2
+            } else {
+                idle_since_exit >= HELPER_GRACE || elapsed >= HELPER_MAX_WAIT
+            };
+            if promote {
+                if worker.is_finished() {
+                    return Ok(Waited::Ended(worker.await));
+                }
+                return Ok(Waited::HelperLeft(status));
+            }
+        }
     }
 }

@@ -7,6 +7,7 @@ pub(crate) mod approval_override;
 mod approval_record;
 pub(crate) mod approval_subject;
 mod arg_error;
+mod arg_names;
 mod arg_repair;
 mod arg_repair_record;
 pub(crate) mod artifacts;
@@ -14,7 +15,7 @@ mod ask;
 pub(crate) mod ask_bridge;
 mod ast_tools;
 mod aux_complete;
-mod bash;
+pub(crate) mod bash;
 pub use bash::validate_direct_bash_policy;
 mod bash_interceptor;
 mod batch;
@@ -46,6 +47,7 @@ pub(crate) mod generate_image;
 mod generated_guard;
 mod git_guard;
 mod goal;
+mod gone_dir;
 mod hashline_edit;
 mod home_paths;
 mod horon_agent_docs;
@@ -53,6 +55,7 @@ pub mod inflight;
 mod invalid;
 mod irc;
 mod lifecycle;
+mod lost_secret;
 mod ls;
 mod lsp;
 pub mod mcp;
@@ -85,7 +88,7 @@ pub mod run_approval;
 pub(crate) mod sdk;
 pub(crate) mod serde_coerce;
 pub(crate) mod session_mcp;
-mod session_policy;
+pub(crate) mod session_policy;
 #[cfg(test)]
 pub(in crate::tool) use session_policy::SESSION_TOOL_POLICIES;
 pub(in crate::tool) use session_policy::SessionToolPolicy;
@@ -108,13 +111,13 @@ mod task;
 pub(crate) use task::{bind_task_parent, session_model_preset};
 mod todo;
 pub use todo::todo_call_plan;
-mod tool_names;
+pub(crate) mod tool_names;
 use tool_names::is_fixed_mcp_tool;
 pub(crate) use tool_names::{tool_name_is_allowed, tool_name_is_disabled};
 mod toolbox;
 pub(crate) use self::toolbox::{session_can_reach, take_direct_requests};
 pub(crate) use a2ui::A2UI_TOOL;
-mod undo;
+pub(crate) mod undo;
 mod user_response;
 pub(crate) mod wake_note;
 mod webfetch;
@@ -157,6 +160,7 @@ fn build_allows(name: &str) -> bool {
 /// rows; this releases only the in-memory handles.
 pub(crate) fn forget_session_caches(session_id: &str) {
     monitor::forget_session(session_id);
+    bash::shell_dir::forget(session_id);
     ask_bridge::forget_session(session_id);
     browser::forget_session(session_id);
     read_state::forget_session(session_id);
@@ -667,6 +671,18 @@ impl Registry {
         registry
     }
 
+    /// A registry with private tool map and MCP state for a detached cold restore.
+    pub(crate) async fn with_isolated_mcp(&self) -> Self {
+        let mut tools = self.tools.read().await.clone();
+        tools.retain(|_, tool| tool.mcp_identity().is_none());
+        let mut registry = self.clone();
+        registry.tools = Arc::new(RwLock::new(tools));
+        registry.mcp_policy = Arc::default();
+        registry.configured_mcp_servers = Arc::default();
+        registry.session_mcp = Arc::default();
+        registry
+    }
+
     /// Desktop opts in through its inline response renderer capability.
     /// Keep this out of the base map so terminal/headless registries never
     /// advertise or execute it, including through batch and codemode.
@@ -883,7 +899,7 @@ impl Registry {
             mcp_policy: Arc::default(),
             configured_mcp_servers: Arc::default(),
             skills: skills.clone(),
-            compaction: compaction.clone(),
+            compaction,
             lazy_activation: Arc::default(),
             session_mcp: Arc::default(),
         };
@@ -903,7 +919,7 @@ impl Registry {
         Self::insert_tool(
             &mut tools_map,
             "conversation_search",
-            conversation_search::ConversationSearchTool::new(compaction),
+            conversation_search::ConversationSearchTool,
         );
         // Each of these has a switch in `[tools]`, and a tool that is off is never built.
         if codemode::enabled() {
@@ -1767,7 +1783,7 @@ impl Registry {
     /// `functions.` namespace and maps aliases, but leaves SDK custom tool
     /// names untouched so they are never rewritten to a built-in.
     pub(crate) fn resolve_tool_name_for_session<'a>(session_id: &str, name: &'a str) -> &'a str {
-        let unqualified_name = name.strip_prefix("functions.").unwrap_or(name);
+        let unqualified_name = horon_agent_tool_types::without_namespace(name);
         if sdk::custom(session_id, unqualified_name) {
             unqualified_name
         } else {
@@ -1782,7 +1798,7 @@ impl Registry {
         // interrupted one and inject a duplicate synthetic result. See
         // `tool::inflight`.
         let _in_flight = inflight::mark_tool_in_flight(&ctx.tool_call_id);
-        let unqualified_name = name.strip_prefix("functions.").unwrap_or(name);
+        let unqualified_name = horon_agent_tool_types::without_namespace(name);
         let (resolved_name, is_custom) = if sdk::custom(&ctx.session_id, unqualified_name) {
             (unqualified_name, true)
         } else {
@@ -1821,7 +1837,9 @@ impl Registry {
                 && let Some(allowed) = policy.allowed_tools.as_ref()
                 && !self.tool_is_allowed(allowed, resolved_name)
             {
-                return Err(ToolRejected(format!("Tool '{}' is not allowed", resolved_name)).into());
+                return Err(self
+                    .not_allowed_error_async(allowed, &policy.disabled_tools, resolved_name)
+                    .await);
             }
             if self.tool_is_disabled(&policy.disabled_tools, resolved_name) {
                 return Err(ToolRejected(format!("Tool '{}' is disabled", resolved_name)).into());
@@ -1903,11 +1921,7 @@ impl Registry {
             0
         };
 
-        // Schema-directed repair: a provider's JSON writer can quote a number,
-        // flatten `a[0].b` into a literal key, or send `"true"` for a boolean.
-        // Repair against the tool's own schema before the gates read the input,
-        // so an approval decision is made on what will actually run. Anything
-        // the schema cannot prove is left alone and still fails in the tool.
+        // Schema-directed repair before policy gates read the input.
         let mut repaired = if is_custom {
             arg_repair::repair_recorded(&tool.parameters_schema(), input)
         } else {
@@ -1916,18 +1930,24 @@ impl Registry {
         let refused_arguments = std::mem::take(&mut repaired.refused);
         let mut input = arg_repair_record::record(&ctx, resolved_name, repaired);
         if !is_custom {
-            home_paths::expand_home_paths(resolved_name, &mut input);
+            home_paths::settle_paths(resolved_name, &mut input, ctx.working_dir.as_deref());
         }
-        // Approval mode: the user's configured floor on friction, checked before
-        // the `pre_tool` hook so a call that must ask is never observed by an
-        // external gate as if it had been dispatched. The command-risk hard
-        // refusal inside `bash` is untouched; this only decides whether the user
-        // must answer first. The dispatcher asks nothing on its own behalf: the
-        // inner call applies the same mode to the tool it runs, so one prompt names it.
+        // Recompute effects on the repaired input so renamed or unwrapped
+        // arguments cannot bypass Plan Mode or Approval Mode.
+        let approval_effects = if is_custom || !policy_on_self {
+            ToolEffects::write()
+        } else {
+            tool.effects_for_input(&input)
+        };
+        if policy_on_self && !crate::plan_mode::allows_effects(&ctx.session_id, approval_effects) {
+            lifecycle::blocked((name, resolved_name), &input, &ctx, "plan_mode", None);
+            return Err(ToolRejected(crate::plan_mode::block_message(resolved_name)).into());
+        }
+        lost_secret::refuse(&*tool, &input, approval_effects, policy_on_self, &ctx)?;
+        gone_dir::refuse((name, resolved_name), &input, approval_effects, policy_on_self, &ctx)?;
+        // Approval comes before `pre_tool`: a call that must ask reaches no hook.
         let refusal = if policy_on_self {
-            // An ACP connection may set the mode for its own turns; any other turn keeps the configured mode.
             let tools_cfg = &crate::config::config().tools;
-            let approval_effects = plan_effects.unwrap_or(ToolEffects::write());
             let approval_mode = run_approval::stricter(
                 &ctx.session_id,
                 approval_override::get(&ctx.session_id).unwrap_or(tools_cfg.approval_mode),
@@ -2375,30 +2395,6 @@ impl Registry {
         names
     }
 
-    /// Error for a name that resolves to no callable tool.
-    fn unknown_tool_error(&self, requested: &str, available: &[String]) -> anyhow::Error {
-        let names: Vec<&str> = available.iter().map(String::as_str).collect();
-        let suggestions = Self::closest_tool_names(requested, &names);
-        let mut msg = format!("Unknown tool: {requested}.");
-        if !suggestions.is_empty() {
-            msg.push_str(&format!(" Did you mean: {}?", suggestions.join(", ")));
-        }
-        msg.push_str(&format!(" Available tools: {}.", names.join(", ")));
-        let index = self.mcp_policy.read().unwrap_or_else(|e| e.into_inner());
-        for (server, connection) in &index.connections {
-            if requested.starts_with(&crate::mcp::dispatch_name(server, "")) {
-                msg.push_str(&match connection {
-                    McpConnection::Connected => continue,
-                    McpConnection::Failed(reason) => format!(" MCP server '{server}' is not connected: {reason}"),
-                    McpConnection::Connecting => {
-                        format!(" MCP server '{server}' is still connecting; try again in a moment.")
-                    }
-                });
-            }
-        }
-        ToolRejected(msg).into()
-    }
-
     /// Disable PTYs on this registry's built-in shell tool, if enabled.
     pub async fn disable_bash_pty(&self) {
         if let Some(tool) = self.tools.write().await.get_mut("bash") {
@@ -2434,7 +2430,6 @@ impl Registry {
                 let names = index.history.entry(identity).or_default();
                 names.insert(alias.clone());
                 names.insert(crate::mcp::dispatch_name(server, raw));
-                index.connections.insert(server.to_string(), McpConnection::Connected);
             }
         }
         index
@@ -2443,7 +2438,7 @@ impl Registry {
     }
 
     /// Record where one connection attempt stands, for whoever waits for its tools.
-    fn record_mcp_connection(&self, server: &str, connection: McpConnection) {
+    pub(crate) fn record_mcp_connection(&self, server: &str, connection: McpConnection) {
         let mut index = self.mcp_policy.write().unwrap_or_else(|e| e.into_inner());
         index.connections.insert(server.to_string(), connection);
         index
@@ -2513,6 +2508,9 @@ impl Registry {
 
     pub(crate) fn tool_is_disabled(&self, disabled: &HashSet<String>, name: &str) -> bool {
         self.any_policy_name(name, |known| tool_name_is_disabled(disabled, known))
+            || self
+                .mcp_identity_for_alias(name)
+                .is_some_and(|(server, raw)| tool_names::mcp_identity_is_disabled(disabled, &server, &raw))
     }
 
     /// Original `(server, tool)` for a registered MCP alias. Aliases are
@@ -2549,9 +2547,10 @@ impl Registry {
         names.insert(alias.to_string());
         policy.allowed_tools.as_ref().is_none_or(|allowed| {
             allowed.contains(surface) || names.iter().any(|name| tool_name_is_allowed(allowed, name))
-        }) && !names
-            .iter()
-            .any(|name| tool_name_is_disabled(&policy.disabled_tools, name))
+        }) && !tool_names::mcp_identity_is_disabled(&policy.disabled_tools, server, raw)
+            && !names
+                .iter()
+                .any(|name| tool_name_is_disabled(&policy.disabled_tools, name))
     }
 
     /// Refresh connected servers, retaining cached proxies for offline servers.
@@ -2730,6 +2729,7 @@ impl Registry {
         // stays eager from this count, so it is recorded here, while the
         // configuration is known, and not read back from disk later.
         self.configured_mcp_servers.store(enabled_count, Ordering::Relaxed);
+        self.replace_mcp_connections(&[], &[]);
 
         if disabled_count > 0 {
             crate::logging::info(&format!(
@@ -2929,6 +2929,8 @@ impl Registry {
                     }
                 }
             });
+        } else {
+            self.reconcile_mcp_tools(Vec::new()).await;
         }
     }
 

@@ -303,6 +303,45 @@ struct Entry {
     scope: Scope,
 }
 
+/// The entries of `table` under their dotted names: without quotes,
+/// `app.submit = …` is a table `app` that holds `submit`.
+fn dotted(table: &Table) -> Vec<(String, &Value)> {
+    let mut entries = Vec::with_capacity(table.len());
+    for (name, value) in table {
+        match value {
+            Value::Table(inner) if !inner.is_empty() => {
+                entries.extend(
+                    dotted(inner)
+                        .into_iter()
+                        .map(|(rest, value)| (format!("{name}.{rest}"), value)),
+                );
+            }
+            _ => entries.push((name.clone(), value)),
+        }
+    }
+    entries
+}
+
+/// Suggest the closest action ID for an unknown key in `keybindings.toml`.
+///
+/// When the scope prefix (`app.`, `editor.`, `prompt.`) is already known, match
+/// only the verb inside that scope so shared 7-character prefixes cannot donate
+/// edit slack that turns an unrelated verb (such as `prompt.yes`) into an
+/// opposite action (`prompt.deny`).
+fn closest_action(id: &str) -> Option<&'static str> {
+    if let Some((scope, verb)) = id.split_once('.') {
+        let prefix = format!("{}.", scope.to_lowercase());
+        if ACTIONS.iter().any(|spec| spec.id.starts_with(&prefix)) {
+            let matched = crate::fuzzy::closest(verb, ACTIONS.iter().filter_map(|spec| spec.id.strip_prefix(&prefix)))?;
+            return ACTIONS
+                .iter()
+                .find(|spec| spec.id.strip_prefix(&prefix) == Some(matched))
+                .map(|spec| spec.id);
+        }
+    }
+    crate::fuzzy::closest(id, ACTIONS.iter().map(|spec| spec.id))
+}
+
 /// The key map in force.
 ///
 /// Kept as an ordered list rather than a hash map so resolution is
@@ -322,17 +361,27 @@ impl Bindings {
     pub fn from_table(table: &Table) -> (Self, Vec<String>) {
         let mut warnings = Vec::new();
         let mut overrides: BTreeMap<&'static str, Vec<Key>> = BTreeMap::new();
-        for (id, value) in table {
+        for (id, value) in &dotted(table) {
             let Some(spec) = ACTIONS.iter().find(|spec| spec.id == id.as_str()) else {
-                warnings.push(format!("unknown action `{id}`; ignored"));
+                let mut warning = format!("unknown action `{id}`; ignored");
+                if let Some(meant) = closest_action(id) {
+                    warning.push_str(&format!(". Did you mean `{meant}`?"));
+                }
+                warnings.push(warning);
                 continue;
             };
-            let Value::Array(items) = value else {
-                warnings.push(format!(
-                    "`{id}` must be an array of key names, not {}; ignored",
-                    value.type_str()
-                ));
-                continue;
+            let value: &Value = value;
+            let items = match value {
+                Value::Array(items) => items.as_slice(),
+                // One key needs no brackets.
+                Value::String(_) => std::slice::from_ref(value),
+                _ => {
+                    warnings.push(format!(
+                        "`{id}` must be a key name or an array of them, not {}; ignored",
+                        value.type_str()
+                    ));
+                    continue;
+                }
             };
             let mut keys = Vec::with_capacity(items.len());
             for item in items {

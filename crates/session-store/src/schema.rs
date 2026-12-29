@@ -31,6 +31,7 @@ use crate::canonical::{text, write_canonical, write_json};
 use crate::error::{StoreError, StoreErrorCode};
 use crate::projection_payload::check_metadata;
 
+mod metadata_ext;
 mod provenance;
 pub use provenance::ResetProvenance;
 

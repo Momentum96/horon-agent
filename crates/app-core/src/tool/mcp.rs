@@ -19,6 +19,7 @@ mod inputs;
 mod resources;
 
 use inputs::{McpCallInput, McpSearchInput, McpToolInput};
+use resources::{bash_allowed_in_session, ensure_mcp_server_allowed, mcp_server_allowed_in_session};
 
 #[derive(Debug, Serialize)]
 struct McpSearchResult {
@@ -632,13 +633,13 @@ impl Tool for McpManagementTool {
         let result = match params.action.as_str() {
             "list" => self.list_servers(&ctx.session_id).await,
             "connect" => self.connect_server(params, &ctx.session_id).await,
-            "disconnect" => self.disconnect_server(params).await,
+            "disconnect" => self.disconnect_server(params, &ctx.session_id).await,
             "reload" => self.reload_config(&ctx.session_id).await,
-            "status" | "logout" => self.oauth_action(params).await,
-            "resources" => self.resources_action(params).await,
-            "read_resource" => self.read_resource_action(params, accept_large_output).await,
-            "prompts" => self.prompts_action(params).await,
-            "get_prompt" => self.get_prompt_action(params, accept_large_output).await,
+            "status" | "logout" => self.oauth_action(params, &ctx.session_id).await,
+            "resources" => self.resources_action(params, &ctx.session_id).await,
+            "read_resource" => self.read_resource_action(params, accept_large_output, &ctx.session_id).await,
+            "prompts" => self.prompts_action(params, &ctx.session_id).await,
+            "get_prompt" => self.get_prompt_action(params, accept_large_output, &ctx.session_id).await,
             "login" => anyhow::bail!(
                 "Interactive MCP OAuth login is CLI-only. Run `horon-agent mcp login <configured-server>` in a terminal (add --no-browser to print the authorization URL). No browser was opened."
             ),
@@ -703,7 +704,10 @@ impl McpManagementTool {
 }
 
 impl McpManagementTool {
-    async fn oauth_action(&self, params: McpToolInput) -> Result<ToolOutput> {
+    async fn oauth_action(&self, params: McpToolInput, session_id: &str) -> Result<ToolOutput> {
+        if let Some(server) = params.server.as_deref() {
+            ensure_mcp_server_allowed(session_id, server)?;
+        }
         let configured = if let Some(name) = params.server.as_deref().filter(|_| params.url.is_none()) {
             self.manager.read().await.config().servers.get(name).cloned()
         } else {
@@ -750,7 +754,12 @@ impl McpManagementTool {
             })?;
         }
         let manager = self.manager.read().await;
-        let servers = manager.connected_servers().await;
+        let servers: Vec<String> = manager
+            .connected_servers()
+            .await
+            .into_iter()
+            .filter(|name| mcp_server_allowed_in_session(session_id, name))
+            .collect();
         let all_tools = manager.all_tools().await;
         // Configured-but-not-connected servers, including disabled ones
         // (issue #436), so the full config state is visible.
@@ -758,19 +767,20 @@ impl McpManagementTool {
             .config()
             .servers
             .iter()
-            .filter(|(name, _)| !servers.contains(name))
+            .filter(|(name, _)| !servers.contains(name) && mcp_server_allowed_in_session(session_id, name))
             .map(|(name, cfg)| (name.clone(), cfg.is_enabled()))
             .collect();
         configured.sort();
 
         if servers.is_empty() && configured.is_empty() {
-            return Ok(ToolOutput::new(
+            let file = crate::storage::home_file("mcp.json");
+            return Ok(ToolOutput::new(format!(
                 "No MCP servers connected.\n\n\
                 To connect a server, use:\n\
-                {\"action\": \"connect\", \"server\": \"name\", \"command\": \"/path/to/server\", \"args\": []}\n\n\
-                Or add servers to ~/.horon/mcp.json or .horon/mcp.json and use {\"action\": \"reload\"}.\n\
+                {{\"action\": \"connect\", \"server\": \"name\", \"command\": \"/path/to/server\", \"args\": []}}\n\n\
+                Or add servers to {file} or .horon/mcp.json and use {{\"action\": \"reload\"}}.\n\
                 .claude/mcp.json is also supported for compatibility.",
-            )
+            ))
             .with_title("MCP: No servers"));
         }
 
@@ -850,6 +860,7 @@ impl McpManagementTool {
             .server
             .clone()
             .ok_or_else(|| anyhow::anyhow!("'server' is required for connect action"))?;
+        ensure_mcp_server_allowed(session_id, &server_name)?;
 
         // Explicit command/URL is ad hoc. Otherwise use the named config,
         // including disabled entries, without changing persistent configuration.
@@ -858,6 +869,11 @@ impl McpManagementTool {
         if params.command.is_some() && crate::sandbox::enabled() {
             anyhow::bail!(
                 "`[sandbox]` is on: a server named by its command would run outside it. A person can add the server to the MCP configuration; then connect it by name"
+            );
+        }
+        if params.command.is_some() && !bash_allowed_in_session(session_id) {
+            anyhow::bail!(
+                "Ad-hoc stdio MCP server commands are disabled when `bash` is not allowed in this session's tool policy"
             );
         }
 
@@ -889,6 +905,7 @@ impl McpManagementTool {
                             &connected,
                         )
                         .await;
+                    registry.record_mcp_connection(&server_name, super::McpConnection::Connected);
                 }
                 let names = crate::mcp::dispatch_names(&tools);
                 let server_tools: Vec<_> = tools
@@ -955,6 +972,10 @@ impl McpManagementTool {
                     .with_metadata(json!({ "tool_references": references })))
             }
             Err(e) => {
+                drop(manager);
+                if let Some(registry) = self.registry.as_ref().and_then(|r| r.upgrade()) {
+                    registry.record_mcp_connection(&server_name, super::McpConnection::Failed(format!("{e:#}")));
+                }
                 let auth_hint = if config.is_remote()
                     && !config
                         .headers
@@ -985,10 +1006,11 @@ impl McpManagementTool {
         }
     }
 
-    async fn disconnect_server(&self, params: McpToolInput) -> Result<ToolOutput> {
+    async fn disconnect_server(&self, params: McpToolInput, session_id: &str) -> Result<ToolOutput> {
         let server_name = params
             .server
             .ok_or_else(|| anyhow::anyhow!("'server' is required for disconnect action"))?;
+        ensure_mcp_server_allowed(session_id, &server_name)?;
 
         let manager = self.manager.read().await;
         let connected = manager.connected_servers().await;
@@ -1021,6 +1043,7 @@ impl McpManagementTool {
                     &connected,
                 )
                 .await;
+            registry.clear_mcp_connection(&server_name);
             crate::logging::event_info(
                 "MCP_LIFECYCLE",
                 vec![
@@ -1046,13 +1069,15 @@ impl McpManagementTool {
             // Unregister all existing MCP tools before reporting empty
             if let Some(registry) = self.registry.as_ref().and_then(|registry| registry.upgrade()) {
                 registry.unregister_prefix("mcp__").await;
+                registry.replace_mcp_connections(&[], &[]);
             }
-            return Ok(ToolOutput::new(
+            let file = crate::storage::home_file("mcp.json");
+            return Ok(ToolOutput::new(format!(
                 "No servers found in config.\n\n\
-                Add servers to ~/.horon/mcp.json (global) or .horon/mcp.json (project):\n\
-                {\n  \"servers\": {\n    \"server-name\": {\n      \"command\": \"/path/to/server\",\n      \"args\": [],\n      \"env\": {},\n      \"shared\": true\n    }\n  }\n}\n\n\
+                Add servers to {file} (global) or .horon/mcp.json (project):\n\
+                {{\n  \"servers\": {{\n    \"server-name\": {{\n      \"command\": \"/path/to/server\",\n      \"args\": [],\n      \"env\": {{}},\n      \"shared\": true\n    }}\n  }}\n}}\n\n\
                 .claude/mcp.json is also supported for compatibility."
-            ).with_title("MCP: Empty config"));
+            )).with_title("MCP: Empty config"));
         }
 
         // Unregister all existing MCP server tools before reload
@@ -1071,6 +1096,7 @@ impl McpManagementTool {
         if let Some(registry) = self.registry.as_ref().and_then(|registry| registry.upgrade()) {
             let mcp_tools = crate::mcp::create_mcp_tools(Arc::clone(&self.manager)).await;
             registry.reconcile_mcp_tools(mcp_tools).await;
+            registry.replace_mcp_connections(&servers, &failures);
         }
 
         let enabled_count = config.servers.values().filter(|cfg| cfg.is_enabled()).count();
@@ -1126,5 +1152,30 @@ impl McpManagementTool {
         }
 
         Ok(ToolOutput::new(output).with_title("MCP: Reloaded"))
+    }
+}
+
+impl super::Registry {
+    /// Drop one server's recorded connection state (for example on disconnect).
+    pub(crate) fn clear_mcp_connection(&self, server: &str) {
+        let mut index = self.mcp_policy.write().unwrap_or_else(|e| e.into_inner());
+        if index.connections.remove(server).is_some() {
+            index.surface_version.send_modify(|v| *v = v.wrapping_add(1));
+        }
+    }
+
+    /// Replace all recorded connection states with a fresh connected/failed snapshot.
+    pub(crate) fn replace_mcp_connections(&self, connected: &[String], failures: &[(String, String)]) {
+        let mut index = self.mcp_policy.write().unwrap_or_else(|e| e.into_inner());
+        index.connections.clear();
+        index
+            .connections
+            .extend(connected.iter().map(|s| (s.clone(), super::McpConnection::Connected)));
+        index.connections.extend(
+            failures
+                .iter()
+                .map(|(s, e)| (s.clone(), super::McpConnection::Failed(e.clone()))),
+        );
+        index.surface_version.send_modify(|v| *v = v.wrapping_add(1));
     }
 }

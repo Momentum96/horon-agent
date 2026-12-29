@@ -96,8 +96,13 @@ pub enum SessionKey {
     // --- /mcp report & transcript note prefix ---
     McpServersHeader,
     McpNoServers,
+    /// A configuration file that exists and could not be read.
+    McpFileNotUsed,
     McpStatusEnabled,
     McpStatusDisabled,
+    McpStatusConnected,
+    McpStatusConnecting,
+    McpStatusFailed,
     McpProbeConnected,
     McpProbeTransport,
     McpProbeTools,
@@ -713,6 +718,12 @@ pub fn lookup(lang: Language, key: SessionKey) -> Option<&'static str> {
         (L::Zh, K::McpNoServers) => "受信任配置中没有服务器。",
         (L::Es, K::McpNoServers) => "No hay servidores en la configuración confiable.",
 
+        (L::En, K::McpFileNotUsed) => "not used: {path}: {reason}",
+        (L::Ko, K::McpFileNotUsed) => "쓰지 않음: {path}: {reason}",
+        (L::Jp, K::McpFileNotUsed) => "未使用: {path}: {reason}",
+        (L::Zh, K::McpFileNotUsed) => "未使用: {path}: {reason}",
+        (L::Es, K::McpFileNotUsed) => "no se usa: {path}: {reason}",
+
         (L::En, K::McpStatusEnabled) => "enabled",
         (L::Ko, K::McpStatusEnabled) => "활성",
         (L::Jp, K::McpStatusEnabled) => "有効",
@@ -724,6 +735,24 @@ pub fn lookup(lang: Language, key: SessionKey) -> Option<&'static str> {
         (L::Jp, K::McpStatusDisabled) => "無効",
         (L::Zh, K::McpStatusDisabled) => "已禁用",
         (L::Es, K::McpStatusDisabled) => "deshabilitado",
+
+        (L::En, K::McpStatusConnected) => "connected",
+        (L::Ko, K::McpStatusConnected) => "연결됨",
+        (L::Jp, K::McpStatusConnected) => "接続済み",
+        (L::Zh, K::McpStatusConnected) => "已连接",
+        (L::Es, K::McpStatusConnected) => "conectado",
+
+        (L::En, K::McpStatusConnecting) => "connecting",
+        (L::Ko, K::McpStatusConnecting) => "연결 중",
+        (L::Jp, K::McpStatusConnecting) => "接続中",
+        (L::Zh, K::McpStatusConnecting) => "连接中",
+        (L::Es, K::McpStatusConnecting) => "conectando",
+
+        (L::En, K::McpStatusFailed) => "not connected; /mcp probe {name} says why",
+        (L::Ko, K::McpStatusFailed) => "연결 안 됨, 이유는 /mcp probe {name}",
+        (L::Jp, K::McpStatusFailed) => "未接続、理由は /mcp probe {name}",
+        (L::Zh, K::McpStatusFailed) => "未连接，原因见 /mcp probe {name}",
+        (L::Es, K::McpStatusFailed) => "sin conexión; /mcp probe {name} dice por qué",
 
         (L::En, K::McpProbeConnected) => "MCP probe connected: {name}",
         (L::Ko, K::McpProbeConnected) => "MCP 연결 확인됨: {name}",

@@ -8,6 +8,7 @@
 pub mod budget;
 mod client;
 pub mod hosted;
+mod last_words;
 mod manager;
 pub mod oauth;
 mod package_source;
@@ -15,6 +16,7 @@ pub mod pool;
 mod protocol;
 mod remote;
 pub mod schema_cache;
+mod server_entry;
 mod sources;
 mod tool;
 mod tool_result;

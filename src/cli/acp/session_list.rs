@@ -21,17 +21,7 @@ pub(super) struct ListRow {
 
 impl ListRow {
     fn from_summary(summary: store::catalog::Summary) -> Self {
-        let title = [
-            summary.custom_title.as_deref(),
-            summary.save_label.as_deref(),
-            summary.todo_title.as_deref(),
-            summary.generated_title.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        .map(str::trim)
-        .find(|title| !title.is_empty())
-        .map(str::to_string);
+        let title = summary.given_title().map(str::to_string);
         Self {
             session_id: summary.session_id.as_str().to_string(),
             cwd: summary.working_dir,
@@ -84,6 +74,28 @@ fn store_paths() -> Result<store::SessionPaths> {
     let home = crate::storage::horon_agent_dir()?;
     let home = if home.exists() { home.canonicalize()? } else { home };
     Ok(store::SessionPaths::new(home.join("sessions")))
+}
+
+/// Id, title and last change of the sessions saved in `cwd`, newest first,
+/// without `current`.
+pub(super) fn saved_sessions(
+    rows: Vec<ListRow>,
+    cwd: Option<&Path>,
+    archived: bool,
+    current: &str,
+) -> Vec<(String, Option<String>, String)> {
+    let mut rows: Vec<ListRow> = rows
+        .into_iter()
+        .filter(|row| row.archived == archived && row.session_id != current)
+        .filter(|row| cwd.is_none_or(|cwd| row.listed_cwd().map(Path::new) == Some(cwd)))
+        .collect();
+    rows.sort_by_key(|row| std::cmp::Reverse(row.activity_ms()));
+    rows.into_iter()
+        .map(|row| {
+            let updated = row.updated_at_rfc3339();
+            (row.session_id, row.title, updated)
+        })
+        .collect()
 }
 
 /// Every catalog row. One unreadable session drops out instead of failing

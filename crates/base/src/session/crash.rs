@@ -4,7 +4,7 @@ use crate::message::{ContentBlock, Role};
 use crate::storage;
 use anyhow::Result;
 use horon_agent_time::{Duration, Timestamp};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 const RELEVANT_CRASH_GROUP_WINDOW_SECS: i64 = 60;
 
@@ -121,8 +121,9 @@ fn recover_loaded_crashed_sessions(mut crashed: Vec<Session>) -> Result<Vec<Stri
         new_session.provider_key = old.provider_key.clone();
         new_session.route_api_method = old.route_api_method.clone();
         new_session.model = old.model.clone();
-        new_session.improve_mode = old.improve_mode;
         new_session.consult = old.consult;
+        new_session.inherit_choices(&old);
+        new_session.mark_branch();
         new_session.is_debug = old.is_debug;
         new_session.saved = old.saved;
         new_session.save_label = old.save_label.clone();
@@ -493,6 +494,22 @@ fn resolve_imported_snapshot_id(provider_id: &str) -> Option<String> {
     .find(|candidate| session_exists(candidate))
 }
 
+/// Whether the log itself is damaged, so that the records before the damage can
+/// be saved. A log of a newer version or a full disk is not.
+fn salvageable(error: &anyhow::Error) -> bool {
+    use horon_agent_session_store::{StoreError, StoreErrorCode as Code};
+    error.downcast_ref::<StoreError>().is_some_and(|error| {
+        matches!(
+            error.code,
+            Code::InvalidRecord
+                | Code::CorruptLog
+                | Code::HashConflict
+                | Code::MissingDependency
+                | Code::PayloadDigestMismatch
+        )
+    })
+}
+
 /// Find a session by ID, memorable name, generated title, or custom rename.
 /// If the input doesn't load as a full session ID, scan recent session snapshots
 /// and return the newest matching short name/title.
@@ -518,7 +535,14 @@ pub fn find_session_by_name_or_id(name_or_id: &str) -> Result<String> {
                     .downcast_ref::<horon_agent_session_store::StoreError>()
                     .is_some_and(|error| error.code == horon_agent_session_store::StoreErrorCode::Io);
                 let guess = if of_the_disk { "" } else { " (possibly corrupt)" };
-                anyhow::bail!("Session '{name_or_id}' exists but failed to load{guess}:\n  {e}");
+                let salvage = if salvageable(&e) {
+                    format!(
+                        "\n\n`horon session recover-to {name_or_id} --output <new folder>` saves the part before the damage and leaves the original as it is."
+                    )
+                } else {
+                    String::new()
+                };
+                anyhow::bail!("Session '{name_or_id}' exists but failed to load{guess}:\n  {e}{salvage}");
             }
         }
     }
@@ -559,13 +583,23 @@ pub fn find_session_by_name_or_id(name_or_id: &str) -> Result<String> {
 /// error that lists them, and so is a text that is only part of a title: the
 /// newest of them may not be the one that was meant.
 pub fn find_one_session(name_or_id: &str) -> Result<Option<String>> {
+    find_one_session_mode(name_or_id, false)
+}
+
+/// Read-only counterpart of [`find_one_session`] that never locks or repairs
+/// caches, so diagnostic and inspection commands leave the store untouched.
+pub fn find_one_session_readonly(name_or_id: &str) -> Result<Option<String>> {
+    find_one_session_mode(name_or_id, true)
+}
+
+fn find_one_session_mode(name_or_id: &str, read_only: bool) -> Result<Option<String>> {
     if session_exists(name_or_id) {
         return Ok(Some(name_or_id.to_string()));
     }
     if crate::id::is_generated_session_id(name_or_id) {
         return Ok(None);
     }
-    let SessionsCalled { names, titles, parts } = sessions_called(name_or_id)?;
+    let SessionsCalled { names, titles, parts } = sessions_called_mode(name_or_id, read_only)?;
     let mut called = if names.is_empty() { titles } else { names };
     if let [only] = called.as_slice() {
         return Ok(Some(only.id.clone()));
@@ -603,6 +637,14 @@ pub fn require_one_session(name_or_id: &str) -> Result<String> {
     }
 }
 
+/// Read-only [`require_one_session`] for commands that must not mutate the store.
+pub fn require_one_session_readonly(name_or_id: &str) -> Result<String> {
+    match find_one_session_readonly(name_or_id)? {
+        Some(id) => Ok(id),
+        None => anyhow::bail!("No session found matching '{name_or_id}'"),
+    }
+}
+
 struct CalledSession {
     id: String,
     title: String,
@@ -620,21 +662,173 @@ struct SessionsCalled {
     parts: Vec<CalledSession>,
 }
 
+/// [`Session::display_title`] of a catalog row.
+fn catalog_title(row: &horon_agent_session_store::catalog::Summary) -> &str {
+    let label = row.save_label.as_deref().filter(|_| row.saved);
+    [row.custom_title.as_deref(), label, row.title.as_deref()]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|title| !title.is_empty())
+        .unwrap_or("")
+}
+
+fn metadata_display_title(meta: &horon_agent_session_store::SessionMetadata) -> String {
+    let label = meta.save_label.as_deref().filter(|_| meta.saved);
+    [meta.custom_title.as_deref(), label, meta.title.as_deref()]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|title| !title.is_empty())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Read session short name, title, and updated timestamp directly from on-disk
+/// originals without locking or repairing any derived cache files.
+fn read_session_call_meta_readonly(
+    paths: &horon_agent_session_store::SessionPaths,
+    source: &horon_agent_session_store::reader::SessionSource,
+) -> Option<(Option<String>, String, Timestamp)> {
+    use horon_agent_session_store::{KnownEventKind, SessionMetadata, reader::SourceLayout};
+    match source.layout {
+        SourceLayout::Canonical => {
+            let Ok(scan) = horon_agent_session_store::full_scan(paths, &source.session_id) else {
+                return None;
+            };
+            let selected_head = super::event_store::selected(paths, &source.session_id);
+            let head = if let Ok(Some(head)) = &selected_head {
+                Some(head)
+            } else {
+                None
+            };
+            if let Ok(graph) = super::event_store::graph_from_scan(paths, &source.session_id, &scan)
+                && let Ok(projection) = graph.replay(head)
+            {
+                let meta = projection.metadata();
+                return Some((meta.short_name.clone(), metadata_display_title(meta), meta.updated_at));
+            }
+            for event in scan.events.iter().rev() {
+                if !matches!(
+                    event.kind.known(),
+                    Some(KnownEventKind::MetadataChanged | KnownEventKind::SessionCreated)
+                ) {
+                    continue;
+                }
+                let raw_meta = match &event.payload {
+                    Some(payload) => payload.get("metadata").cloned(),
+                    None => event.payload_ref.as_ref().and_then(|reference| {
+                        let Ok(path) = paths.blob_file(&source.session_id, &reference.sha256) else {
+                            return None;
+                        };
+                        let Ok(bytes) = std::fs::read(path) else {
+                            return None;
+                        };
+                        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+                            return None;
+                        };
+                        value.get("metadata").cloned()
+                    }),
+                };
+                if let Some(raw_meta) = raw_meta
+                    && let Ok(meta) = serde_json::from_value::<SessionMetadata>(raw_meta)
+                {
+                    return Some((meta.short_name.clone(), metadata_display_title(&meta), meta.updated_at));
+                }
+            }
+            None
+        }
+        _ => {
+            let Ok(raw) = std::fs::read(&source.snapshot) else {
+                return None;
+            };
+            #[derive(serde::Deserialize)]
+            struct SnapshotMeta {
+                #[serde(default)]
+                short_name: Option<String>,
+                #[serde(default)]
+                custom_title: Option<String>,
+                #[serde(default)]
+                title: Option<String>,
+                #[serde(default)]
+                save_label: Option<String>,
+                #[serde(default)]
+                saved: bool,
+                #[serde(default)]
+                updated_at: Option<Timestamp>,
+            }
+            let Ok(meta) = serde_json::from_slice::<SnapshotMeta>(&raw) else {
+                return None;
+            };
+            let label = meta.save_label.as_deref().filter(|_| meta.saved);
+            let title = [meta.custom_title.as_deref(), label, meta.title.as_deref()]
+                .into_iter()
+                .flatten()
+                .map(str::trim)
+                .find(|title| !title.is_empty())
+                .unwrap_or("")
+                .to_string();
+            let updated_at = meta.updated_at.unwrap_or_else(|| Timestamp::from(source.modified));
+            Some((meta.short_name, title, updated_at))
+        }
+    }
+}
+
 fn sessions_called(name: &str) -> Result<SessionsCalled> {
+    sessions_called_mode(name, false)
+}
+
+fn sessions_called_mode(name: &str, read_only: bool) -> Result<SessionsCalled> {
     let mut found = SessionsCalled::default();
     let paths = store_paths()?;
     if !paths.root().exists() {
         return Ok(found);
     }
     let query = normalize_resume_lookup_text(name);
+    // The catalog holds what is asked for here in one file, while opening each
+    // session took seconds with a few thousand of them. Read-only callers only
+    // read an already-published catalog without locking or repairing caches.
+    let mut listed: HashMap<_, _> = if read_only {
+        horon_agent_session_store::catalog::cached_rows_readonly(&paths)
+            .into_iter()
+            .collect()
+    } else {
+        match horon_agent_session_store::catalog::list_with_skipped(&paths, <_>::default()) {
+            Ok(listing) => listing
+                .rows
+                .into_iter()
+                .map(|row| (row.session_id.clone(), row))
+                .collect(),
+            Err(error) => {
+                crate::logging::warn(&format!("Session catalog not read, opening every session: {error}"));
+                HashMap::new()
+            }
+        }
+    };
     for source in horon_agent_session_store::reader::sources(&paths)? {
         let stem = source.session_id.as_str();
-        let Ok(session) = Session::load_startup_stub(stem).or_else(|_| Session::load(stem)) else {
-            continue;
+        let from_id = extract_session_name(stem);
+        // An imported session has a name its id does not show.
+        let row = listed.remove(&source.session_id).filter(|_| from_id.is_some());
+        let loaded = if let Some(row) = row {
+            Some((None, catalog_title(&row).to_string(), row.updated_at))
+        } else if read_only {
+            read_session_call_meta_readonly(&paths, &source)
+        } else if let Ok(session) = Session::load_startup_stub(stem).or_else(|_| Session::load(stem)) {
+            let title = session.display_title().unwrap_or("").to_string();
+            Some((session.short_name, title, session.updated_at))
+        } else {
+            None
         };
-        let named = extract_session_name(stem).is_some_and(|short| short == name);
-        let title = normalize_resume_lookup_text(session.display_title().unwrap_or(""));
-        let list = if named || session.short_name.as_deref() == Some(name) {
+        let (short_name, display_title, updated_at) = match loaded {
+            Some(meta) => meta,
+            // A damaged, torn-tail, or unreadable session whose ID carries this
+            // short name must stay addressable and participate in ambiguity checks.
+            None if from_id == Some(name) => (None, String::new(), Timestamp::from(source.modified)),
+            None => continue,
+        };
+        let title = normalize_resume_lookup_text(&display_title);
+        let list = if from_id == Some(name) || short_name.as_deref() == Some(name) {
             &mut found.names
         } else if query.is_empty() || !title.contains(&query) {
             continue;
@@ -645,8 +839,8 @@ fn sessions_called(name: &str) -> Result<SessionsCalled> {
         };
         list.push(CalledSession {
             id: stem.to_string(),
-            title: session.display_title().unwrap_or("").to_string(),
-            updated_at: session.updated_at,
+            title: display_title,
+            updated_at,
         });
     }
     Ok(found)

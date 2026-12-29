@@ -1,6 +1,95 @@
 use super::*;
+use crate::restricted_paths::Withheld;
 
 pub(super) const MAX_GREP_CONTEXT_LINES: usize = 20;
+
+/// `input` with the options of the `Grep` tool other agents have (`-n`, `-i`,
+/// `-C`, `output_mode`) under the names they have here.
+///
+/// That tool always reads its pattern as a regex, so one of these options makes
+/// the search a regex unless the call says otherwise. What has no counterpart
+/// (`multiline: true`) stays, to be refused by name.
+pub(super) fn settle_grep_options(mut input: Value) -> Value {
+    const OPTIONS: [&str; 7] = ["-n", "-i", "-A", "-B", "-C", "output_mode", "head_limit"];
+    let Some(sent) = input.as_object_mut() else {
+        return input;
+    };
+    if !sent
+        .get("mode")
+        .and_then(Value::as_str)
+        .is_none_or(|mode| mode == "grep")
+    {
+        return input;
+    }
+    for (option, without) in [("offset", json!(0)), ("multiline", json!(false))] {
+        if sent.get(option) == Some(&without) {
+            sent.remove(option);
+        }
+    }
+    if !OPTIONS.iter().any(|option| sent.contains_key(*option)) {
+        return input;
+    }
+    if sent.get("-n").is_some_and(Value::is_boolean) {
+        sent.remove("-n");
+    }
+    let regex_setting = match sent.get("regex") {
+        None => {
+            sent.insert("regex".to_string(), json!(true));
+            Some(true)
+        }
+        Some(Value::Bool(flag)) => Some(*flag),
+        Some(_) => None,
+    };
+    if let Some(ignore_case) = sent.get("-i").and_then(Value::as_bool) {
+        sent.remove("-i");
+        if ignore_case && let Some(regex) = regex_setting {
+            let mut applied = false;
+            for name in ["query", "pattern"] {
+                if let Some(Value::String(query)) = sent.get_mut(name) {
+                    let trimmed = query.trim_end_matches(['\n', '\r']);
+                    if !trimmed.is_empty() {
+                        *query = if regex {
+                            format!("(?i){trimmed}")
+                        } else {
+                            format!("(?i){}", regex::escape(trimmed))
+                        };
+                        applied = true;
+                    }
+                }
+            }
+            if applied {
+                sent.insert("regex".to_string(), json!(true));
+            }
+        }
+    }
+    for (option, name) in [("-B", "before"), ("-A", "after")] {
+        if let Some(lines) = sent.remove(option) {
+            sent.entry(name.to_string()).or_insert(lines);
+        }
+    }
+    if let Some(around) = sent.remove("-C") {
+        sent.entry("before").or_insert_with(|| around.clone());
+        sent.entry("after").or_insert(around);
+    }
+    match sent.get("output_mode").and_then(Value::as_str) {
+        Some("files_with_matches") => {
+            sent.remove("output_mode");
+            sent.entry("paths_only").or_insert(json!(true));
+        }
+        // Every answer opens with the count.
+        Some("content" | "count") => {
+            sent.remove("output_mode");
+        }
+        _ => {}
+    }
+    // There, 0 asks for everything.
+    if let Some(limit) = sent.remove("head_limit")
+        && limit != json!(0)
+    {
+        sent.entry("max_regions").or_insert(limit);
+    }
+    input
+}
 
 struct ResolvedSearchScope {
     root: Option<String>,
@@ -97,7 +186,81 @@ pub(super) fn regex_fallback(query: &str) -> (String, bool, Option<String>) {
         }
     }
 
-    (query.to_string(), false, Some(note(query, &reason, "literally")))
+    let literal = query
+        .strip_prefix("(?i)")
+        .filter(|rest| !rest.is_empty())
+        .unwrap_or(query);
+    (literal.to_string(), false, Some(note(query, &reason, "literally")))
+}
+
+/// Whether text that is nowhere to be found was probably meant as a regex.
+///
+/// Only for what code seldom spells out: `foo.rs` or `call(x)` stay text.
+pub(super) fn reads_as_regex(query: &str) -> bool {
+    let marks = [
+        "|", ".*", ".+", "\\b", "\\s", "\\w", "\\d", "\\.", "\\(", "\\[", "\\{", "[^", "[a-", "[A-", "[0-", "(?",
+    ];
+    (query.starts_with('^') || query.ends_with('$') || marks.iter().any(|mark| query.contains(mark)))
+        && regex::Regex::new(query).is_ok_and(|pattern| !pattern.is_match("") && !pattern.is_match("\x00"))
+}
+
+/// What a search that found nothing went through, since "0 matches" alone reads
+/// as the text being nowhere.
+pub(super) fn searched_note(args: &GrepArgs, searched: usize, skipped_binary: usize, withheld: &Withheld) -> String {
+    let mut note = format!("searched: {searched} files");
+    if args.file.is_some() {
+        if skipped_binary > 0 {
+            note.push_str("; it is binary");
+        } else if searched == 0
+            && let Some(file_type) = args.file_type.as_deref()
+        {
+            note.push_str(&format!("; it does not fit type `{file_type}`"));
+        }
+    } else {
+        let filters: Vec<String> = [("glob", &args.glob), ("type", &args.file_type)]
+            .into_iter()
+            .filter_map(|(name, value)| value.as_ref().map(|value| format!("{name} `{value}`")))
+            .collect();
+        if searched == 0 && skipped_binary > 0 {
+            note.push_str(&format!("; skipped {skipped_binary} binary files"));
+        } else if searched == 0 && !filters.is_empty() && !withheld.any() {
+            note.push_str(&format!("; none fits {}", filters.join(" and ")));
+        }
+        let left_out: Vec<&str> = [
+            (args.hidden, "hidden (`hidden`)"),
+            (args.no_ignore, "ignored (`no_ignore`)"),
+        ]
+        .into_iter()
+        .filter_map(|(included, files)| (!included).then_some(files))
+        .collect();
+        if !left_out.is_empty() {
+            note.push_str(&format!("; left out: {} files", left_out.join(" and ")));
+        }
+    }
+    if args.query.contains('\n') {
+        note.push_str("; a match lies within one line, and the text searched for spans several");
+    }
+    note.push_str(withheld.note());
+    note
+}
+
+/// The files `args` covers, for [`searched_note`].
+pub(super) fn scope_of(args: FindArgs) -> GrepArgs {
+    GrepArgs {
+        query: String::new(),
+        regex: false,
+        file_type: args.file_type,
+        paths_only: args.paths_only,
+        hidden: args.hidden,
+        no_ignore: args.no_ignore,
+        path: args.path,
+        file: args.file,
+        glob: args.glob,
+    }
+}
+
+pub(super) fn literal_note(query: &str) -> String {
+    format!("[The text '{query}' is nowhere; searched it as a regex, which takes `regex: true`]")
 }
 
 fn note(query: &str, error: &str, how: &str) -> String {
@@ -254,6 +417,8 @@ pub(super) fn build_grep_args(params: &AgentGrepInput, ctx: &ToolContext) -> Res
         .query
         .clone()
         .ok_or_else(|| anyhow::anyhow!("agentgrep grep requires 'query'"))?;
+    // Copied with the end of its line, which no line holds.
+    let query = query.trim_end_matches(['\n', '\r']).to_string();
     if query.is_empty() {
         anyhow::bail!("agentgrep grep requires a non-empty 'query'");
     }

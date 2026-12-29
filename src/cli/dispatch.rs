@@ -425,7 +425,7 @@ pub(crate) async fn run_main(mut args: Args, standalone: bool) -> Result<()> {
             super::cloud_move::run_cli(subcmd)?;
         }
         Some(Command::Pair { list, revoke }) => commands::run_pair_command(list, revoke)?,
-        Some(Command::Permissions) => commands::run_permissions_command()?,
+        Some(Command::Permissions(args)) => commands::run_permissions_command(args.command)?,
         Some(Command::ApiCredentials(args)) => super::api_credentials::run(args.action)?,
         Some(Command::Approvals { action }) => match action {
             ApprovalsCommand::Resolve {
@@ -1114,7 +1114,9 @@ async fn spawn_server_with_lifetime(
         cmd.arg("--model").arg(model);
     }
     cmd.args(serve_subcommand_args(lifetime, std::process::id()));
-    cmd.stdout(Stdio::null()).stderr(Stdio::piped());
+    // The terminal stays the client's: a server that kept it open would hand it
+    // on to every program it starts.
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
 
     // The platform reports readiness through an inherited pipe where it can pass
     // a descriptor, and polls the listener where it cannot.

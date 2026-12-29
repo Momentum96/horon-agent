@@ -423,3 +423,87 @@ fn migrate_dry_run_into_fresh_home_succeeds_without_creating_sessions_dir() {
         "dry-run must not create the destination sessions directory"
     );
 }
+
+/// A damaged session tells how to save it, and saving it says how to go on.
+/// A log with nothing readable leaves no empty folder behind.
+#[test]
+fn a_damaged_session_says_how_to_save_the_readable_part() {
+    let sandbox = Sandbox::new("salvage");
+    let home = sandbox.home("a");
+    write_legacy(&home, "old");
+    assert_ok(&sandbox.migrate(&home, "old"));
+    let log = event_log(&home, "old");
+    let mut bytes = fs::read(&log).expect("log");
+    bytes.extend_from_slice(b"not a record\n");
+    fs::write(&log, &bytes).expect("damage");
+    let output = sandbox.home("out");
+    let recover = |name: &str| {
+        let output = output.join(name);
+        let result = sandbox.run(
+            &home,
+            &[
+                "session",
+                "recover-to",
+                "old",
+                "--output",
+                output.to_str().expect("utf-8 path"),
+            ],
+        );
+        (output, result)
+    };
+
+    assert_refused(&sandbox.run(&home, &["--resume", "old"]), "recover-to old");
+    let (saved, result) = recover("saved");
+    assert_ok(&result);
+    let said = String::from_utf8_lossy(&result.stdout).into_owned();
+    assert!(said.contains("to go on with the recovered copy"), "{said}");
+    fs::remove_dir_all(home.join("sessions").join("old")).expect("set aside");
+    fs::rename(saved.join("old"), home.join("sessions").join("old")).expect("put back");
+    assert_ok(&sandbox.run(&home, &["session", "doctor"]));
+
+    fs::write(&log, b"not a record\n").expect("damage");
+    let (nothing, result) = recover("nothing");
+    assert_refused(&result, "nothing of session old was recovered");
+    assert!(!nothing.exists());
+}
+
+#[test]
+fn the_piped_session_list_shows_the_name_a_session_was_given() {
+    let sandbox = Sandbox::new("renamed");
+    let home = sandbox.home("home");
+    write_legacy(&home, "named");
+    assert_ok(&sandbox.run(&home, &["session", "migrate", "named", "--apply"]));
+    assert_ok(&sandbox.run(&home, &["session", "rename", "named", "Quarterly report"]));
+    let listed = sandbox.run(&home, &["--resume"]);
+    assert_ok(&listed);
+    assert!(stdout(&listed).contains("named\tQuarterly report\t"), "{listed:?}");
+}
+
+/// The store's own refusal speaks of a writer, which says nothing about what
+/// to close.
+#[test]
+fn changing_an_open_session_says_that_it_is_open() {
+    let sandbox = Sandbox::new("open");
+    let home = sandbox.home("home");
+    write_legacy(&home, "open");
+    assert_ok(&sandbox.run(&home, &["session", "migrate", "open", "--apply"]));
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(home.join("sessions").join("open").join(".writer.lock"))
+        .expect("lock file");
+    lock.lock().expect("hold the session");
+    let folder = home.to_str().expect("utf-8 path");
+    for change in [
+        &["session", "rename", "open", "new name", "--json"][..],
+        &["session", "move", "open", folder, "--apply"],
+        &["session", "archive", "open", "--json"],
+        &["session", "restore", "open", "--json"],
+        &["session", "delete", "open", "--yes", "--json"],
+    ] {
+        let output = sandbox.run(&home, change);
+        assert_refused(&output, "the session is open in horon-tui");
+        assert!(!stderr(&output).contains("writer"), "{output:?}");
+    }
+}

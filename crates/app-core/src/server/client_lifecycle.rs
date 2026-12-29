@@ -1877,6 +1877,9 @@ pub(super) async fn handle_client(
                         if was_warm && client_session_id == pre_resume_session_id {
                             prewarm_task = Some(spawn_deferred_prewarm(&agent));
                         }
+                        if let Ok(guard) = agent.try_lock() {
+                            registry = guard.registry();
+                        }
                         *client_session_id_for_events
                             .write()
                             .unwrap_or_else(|e| e.into_inner()) = client_session_id.clone();
@@ -2025,7 +2028,11 @@ pub(super) async fn handle_client(
                         &client_connection_id,
                         client_event_tx.clone(),
                         options.protocol_version,
-                        options.task_transcript,
+                        match (options.task_events, options.task_transcript) {
+                            (true, _) => crate::tool::acp_session::Detail::Tools,
+                            (false, true) => crate::tool::acp_session::Detail::Text,
+                            (false, false) => crate::tool::acp_session::Detail::None,
+                        },
                     );
                     acp_installation = Some((client_session_id.clone(), token));
                     if crate::tool::client_bridge::serves_client_methods(&options.client_capabilities) {
@@ -2189,6 +2196,9 @@ pub(super) async fn handle_client(
                 .await?;
                 if client_session_id != pre_resume_session_id {
                     provisional_session = false;
+                }
+                if let Ok(guard) = agent.try_lock() {
+                    registry = guard.registry();
                 }
                 *client_session_id_for_events
                     .write()
@@ -2537,9 +2547,11 @@ pub(super) async fn handle_client(
                         return Ok((data, "Provider model catalog refreshed.".into()));
                     }
                     if parsed == horon_agent_harness_api::RuntimeCommand::Mcp {
-                        let directory = agent.try_lock().map_err(|_| anyhow::anyhow!("Session is busy. Retry /mcp after the current turn."))?
-                            .working_dir().map(std::path::PathBuf::from);
-                        return super::runtime_commands::mcp::inspect(directory.as_deref(), &args).await;
+                        let (directory, registry) = {
+                            let agent = agent.try_lock().map_err(|_| anyhow::anyhow!("Session is busy. Retry /mcp after the current turn."))?;
+                            (agent.working_dir().map(std::path::PathBuf::from), agent.registry())
+                        };
+                        return super::runtime_commands::mcp::inspect(directory.as_deref(), &registry, &args).await;
                     }
                     if parsed == horon_agent_harness_api::RuntimeCommand::Swarm {
                         if let Some(enabled) = super::runtime_commands::boolean_action(&args, swarm_enabled, false)? {
@@ -2859,7 +2871,7 @@ pub(super) async fn handle_client(
                 iso_apply,
                 output_schema,
                 allowed_tools,
-                source_session, shared_context,
+                disallowed_tools, source_session, shared_context,
             } => {
                 let Some(spawn_mode) = parse_swarm_spawn_mode(id, spawn_mode, &client_event_tx) else {
                     return Ok(());
@@ -2876,7 +2888,7 @@ pub(super) async fn handle_client(
                     label,
                     isolation,
                     iso_apply,
-                    super::comm_session::SpawnExtras { output_schema, allowed_tools, source_session, shared_context },
+                    super::comm_session::SpawnExtras { output_schema, allowed_tools, disallowed_tools, source_session, shared_context },
                     &client_event_tx,
                     &sessions,
                     &global_session_id,
@@ -3753,6 +3765,7 @@ async fn start_processing_message(
         }) as super::foreground_state::InsertionCallback
     });
     let agent = Arc::clone(agent);
+    let autoreview_members = Arc::clone(swarm.members);
     let tx = super::state::session_event_fanout_sender_with_fallback(
         client_session_id.to_string(),
         Arc::clone(swarm.members),
@@ -3915,9 +3928,16 @@ async fn start_processing_message(
         // turn's task still waits for the agent this task keeps until the idle
         // state is out (close), so its `running` cannot precede this turn's
         // idle.
+        let succeeded = result.is_ok();
+        let autoreview = succeeded
+            .then(|| super::autoreview::prepare(&agent, autoreview_members))
+            .flatten();
         let _ = done_tx.send((id, result, completion_report));
         let _ = tx.send(terminal_event);
         foreground.close(agent).await;
+        if let Some(pending) = autoreview {
+            tokio::spawn(pending.start());
+        }
     }));
 }
 

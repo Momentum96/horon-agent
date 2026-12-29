@@ -15,8 +15,9 @@
 use ratatui::layout::Alignment;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
+use crate::columns::columns;
 use crate::theme::changes::RowStyle;
 
 /// One character, the columns it takes, and the style of the span it came from.
@@ -294,6 +295,47 @@ pub fn wrap_indented(line: &Line<'static>, width: usize, indent: usize) -> Vec<L
     rows
 }
 
+/// Break the text of a table cell into rows of at most `width` columns, each
+/// with the columns it fills.
+///
+/// Unlike [`wrap_indented`] the blank a row breaks at is not drawn: the cell is
+/// padded to its column afterwards, and a blank left at either end would move
+/// aligned text off its edge.
+pub(crate) fn wrap_cell(line: &Line<'static>, width: usize) -> Vec<(Line<'static>, usize)> {
+    let width = width.max(1);
+    let mut cells: Cells = Vec::new();
+    fill(&mut cells, line);
+    let blank = |cell: &Cell| cell.0.is_whitespace();
+    let mut rows = Vec::new();
+    let mut start = 0;
+    loop {
+        start += cells[start..].iter().take_while(|cell| blank(cell)).count();
+        let (mut end, mut used, mut space) = (start, 0, None);
+        while let Some(cell) = cells.get(end) {
+            if blank(cell) {
+                space = Some(end);
+            }
+            if used > 0 && used + cell.1 > width {
+                break;
+            }
+            used += cell.1;
+            end += 1;
+        }
+        if end < cells.len() {
+            end = space.unwrap_or(end);
+        }
+        let drawn = end - cells[start..end].iter().rev().take_while(|cell| blank(cell)).count();
+        let columns = cells[start..drawn].iter().map(|cell| cell.1).sum();
+        if drawn > start || rows.is_empty() {
+            rows.push((row_of(&cells[start..drawn], line, 0, 0), columns));
+        }
+        if end >= cells.len() {
+            return rows;
+        }
+        start = end;
+    }
+}
+
 /// Wrap a rendered block, keeping every line's own indent and sides.
 #[cfg(test)]
 pub fn wrap_rows(lines: Vec<Indented>, width: u16) -> Vec<Line<'static>> {
@@ -557,8 +599,8 @@ fn line_height(measure: &mut MeasureCells, line: &Indented, width: usize) -> usi
             column += text.len();
         } else {
             let cleaned = crate::look::strip_ansi_escapes(text);
-            for character in cleaned.chars() {
-                push_measure(measure, &mut column, character);
+            for (character, width) in columns(&cleaned) {
+                push_measure(measure, &mut column, character, width);
             }
         }
     }
@@ -584,8 +626,8 @@ fn str_height(measure: &mut MeasureCells, text: &str, inner: usize, indent: usiz
         column = text.len();
     } else {
         let cleaned = crate::look::strip_ansi_escapes(text);
-        for character in cleaned.chars() {
-            push_measure(measure, &mut column, character);
+        for (character, width) in columns(&cleaned) {
+            push_measure(measure, &mut column, character, width);
         }
     }
     if column <= limit {
@@ -598,7 +640,7 @@ fn str_height(measure: &mut MeasureCells, text: &str, inner: usize, indent: usiz
 const TAB: usize = 4;
 
 /// Append `character`'s measurement cell for height-only counting.
-fn push_measure(measure: &mut MeasureCells, column: &mut usize, character: char) {
+fn push_measure(measure: &mut MeasureCells, column: &mut usize, character: char, width: usize) {
     match character {
         '\t' => {
             let pad = TAB - *column % TAB;
@@ -607,22 +649,21 @@ fn push_measure(measure: &mut MeasureCells, column: &mut usize, character: char)
         }
         character if character.is_control() => {}
         character => {
-            let width = UnicodeWidthChar::width(character).unwrap_or(0);
             measure.push((character.is_whitespace(), u8::try_from(width).unwrap_or(2)));
             *column += width;
         }
     }
 }
 
-/// Append `character` as the cells a terminal really shows, `column` being the
-/// columns already filled on this line.
+/// Append `character`, `width` columns wide, as the cells a terminal really
+/// shows, `column` being the columns already filled on this line.
 ///
 /// A tab becomes spaces up to the next stop and any other control character (a
 /// carriage return, an escape) is dropped. The terminal acts on those instead
 /// of printing them: a tab jumps the cursor and a carriage return sends it back
 /// to the first column, so a row holding one moved a card's edges off the
 /// columns it was measured for.
-fn push_cell(cells: &mut Cells, column: &mut usize, character: char, style: Style) {
+fn push_cell(cells: &mut Cells, column: &mut usize, character: char, width: usize, style: Style) {
     match character {
         '\t' => {
             let pad = TAB - *column % TAB;
@@ -631,7 +672,6 @@ fn push_cell(cells: &mut Cells, column: &mut usize, character: char, style: Styl
         }
         character if character.is_control() => {}
         character => {
-            let width = UnicodeWidthChar::width(character).unwrap_or(0);
             cells.push((character, width, style));
             *column += width;
         }
@@ -654,11 +694,11 @@ fn fill(cells: &mut Cells, line: &Line<'static>) -> (usize, bool) {
             column += text.len();
         } else {
             let cleaned = crate::look::strip_ansi_escapes(text);
-            for character in cleaned.chars() {
+            for (character, width) in columns(&cleaned) {
                 if !character.is_ascii() {
                     ascii_only = false;
                 }
-                push_cell(cells, &mut column, character, span.style);
+                push_cell(cells, &mut column, character, width, span.style);
             }
         }
     }
@@ -678,11 +718,11 @@ fn fill_row(cells: &mut Cells, style: Style, text: &str) -> (usize, bool) {
     let mut column = 0;
     let mut ascii_only = true;
     let cleaned = crate::look::strip_ansi_escapes(text);
-    for character in cleaned.chars() {
+    for (character, width) in columns(&cleaned) {
         if !character.is_ascii() {
             ascii_only = false;
         }
-        push_cell(cells, &mut column, character, style);
+        push_cell(cells, &mut column, character, width, style);
     }
     (column, ascii_only)
 }
@@ -801,6 +841,11 @@ fn break_rows(cells: &[Cell], width: usize, indent: usize, mut row: impl FnMut(R
     count
 }
 
+/// Whether `span` is one bar of a block quote: a thin rail and a blank.
+fn is_quote_bar(span: &Span<'_>) -> bool {
+    matches!(span.content.as_ref(), "▏ " | "| ")
+}
+
 /// One row of cells, with adjacent cells of the same style in one span.
 ///
 /// `lead` columns are spent in front of the cells, which is where a continuation
@@ -810,8 +855,17 @@ fn row_of(cells: &[Cell], line: &Line<'static>, index: usize, lead: usize) -> Li
     #[cfg(test)]
     built::note();
     let mut spans: Vec<Span<'static>> = Vec::with_capacity(usize::from(lead > 0) + usize::from(!cells.is_empty()));
-    if lead > 0 {
-        spans.push(padding(lead));
+    let mut blank = lead;
+    // The bars of a quote stand in front of every row of it.
+    for bar in line.spans.iter().take_while(|span| is_quote_bar(span)) {
+        if blank < 2 {
+            break;
+        }
+        spans.push(bar.clone());
+        blank -= 2;
+    }
+    if blank > 0 {
+        spans.push(padding(blank));
     }
     let mut i = 0;
     while i < cells.len() {

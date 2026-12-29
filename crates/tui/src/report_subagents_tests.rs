@@ -122,3 +122,35 @@ fn a_long_value_wraps_under_its_value_column() {
 fn an_answer_without_role_data_keeps_the_daemons_words() {
     assert!(Report::from_answer(RuntimeCommand::Subagents, &json!({}), LIST_MESSAGE).is_none());
 }
+
+#[test]
+fn role_notes_from_daemon_data_are_rendered_under_the_role() {
+    let data = json!({
+        "name": "reviewer", "source": "user", "path": "/x/reviewer.md", "builtin": false,
+        "description": "Reviews a change",
+        "tools": ["read", "Glob"],
+        "without": ["write", "edit", "bash"],
+        "notes": [
+            "\"Glob\" gives a `task` subagent nothing: it has no such tool"
+        ],
+        "model": null, "model_from": "parent",
+        "effort": null, "effort_from": "parent",
+    });
+    let report = Report::from_answer(RuntimeCommand::Subagents, &data, "reviewer (user): Reviews a change").unwrap();
+    let en_rows = drawn(&report, 120, Language::En);
+    assert!(
+        en_rows.iter().any(|row| row.contains("without  write, edit, bash")),
+        "{en_rows:?}"
+    );
+    assert!(
+        en_rows
+            .iter()
+            .any(|row| row.contains("\"Glob\" gives a `task` subagent nothing")),
+        "{en_rows:?}"
+    );
+    let ko_rows = drawn(&report, 120, Language::Ko);
+    assert!(
+        ko_rows.iter().any(|row| row.contains("제외 도구  write, edit, bash")),
+        "{ko_rows:?}"
+    );
+}

@@ -27,7 +27,8 @@ mod skills_cli;
 mod thoughts;
 mod tool_preview;
 
-pub use ambient_cli::{AmbientSubcommand, run_ambient_command, run_permissions_command};
+pub(crate) use ambient_cli::run_permissions_command;
+pub use ambient_cli::{AmbientSubcommand, run_ambient_command};
 pub(crate) use server_stop::run_server_stop_command;
 pub(crate) use session_delete::run_session_delete_command;
 pub(crate) use session_move::run_session_move_command;
@@ -757,16 +758,18 @@ fn write_private_output_file(path: &std::path::Path, bytes: &[u8]) -> Result<()>
 
     crate::restricted_paths::refuse_special_output(path)?;
     if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
+        std::fs::create_dir_all(parent).with_context(|| format!("failed to create {}", parent.display()))?;
     }
     let mut options = horon_agent_platform::fs::no_follow_open_options();
     options.write(true).create(true).truncate(true);
     horon_agent_platform::fs::request_owner_only_mode(&mut options);
-    let mut file = options.open(path)?;
-    horon_agent_platform::fs::set_permissions_owner_only_file(&file)?;
-    file.write_all(bytes)?;
-    file.flush()?;
-    Ok(())
+    let write = || {
+        let mut file = options.open(path)?;
+        horon_agent_platform::fs::set_permissions_owner_only_file(&file)?;
+        file.write_all(bytes)?;
+        file.flush()
+    };
+    write().with_context(|| format!("failed to write {}", path.display()))
 }
 
 fn write_redacted_memory_export(entries: &mut [memory::MemoryEntry], output: &std::path::Path) -> Result<usize> {
@@ -858,6 +861,8 @@ pub(super) async fn wait_for_cold_cache_mcp_tools(registry: &crate::tool::Regist
     use crate::tool::McpConnection;
 
     let cold_servers = cold_cache_mcp_servers();
+    // What this run goes without, which nothing else would say.
+    crate::unusable_files::warn_on_stderr(crate::unusable_files::Kind::Mcp);
     if cold_servers.is_empty() {
         return;
     }

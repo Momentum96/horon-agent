@@ -38,10 +38,8 @@ pub const JUDGE_ROLE: ModelRole = ModelRole::Judge;
 
 /// What one successful judgment attempt produced.
 ///
-/// Usage is carried rather than dropped so a caller can account for the tokens a
-/// judgment spent. Nothing here writes a spend ledger: this build has none for
-/// side tasks, and inventing one for judgments alone would report a partial
-/// total as if it were whole.
+/// Usage is recorded in [`crate::side_usage`] when the attempt completes and
+/// carried here so a caller can inspect what the judgment spent.
 #[derive(Debug, Clone)]
 pub struct JudgeOutcome {
     /// The typed answers, already validated against the request.
@@ -226,6 +224,7 @@ pub async fn judge_with(
             .complete_simple_with_usage(&prompt, JudgeRequest::SYSTEM)
             .await
             .map_err(backend_error)?;
+        crate::side_usage::record(judge_provider.as_ref(), &usage);
         Ok::<_, JudgeError>((judge_provider.model(), reply, usage))
     };
 

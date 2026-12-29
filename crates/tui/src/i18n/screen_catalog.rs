@@ -9,6 +9,8 @@ use horon_agent_tool_types::Language;
 /// Typed keys for the redesigned screen's strings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ScreenKey {
+    /// A `SKILL.md` that `/skills` cannot list.
+    SkillUnusable,
     /// A tool call whose arguments are still arriving.
     ToolStatePreparing,
     /// A running call the reader stopped with the turn.
@@ -160,6 +162,8 @@ pub enum ScreenKey {
     NoticeSessionStarted,
     /// Transcript notice when an existing session is resumed; `{id}` is the session id.
     NoticeSessionResumed,
+    /// Transcript warning when the session's folder is gone; `{dir}` and `{id}` are filled in.
+    NoticeSessionFolderGone,
     /// Transcript notice when messages stayed queued in the session left behind; `{n}` is the count.
     NoticeSessionLeftWaiting,
     /// Transcript notice when `/todos` opens without a daemon list revision.
@@ -258,6 +262,7 @@ pub enum ScreenKey {
 impl ScreenKey {
     /// Every key, for the test that every language has every string.
     pub const ALL: &'static [Self] = &[
+        Self::SkillUnusable,
         Self::ToolStatePreparing,
         Self::ToolStateCancelled,
         Self::ToolStateEnded,
@@ -336,6 +341,7 @@ impl ScreenKey {
         Self::NoticeSessionEmpty,
         Self::NoticeSessionStarted,
         Self::NoticeSessionResumed,
+        Self::NoticeSessionFolderGone,
         Self::NoticeSessionLeftWaiting,
         Self::NoticeTodoNoRevision,
         Self::ForkPreviewTitle,
@@ -826,6 +832,22 @@ pub const fn lookup(lang: Language, key: ScreenKey) -> Option<&'static str> {
         (L::Zh, K::NoticeSessionResumed) => "已恢复会话: {id}",
         (L::Es, K::NoticeSessionResumed) => "sesión reanudada {id}",
 
+        (L::En, K::NoticeSessionFolderGone) => {
+            "the folder of this session no longer exists: {dir}\nif you renamed it, leave with /quit and run: horon session move {id} <new folder> --apply"
+        }
+        (L::Ko, K::NoticeSessionFolderGone) => {
+            "이 세션의 폴더가 더 이상 없습니다: {dir}\n이름을 바꿨다면 /quit으로 나간 뒤 실행하세요: horon session move {id} <새 폴더> --apply"
+        }
+        (L::Jp, K::NoticeSessionFolderGone) => {
+            "このセッションのフォルダはもうありません: {dir}\n名前を変えた場合は /quit で終了して実行してください: horon session move {id} <新しいフォルダ> --apply"
+        }
+        (L::Zh, K::NoticeSessionFolderGone) => {
+            "此会话的文件夹已不存在: {dir}\n如果改过名，请用 /quit 退出后运行: horon session move {id} <新文件夹> --apply"
+        }
+        (L::Es, K::NoticeSessionFolderGone) => {
+            "la carpeta de esta sesión ya no existe: {dir}\nsi la renombraste, sal con /quit y ejecuta: horon session move {id} <carpeta nueva> --apply"
+        }
+
         (L::En, K::NoticeSessionLeftWaiting) => "{n} message(s) sent into the session you left stay with that session",
         (L::Ko, K::NoticeSessionLeftWaiting) => "이전 세션에 보낸 메시지 {n}건은 그 세션에 남습니다",
         (L::Jp, K::NoticeSessionLeftWaiting) => "離れたセッションへ送ったメッセージ {n} 件はそのセッションに残ります",
@@ -916,11 +938,11 @@ pub const fn lookup(lang: Language, key: ScreenKey) -> Option<&'static str> {
             "el comando de shell local necesita texto: `!command` lo ejecuta y guarda la salida, `!!command` no guarda el comando ni su salida"
         }
 
-        (L::En, K::LocalShellBusy) => "local shell: a command is already running; wait for it to finish",
-        (L::Ko, K::LocalShellBusy) => "로컬 셸: 이미 실행 중인 명령이 있습니다. 끝난 뒤 다시 시도하세요",
-        (L::Jp, K::LocalShellBusy) => "ローカルシェル: すでに別のコマンドを実行中です。終了を待ってください",
-        (L::Zh, K::LocalShellBusy) => "本地 Shell：已有命令正在运行，请等待其完成",
-        (L::Es, K::LocalShellBusy) => "shell local: ya hay un comando en ejecución; espera a que termine",
+        (L::En, K::LocalShellBusy) => "local shell: a command is already running; esc stops it",
+        (L::Ko, K::LocalShellBusy) => "로컬 셸: 이미 실행 중인 명령이 있습니다. esc로 멈출 수 있습니다",
+        (L::Jp, K::LocalShellBusy) => "ローカルシェル: すでに別のコマンドを実行中です。esc で止められます",
+        (L::Zh, K::LocalShellBusy) => "本地 Shell：已有命令正在运行，按 esc 可停止",
+        (L::Es, K::LocalShellBusy) => "shell local: ya hay un comando en ejecución; esc lo detiene",
 
         (L::En, K::LocalShellBadDir) => "local shell: {dir} is not a working directory; nothing ran",
         (L::Ko, K::LocalShellBadDir) => "로컬 셸: {dir}은 작업 디렉터리가 아니므로 실행하지 않았습니다",
@@ -1145,6 +1167,12 @@ pub const fn lookup(lang: Language, key: ScreenKey) -> Option<&'static str> {
         (L::Jp, K::JobsHintNoCancel) => "ツール呼び出しジョブはこの一覧からキャンセルできません",
         (L::Zh, K::JobsHintNoCancel) => "无法从此列表中取消工具调用任务",
         (L::Es, K::JobsHintNoCancel) => "un trabajo de llamada a herramienta no puede cancelarse desde esta lista",
+
+        (L::En, K::SkillUnusable) => "skill file not used: {path}: {reason}",
+        (L::Ko, K::SkillUnusable) => "쓸 수 없는 스킬 파일: {path}: {reason}",
+        (L::Jp, K::SkillUnusable) => "使えないスキルファイル: {path}: {reason}",
+        (L::Zh, K::SkillUnusable) => "无法使用的技能文件：{path}：{reason}",
+        (L::Es, K::SkillUnusable) => "archivo de skill no utilizado: {path}: {reason}",
         // lane: gallery
     };
     Some(value)

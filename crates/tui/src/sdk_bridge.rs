@@ -28,11 +28,13 @@ mod daemon_settings;
 mod export;
 mod jobs;
 mod messages;
+mod models;
 mod notes;
 mod package_commands;
 mod reconnect;
 mod retry;
 mod runtime;
+pub(crate) mod session_list;
 mod sessions;
 mod side;
 mod skills;
@@ -358,7 +360,7 @@ fn run_worker(opened: Opened, commands: Receiver<Command>, events: Waking<Incomi
     // once here rather than per frame. A harness that does not serve the report
     // is skipped before the request, so a segment it cannot fill stays empty
     // instead of warning on every start.
-    if !report_usage(&events, &client, &session_id) {
+    if !upkeep.read_usage(&events, &client, &session_id) {
         return;
     }
     let mut held = steer::Held::default();
@@ -410,7 +412,7 @@ fn run_worker(opened: Opened, commands: Receiver<Command>, events: Waking<Incomi
             if refresh_todos && !report_todos(&events, &client, &session_id) {
                 return;
             }
-            if refresh_usage && !report_usage(&events, &client, &session_id) {
+            if refresh_usage && !upkeep.read_usage(&events, &client, &session_id) {
                 return;
             }
         }
@@ -534,6 +536,10 @@ fn run_worker(opened: Opened, commands: Receiver<Command>, events: Waking<Incomi
                         // The report names the session's file only when the
                         // harness is this machine's, which the dial knows.
                         Command::SessionInfo => runtime::session_info(&client, &session_id, dial.local).map(Some),
+                        Command::Sessions { working_dir, archived } => {
+                            let folder = working_dir.as_deref();
+                            session_list::open(&client, &session_id, folder, archived, &dial, &events).map(Some)
+                        }
                         other => serve(&client, &session_id, other),
                     };
                     if served.is_ok()
@@ -602,7 +608,7 @@ fn run_worker(opened: Opened, commands: Receiver<Command>, events: Waking<Incomi
                             }
                             if resets_session
                                 && (!report_todos(&events, &client, &session_id)
-                                    || !report_usage(&events, &client, &session_id))
+                                    || !upkeep.read_usage(&events, &client, &session_id))
                             {
                                 return;
                             }
@@ -723,21 +729,6 @@ fn report_todos(events: &Waking<Incoming>, client: &HoronAgentClient, session_id
     events.send(incoming).is_ok()
 }
 
-/// Send the spending the runtime reported, reporting whether the UI is still
-/// listening.
-///
-/// A harness that does not serve the report is silent rather than warning: the
-/// read happens on the client's own behalf, not because the user asked, and a
-/// status segment that cannot be filled is no reason to put a line in the
-/// transcript. A daemon that answers with a value nobody recorded sends an
-/// empty snapshot, which the segment hides.
-fn report_usage(events: &Waking<Incoming>, client: &HoronAgentClient, session_id: &str) -> bool {
-    match runtime::usage(client, session_id) {
-        Some(snapshot) => events.send(Incoming::Usage(snapshot)).is_ok(),
-        None => true,
-    }
-}
-
 /// What waiting on the command queue produced.
 #[derive(Debug)]
 enum CommandPoll {
@@ -779,36 +770,7 @@ fn take_command(commands: &Receiver<Command>, flowing: bool) -> CommandPoll {
 fn serve(client: &HoronAgentClient, session_id: &str, command: Command) -> Result<Option<Incoming>, Error> {
     match command {
         Command::Models => {
-            // Opening the list is the request to see what the endpoint offers
-            // now: a profile that reads its live `/models` catalog only on an
-            // explicit refresh would otherwise list just its configured models.
-            // The refresh answers with the catalog it built, which is merged
-            // into the list so a model the endpoint just reported is offered at
-            // once. A daemon that cannot refresh, or an endpoint that did not
-            // answer, still lists the catalog it has.
-            let refreshed: Vec<String> = match client.runtime_command(
-                session_id,
-                horon_agent_sdk::api::RuntimeCommand::RefreshModelList,
-                Vec::new(),
-            ) {
-                Ok(output) => runtime::refreshed_models(&output.data),
-                Err(_) => Vec::new(),
-            };
-            let (mut models, current) = client.list_models(session_id)?;
-            for model in refreshed {
-                if !models.contains(&model) {
-                    models.push(model);
-                }
-            }
-            Ok(Some(Incoming::Models { models, current }))
-        }
-        Command::Sessions { working_dir, archived } => {
-            let rows = session_rows(client, session_id, working_dir.as_deref(), archived)?;
-            Ok(Some(if archived {
-                Incoming::ArchivedSessions(rows)
-            } else {
-                Incoming::Sessions(rows)
-            }))
+            models::list(client, session_id).map(|(models, current)| Some(Incoming::Models { models, current }))
         }
         Command::Tools => client.list_tools(session_id).map(|tools| Some(Incoming::Tools(tools))),
         Command::CheckSessions(sessions) => Ok(Some(notes::sessions_checked(client, &sessions))),
@@ -898,9 +860,7 @@ fn serve(client: &HoronAgentClient, session_id: &str, command: Command) -> Resul
 fn apply(client: &HoronAgentClient, session_id: &str, command: Command) -> Result<Option<Incoming>, Error> {
     match command {
         Command::Text(text, images) => client.send_message(session_id, &text, images, None).map(|_| None),
-        Command::Model(name) => client
-            .set_model(session_id, &name)
-            .map(|()| Some(Incoming::ModelSet(name))),
+        Command::Model(name) => models::set(client, session_id, name).map(Some),
         Command::Context(crate::commands::ContextCommand::Clear) => {
             client.clear(session_id).map(|()| Some(Incoming::ContextCleared))
         }
@@ -998,57 +958,6 @@ fn picker_sessions(sessions: &mut Vec<SessionInfo>, working_dir: Option<&str>, a
             && in_directory(session, working_dir)
     });
     sessions.sort_by_key(|session| std::cmp::Reverse(activity(session)));
-}
-
-/// Read each visible session once for both its fallback label and preview.
-fn session_rows(
-    client: &HoronAgentClient,
-    current: &str,
-    working_dir: Option<&str>,
-    archived: bool,
-) -> Result<Vec<SessionRow>, Error> {
-    let mut sessions = if archived {
-        match client
-            .request(ApiRequest::ListSessions {
-                include_archived: true,
-                limit: None,
-            })?
-            .event
-        {
-            ApiEvent::Sessions { sessions } => sessions,
-            ApiEvent::Error { code, message, details } => {
-                return Err(Error::new(ErrorKind::Harness(code), message).with_details(details));
-            }
-            _ => {
-                return Err(Error::new(
-                    ErrorKind::UnexpectedReply,
-                    "the daemon did not return a session list",
-                ));
-            }
-        }
-    } else {
-        client.list_sessions()?
-    };
-    picker_sessions(&mut sessions, working_dir, archived);
-    let mut rows = Vec::with_capacity(sessions.len());
-    for session in &sessions {
-        let messages = sessions::peek(client, &session.session_id);
-        let label = match title_of(session) {
-            Some(title) => title,
-            None => match sessions::first_user_text(&messages) {
-                Some(line) => line,
-                None => session.session_id.clone(),
-            },
-        };
-        rows.push(SessionRow {
-            id: session.session_id.clone(),
-            label,
-            detail: detail(session),
-            current: session.session_id == current,
-            preview: sessions::preview(session, &messages),
-        });
-    }
-    Ok(rows)
 }
 
 /// The second column of a session row: when it was last written, or what it is

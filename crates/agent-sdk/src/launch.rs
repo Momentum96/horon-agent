@@ -369,6 +369,7 @@ pub fn launch_instance(options: &LaunchOptions) -> Result<LaunchedInstance> {
 /// Resolve the user's normal horon-agent home before a private instance overrides it.
 pub fn user_horon_agent_home() -> PathBuf {
     std::env::var_os("HORON_HOME")
+        .filter(|home| !home.to_string_lossy().trim().is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| home_dir().join(".horon"))
 }
@@ -548,21 +549,18 @@ pub fn ensure_runtime(options: &LaunchOptions, progress: &Progress<'_>) -> Resul
         // `--socket` is the global daemon-socket selector, so it has to precede
         // the subcommand. Naming it keeps the daemon on the path this function
         // waits on even when the child resolves its own default differently.
-        spawn_detached(
+        let args = [
+            OsString::from("--socket"),
+            daemon.as_os_str().to_owned(),
+            OsString::from("serve"),
+        ];
+        start(
             &horon_agent,
-            &[
-                OsString::from("--socket"),
-                daemon.as_os_str().to_owned(),
-                OsString::from("serve"),
-            ],
-        )
-        .map_err(|error| {
-            Error::new(
-                ErrorKind::LaunchFailed,
-                format!("could not start the horon-agent runtime: {error}"),
-            )
-        })?;
-        wait_for_socket(&daemon, "horon-agent runtime", options.start_timeout)?;
+            &args,
+            &daemon,
+            "horon-agent runtime",
+            options.start_timeout,
+        )?;
     }
     if api_ready {
         return Ok(());
@@ -571,13 +569,149 @@ pub fn ensure_runtime(options: &LaunchOptions, progress: &Progress<'_>) -> Resul
     let standalone_bridge = sibling_exe("horon-agent-harness-api-bridge");
     let standalone = standalone_bridge.is_file().then_some(standalone_bridge.as_path());
     let (bridge, bridge_args) = bridge_launch(&api, &horon_agent, standalone);
-    spawn_detached(&bridge, &bridge_args).map_err(|error| {
-        Error::new(
-            ErrorKind::LaunchFailed,
-            format!("could not start the harness API bridge: {error}"),
-        )
-    })?;
-    wait_for_socket(&api, "harness API bridge", options.start_timeout)
+    start(&bridge, &bridge_args, &api, "harness API bridge", options.start_timeout)
+}
+
+/// Start `program` detached and wait until it answers at `path`.
+///
+/// One that fails at once ends the wait early. Its output went nowhere, since
+/// a client must not hold the pipe of a process that outlives it, so it is run
+/// once more for the reason, such as a `config.toml` that does not parse.
+fn start(program: &Path, args: &[OsString], path: &Path, what: &str, timeout: Duration) -> Result<()> {
+    /// How long another client may take that started the same process first.
+    const RIVAL: Duration = Duration::from_millis(500);
+    let deadline = Instant::now() + timeout;
+    let failed = |text: String| Error::new(ErrorKind::LaunchFailed, text);
+    let mut child =
+        spawn_detached(program, args).map_err(|error| failed(format!("could not start the {what}: {error}")))?;
+    let mut exit = None;
+    let arrived = wait_until(timeout, || {
+        if socket_accepts(path) {
+            return Some(true);
+        }
+        if exit.is_none()
+            && let Ok(Some(status)) = child.try_wait()
+            && !status.success()
+        {
+            exit = Some((status, Instant::now()));
+        }
+        exit.is_some_and(|(_, at)| at.elapsed() > RIVAL).then_some(false)
+    });
+    if arrived == Some(true) || socket_accepts(path) {
+        return Ok(());
+    }
+    let Some((status, _)) = exit else {
+        return Err(timed_out(path, what));
+    };
+    match capture_failure_output(program, args, path) {
+        FailureCapture::SocketAccepted => Ok(()),
+        FailureCapture::RivalRunning => {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                if socket_accepts(path) {
+                    return Ok(());
+                }
+                return Err(timed_out(path, what));
+            }
+            wait_for_socket(path, what, remaining)
+        }
+        FailureCapture::Exited(reason) => Err(failed(format!(
+            "the {what} exited at once ({status}){}",
+            stderr_suffix(&reason)
+        ))),
+    }
+}
+
+enum FailureCapture {
+    SocketAccepted,
+    RivalRunning,
+    Exited(String),
+}
+
+/// What `program` writes to stderr when it fails within a few seconds.
+///
+/// Drains stderr concurrently (keeping the last 4000 bytes) so large failure
+/// output never deadlocks a small OS pipe buffer, bounds the post-exit drain so
+/// an inherited grandchild descriptor cannot hang, and returns early without
+/// killing `child` if `path` starts accepting connections.
+fn capture_failure_output(program: &Path, args: &[OsString], path: &Path) -> FailureCapture {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let Ok(mut child) = horon_agent_platform::spawn_detached_without_console_window(&mut command) else {
+        return FailureCapture::Exited(String::new());
+    };
+    let stderr = std::sync::Arc::new(Mutex::new(String::new()));
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    if let Some(mut pipe) = child.stderr.take() {
+        let stderr = std::sync::Arc::clone(&stderr);
+        std::thread::spawn(move || {
+            let _done = done_tx;
+            let mut chunk = [0_u8; 1024];
+            while let Ok(count) = pipe.read(&mut chunk) {
+                if count == 0 {
+                    break;
+                }
+                let mut captured = stderr.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                captured.push_str(&String::from_utf8_lossy(&chunk[..count]));
+                if captured.len() > 4000 {
+                    let mut keep_from = captured.len() - 4000;
+                    while !captured.is_char_boundary(keep_from) {
+                        keep_from += 1;
+                    }
+                    captured.drain(..keep_from);
+                }
+            }
+        });
+    } else {
+        drop(done_tx);
+    }
+
+    let outcome = wait_until(Duration::from_secs(3), || {
+        if socket_accepts(path) {
+            return Some(None);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => Some(Some(status)),
+            _ => None,
+        }
+    });
+    let status = match outcome {
+        Some(None) => return FailureCapture::SocketAccepted,
+        Some(Some(status)) => status,
+        None => {
+            if socket_accepts(path) {
+                return FailureCapture::SocketAccepted;
+            }
+            horon_agent_platform::process::terminate_child(&mut child);
+            match done_rx.recv_timeout(Duration::from_millis(150)) {
+                Ok(()) | Err(_) => {}
+            }
+            let captured = stderr.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+            return FailureCapture::Exited(captured);
+        }
+    };
+    match done_rx.recv_timeout(Duration::from_millis(200)) {
+        Ok(()) | Err(_) => {}
+    }
+    if socket_accepts(path) {
+        return FailureCapture::SocketAccepted;
+    }
+    let captured = stderr.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+    if status.success() || is_existing_instance_stderr(&captured) {
+        return FailureCapture::RivalRunning;
+    }
+    FailureCapture::Exited(captured)
+}
+
+fn is_existing_instance_stderr(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("another horon-agent server process is already running")
+        || lower.contains("refusing to replace active server socket")
+        || lower.contains("another bridge already owns")
 }
 
 /// Arguments that start the harness API bridge on exactly `api`.
@@ -606,7 +740,7 @@ fn bridge_launch(api: &Path, horon_agent: &Path, standalone: Option<&Path>) -> (
     }
 }
 
-fn spawn_detached(program: &Path, args: &[OsString]) -> std::io::Result<()> {
+fn spawn_detached(program: &Path, args: &[OsString]) -> std::io::Result<Child> {
     let mut command = Command::new(program);
     command
         .args(args)
@@ -620,15 +754,24 @@ fn spawn_detached(program: &Path, args: &[OsString]) -> std::io::Result<()> {
     // client is connected and its parent is gone. On Windows a new process
     // group keeps the host's Ctrl+C or exit from reaching it, and
     // `CREATE_NO_WINDOW` gives a GUI host's child (HoronAgent Desktop) a hidden
-    // console instead of a window. The caller does not wait for it.
-    drop(horon_agent_platform::spawn_detached_without_console_window(
-        &mut command,
-    )?);
-    Ok(())
+    // console instead of a window. The caller does not wait for its end.
+    horon_agent_platform::spawn_detached_without_console_window(&mut command)
 }
 
 /// Block until `path` accepts connections, or the timeout expires.
 pub fn wait_for_socket(path: &Path, what: &str, timeout: Duration) -> Result<()> {
+    wait_until(timeout, || socket_accepts(path).then_some(())).ok_or_else(|| timed_out(path, what))
+}
+
+fn timed_out(path: &Path, what: &str) -> Error {
+    Error::new(
+        ErrorKind::LaunchFailed,
+        format!("timed out waiting for the {what} at {}", path.display()),
+    )
+}
+
+/// Look for an answer until there is one, or the timeout expires.
+fn wait_until<T>(timeout: Duration, mut look: impl FnMut() -> Option<T>) -> Option<T> {
     let deadline = Instant::now() + timeout;
     // Runtime startup normally takes only a few milliseconds after the first
     // failed dial. A fixed 100ms sleep therefore imposed almost exactly 100ms
@@ -638,16 +781,13 @@ pub fn wait_for_socket(path: &Path, what: &str, timeout: Duration) -> Result<()>
     const STARTS_WITHIN: Duration = Duration::from_millis(200);
     let begun = Instant::now();
     while Instant::now() < deadline {
-        if socket_accepts(path) {
-            return Ok(());
+        if let Some(found) = look() {
+            return Some(found);
         }
         let delay = if begun.elapsed() < STARTS_WITHIN { 1 } else { 25 };
         std::thread::sleep(Duration::from_millis(delay).min(deadline.saturating_duration_since(Instant::now())));
     }
-    Err(Error::new(
-        ErrorKind::LaunchFailed,
-        format!("timed out waiting for the {what} at {}", path.display()),
-    ))
+    None
 }
 
 fn read_daemon_pid(home: &Path, runtime_dir: &Path) -> Option<i32> {
@@ -735,11 +875,101 @@ fn remove_ephemeral_home(home: &Path, timeout: Duration) {
 }
 
 fn stderr_suffix(stderr: &str) -> String {
-    let trimmed = stderr.trim();
+    let clean = sanitize_stderr(stderr);
+    let trimmed = clean.trim();
     if trimmed.is_empty() {
         String::new()
     } else {
         format!(":\n{trimmed}")
+    }
+}
+
+/// Remove 7-bit/8-bit ANSI escape sequences and non-newline/tab control
+/// characters from captured child stderr so untrusted text (such as a quoted
+/// `config.toml` line) cannot inject terminal control sequences.
+fn sanitize_stderr(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0x1b {
+            i += 1;
+            if i >= bytes.len() {
+                break;
+            }
+            match bytes[i] {
+                b'[' => {
+                    i += 1;
+                    while i < bytes.len() && (0x20..=0x3f).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    if i < bytes.len() && (0x40..=0x7e).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                }
+                b']' => {
+                    i += 1;
+                    consume_escape_string(bytes, &mut i, true);
+                }
+                b'P' | b'X' | b'^' | b'_' => {
+                    i += 1;
+                    consume_escape_string(bytes, &mut i, false);
+                }
+                next if (0x20..=0x7e).contains(&next) => {
+                    i += 1;
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if b == 0xc2 && i + 1 < bytes.len() && (0x80..=0x9f).contains(&bytes[i + 1]) {
+            let c1 = bytes[i + 1];
+            i += 2;
+            match c1 {
+                0x9b => {
+                    while i < bytes.len() && (0x20..=0x3f).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    if i < bytes.len() && (0x40..=0x7e).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                }
+                0x9d => consume_escape_string(bytes, &mut i, true),
+                0x90 | 0x98 | 0x9e | 0x9f => consume_escape_string(bytes, &mut i, false),
+                _ => {}
+            }
+            continue;
+        }
+        let Some(ch) = text[i..].chars().next() else {
+            break;
+        };
+        i += ch.len_utf8();
+        if ch == '\r' {
+            continue;
+        }
+        if ch == '\n' || ch == '\t' || !ch.is_control() {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn consume_escape_string(bytes: &[u8], i: &mut usize, allow_bel: bool) {
+    while *i < bytes.len() {
+        if allow_bel && bytes[*i] == 0x07 {
+            *i += 1;
+            break;
+        }
+        if bytes[*i] == 0x1b && *i + 1 < bytes.len() && bytes[*i + 1] == b'\\' {
+            *i += 2;
+            break;
+        }
+        if bytes[*i] == 0xc2 && *i + 1 < bytes.len() && bytes[*i + 1] == 0x9c {
+            *i += 2;
+            break;
+        }
+        *i += 1;
     }
 }
 
@@ -777,6 +1007,128 @@ fn launch_io(error: std::io::Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `false` stands in for a program that refuses to start. The same file is
+    /// read again for the reason, so the script says it on stderr.
+    #[test]
+    fn a_program_that_fails_at_once_ends_the_wait_with_its_reason() {
+        if !Path::new("/bin/sh").is_file() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let args = [
+            "-c",
+            "printf '\\033[31mconfig.toml: line 3\\033[0m\\033]52;c;YWJj\\007\\n' >&2; exit 1",
+        ]
+        .map(OsString::from);
+        let begun = Instant::now();
+        let timeout = Duration::from_secs(30);
+        let error = start(
+            Path::new("/bin/sh"),
+            &args,
+            &dir.path().join("a.sock"),
+            "bridge",
+            timeout,
+        )
+        .unwrap_err();
+        assert!(begun.elapsed() < timeout / 2);
+        let text = error.to_string();
+        assert!(
+            text.contains("the bridge exited at once") && text.contains("config.toml: line 3"),
+            "{text}"
+        );
+        assert!(
+            !text.contains('\x1b') && !text.contains("[31m") && !text.contains("52;c;"),
+            "ANSI/OSC escapes must be stripped from stderr: {text:?}"
+        );
+    }
+
+    #[test]
+    fn large_stderr_drains_tail_without_deadlock_and_ignores_inherited_grandchild_fd() {
+        if !Path::new("/bin/sh").is_file() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        // Emit >70 KiB (exceeding OS pipe buffers) ahead of the final error,
+        // and leave a background grandchild holding stderr open.
+        let script =
+            "(sleep 30) & head -c 70000 /dev/zero | tr '\\0' 'x' >&2; printf '\\nfatal config line 9\\n' >&2; exit 1";
+        let args = ["-c", script].map(OsString::from);
+        let begun = Instant::now();
+        let error = start(
+            Path::new("/bin/sh"),
+            &args,
+            &dir.path().join("b.sock"),
+            "bridge",
+            Duration::from_secs(10),
+        )
+        .unwrap_err();
+        assert!(
+            begun.elapsed() < Duration::from_secs(5),
+            "must neither deadlock on pipe buffer nor wait for grandchild sleep: {:?}",
+            begun.elapsed()
+        );
+        let text = error.to_string();
+        assert!(text.contains("fatal config line 9"), "tail error missing: {text}");
+    }
+
+    #[test]
+    fn slow_rival_and_transient_recovery_succeed_without_killing_listening_socket() {
+        if !Path::new("/bin/sh").is_file()
+            || !Command::new("python3")
+                .arg("--version")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        {
+            return;
+        }
+
+        // 1. Slow rival: child exits 1 reporting another server owns the lock
+        // while the winner binds the socket after the 500ms RIVAL window.
+        let root = instance_root(std::env::temp_dir());
+        let dir = tempfile::tempdir_in(&root).unwrap();
+        let sock = dir.path().join("r.sock");
+        let sock_bg = sock.clone();
+        let binder = std::thread::spawn(move || {
+            let status = Command::new("python3")
+                .args([
+                    "-c",
+                    "import socket, sys, time; time.sleep(0.75); s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(16); time.sleep(1.0); s.close()",
+                ])
+                .arg(&sock_bg)
+                .status()
+                .expect("run python3 unix socket binder");
+            assert!(status.success());
+        });
+        let args = [
+            "-c",
+            "echo 'Another horon-agent server process is already running on socket' >&2; exit 1",
+        ]
+        .map(OsString::from);
+        start(Path::new("/bin/sh"), &args, &sock, "runtime", Duration::from_secs(5))
+            .expect("rival start beyond 500ms must succeed once socket accepts");
+        binder.join().unwrap();
+
+        // 2. Transient first failure: run #1 exits 1; run #2 itself binds the
+        // socket and stays alive. `start` must return Ok without killing run #2.
+        let dir2 = tempfile::tempdir_in(&root).unwrap();
+        let sock2 = dir2.path().join("t.sock");
+        let marker = dir2.path().join("m");
+        let script = format!(
+            "if [ ! -f '{m}' ]; then : > '{m}'; exit 1; fi; exec python3 -c \"import socket, sys, time; s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(16); time.sleep(1.5); s.close()\" '{s}'",
+            m = marker.display(),
+            s = sock2.display(),
+        );
+        let args2 = ["-c", &script].map(OsString::from);
+        start(Path::new("/bin/sh"), &args2, &sock2, "bridge", Duration::from_secs(5))
+            .expect("socket accepting during capture_failure_output must succeed");
+        assert!(
+            socket_accepts(&sock2),
+            "run #2 listening socket must remain alive after start returns Ok"
+        );
+    }
 
     #[test]
     fn an_instance_leaves_a_temporary_folder_its_sockets_do_not_fit_in() {

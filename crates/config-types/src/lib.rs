@@ -748,13 +748,13 @@ impl Default for HooksConfig {
     }
 }
 
-/// Automatic end-of-turn code review configuration.
+/// Code review configuration.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct AutoReviewConfig {
-    /// Enable autoreview by default for new/resumed sessions (default: false)
+    /// Review the files a turn changed when it ends (default: false).
     pub enabled: bool,
-    /// Optional model override for autoreview reviewer sessions.
+    /// The model `/review` runs its reviewer session on.
     pub model: Option<String>,
 }
 
@@ -1144,23 +1144,25 @@ where
 pub struct AmbientConfig {
     /// Enable ambient mode (default: false)
     pub enabled: bool,
-    /// Provider override (default: auto-select)
+    /// Profile the cycle's model belongs to (default: the current one)
     pub provider: Option<String>,
-    /// Model override (default: provider's strongest)
+    /// Model of a cycle (default: the model of a new session)
     pub model: Option<String>,
-    /// Allow API key usage (default: false, only OAuth)
+    /// Read by nothing; kept so that older files still load
     pub allow_api_keys: bool,
-    /// Daily token budget when using API keys
+    /// Tokens the cycles may use in 24 hours (default: no limit)
     pub api_daily_budget: Option<u64>,
+    /// What the cycles may cost in 24 hours, in USD at list price (default: no limit)
+    pub daily_budget_usd: Option<f64>,
     /// Minimum interval between cycles in minutes (default: 5)
     pub min_interval_minutes: u32,
     /// Maximum interval between cycles in minutes (default: 120)
     pub max_interval_minutes: u32,
     /// Pause ambient when user has active session (default: true)
     pub pause_on_active_session: bool,
-    /// Enable proactive work vs garden-only (default: true)
+    /// Let a cycle look for useful work that nobody asked for (default: true)
     pub proactive_work: bool,
-    /// Proactive work branch prefix (default: "ambient/")
+    /// How the branches of that work start (default: "ambient/")
     pub work_branch_prefix: String,
     /// How long an unattended run waits for a human decision on a permission
     /// request before it applies `approval_default_on_timeout`, in seconds
@@ -1196,6 +1198,7 @@ impl Default for AmbientConfig {
             model: None,
             allow_api_keys: false,
             api_daily_budget: None,
+            daily_budget_usd: None,
             min_interval_minutes: 5,
             max_interval_minutes: 120,
             pause_on_active_session: true,

@@ -18,7 +18,7 @@
 | --- | --- |
 | `command` | The shell command |
 | `cwd` | Directory for this call; later calls reuse it |
-| `timeout` | Milliseconds, default 120,000, max 600,000, `0` disables |
+| `timeout` | Milliseconds, default 120,000, max 600,000, `0` disables. A value from 1 to 999 is read as seconds |
 | `run_in_background` | Return at once; the task id is in the result |
 | `name` | 1–48 chars of `a-z0-9._-`. Naming always runs in the background and ignores `timeout`. `""` counts as omitted |
 | `ready` | For a named service: `log` regex and/or `port` to wait for, `timeout_secs` (default 30) |
@@ -27,11 +27,15 @@
 
 - Stopping the turn ends a command it still waits for: SIGTERM to all of its processes, and SIGKILL one second later. So does stopping a turn whose subagent runs the command. A background task goes on.
 - Output over 30,000 bytes becomes head, tail and the lines that mention errors, with the full text at an `artifact://` address.
-- Output that is not UTF-8 is kept, with undecodable bytes shown as `�`. A shell that a signal killed ends with `Signal: <name>`.
+- The result is what a terminal would show at the end: no color codes, and a progress bar that redraws its line is one line, with the number of earlier states left out. This holds for `eval` and background tasks too.
+- Output that is not UTF-8 is kept, with undecodable bytes shown as `�`. A binary file printed by accident becomes one line that says so. A shell that a signal killed ends with `Signal: <name>`.
+- A command has nothing to read: one that asks a question sees the end of its input at once. It has no terminal either, so `sudo`, `ssh` or `git` that want a password fail at once and say so.
+- A command ends when its shell does. A process it left running with `&`, such as a server, goes on: as a background task when it still holds the output of the command, else unseen. `horon run` and `horon repl` stop both when they end.
+- A command that reaches `timeout` is not stopped. It goes on as a background task; the result shows its last lines, and `wait` `output` shows what it printed since.
 - `HORON_AGENT_SCRATCH_DIR` and `TMPDIR` point at the session's scratch folder; `eval` cells get the same variables.
 - In a session of the daemon (the TUI, an editor, an SDK), a command has what your login files set up: the variables, functions and aliases of `~/.bash_profile` or `~/.profile`. A change to those files counts from the next command.
 - A command that looks destructive (for example `rm -rf` of a broad path) goes through the destructive-command gate ([safety.md](safety.md)).
-- `[tools] bash_pty = auto` gives commands a terminal when they need one.
+- A command runs without a terminal, so `man` and `less` print everything and `sudo` does not wait for keys nobody can press. `pty: "always"` in the call, or `[tools] bash_pty = "always"`, gives it one.
 
 ## Background tasks: `wait`
 

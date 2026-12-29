@@ -14,6 +14,7 @@ use std::path::Path;
 mod agent_models;
 mod crash;
 mod degradation;
+mod echoed_diffs;
 pub use agent_models::AgentModelOverrides;
 mod event_actor;
 mod event_archive;
@@ -54,6 +55,7 @@ mod visibility;
 pub use crash::{
     CrashedSessionsInfo, detect_crashed_sessions, find_one_session, find_recent_crashed_sessions,
     find_session_by_name_or_id, recover_crashed_sessions, recover_crashed_sessions_by_ids, require_one_session,
+    require_one_session_readonly,
 };
 pub use horon_agent_session_store::{MemoryOffRange, WorkingDirEpoch};
 pub use horon_agent_session_types::{
@@ -165,6 +167,15 @@ fn provider_route_digest(model: Option<&str>, route_api_method: Option<&str>) ->
     hash
 }
 
+/// A directory the shell of a session was left in.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+pub struct ShellDir {
+    /// The working directory of the session then. Under another one the shell
+    /// starts over.
+    pub root: String,
+    pub dir: String,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Session {
     pub id: String,
@@ -207,7 +218,7 @@ pub struct Session {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_key: Option<String>,
 
-    /// Legacy native plugin backend id.
+    /// Native plugin backend id of an older session.
     ///
     /// Sessions and journals written before the plugin runtime was removed
     /// still carry this field. It is read for deserialization compatibility and
@@ -281,6 +292,28 @@ pub struct Session {
     /// A read-only consult child; see [`crate::session_scope::CONSULT_TOOLS`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub consult: bool,
+    /// The tools a named role gave this child; every agent built for it keeps to them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_tools: Option<crate::session_scope::RoleTools>,
+    /// The user turned memory off in this session.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub memory_off: bool,
+    /// The memory backend the user chose for this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_backend: Option<crate::config::MemoryBackendKind>,
+    /// The size over which `/trim apply` shortens old tool results in requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim_chars: Option<usize>,
+    /// The service tier `/fast` chose. `off` is a choice too: the configuration
+    /// may name a tier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
+    /// Whether `/advisor` turned the advisor on or off for this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advisor: Option<bool>,
+    /// Where the last command of the session's shell ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell_dir: Option<ShellDir>,
     /// Whether this is a debug/test session (created via debug socket)
     #[serde(default)]
     pub is_debug: bool,
@@ -702,6 +735,13 @@ impl Session {
             last_pid: Some(std::process::id()),
             last_active_at: Some(now),
             consult: false,
+            role_tools: None,
+            memory_off: false,
+            memory_backend: None,
+            trim_chars: None,
+            service_tier: None,
+            advisor: None,
+            shell_dir: None,
             is_debug,
             saved: false,
             save_label: None,
@@ -775,6 +815,13 @@ impl Session {
             last_pid: Some(std::process::id()),
             last_active_at: Some(now),
             consult: false,
+            role_tools: None,
+            memory_off: false,
+            memory_backend: None,
+            trim_chars: None,
+            service_tier: None,
+            advisor: None,
+            shell_dir: None,
             is_debug,
             saved: false,
             save_label: None,
@@ -902,12 +949,8 @@ impl Session {
         if self.additional_dirs() == directories {
             return false;
         }
-        if directories.is_empty() {
-            self.legacy_extensions.remove(ADDITIONAL_DIRS_EXTENSION);
-        } else {
-            self.legacy_extensions
-                .insert(ADDITIONAL_DIRS_EXTENSION.to_string(), serde_json::json!(directories));
-        }
+        let recorded = (!directories.is_empty()).then(|| serde_json::json!(directories));
+        self.set_extension(ADDITIONAL_DIRS_EXTENSION, recorded);
         if self.has_session_context_message() && !self.refresh_initial_session_context_message() {
             self.pending_additional_dirs_reminder =
                 Some(crate::prompt::additional_directories_line(&self.additional_dirs()));
@@ -1632,6 +1675,7 @@ request in this new forked session, using the inherited conversation only as con
     pub fn messages_for_provider_uncached(&self) -> Vec<Message> {
         let mut messages = stored_messages_to_messages(&self.messages);
         let mut contents = messages.iter_mut().map(|m| &mut m.content).collect::<Vec<_>>();
+        echoed_diffs::leave_out(&mut contents);
         horon_agent_compaction_core::decay_old_tool_images_in_contents(&mut contents);
         if self.event_state.strip_images {
             horon_agent_compaction_core::strip_all_images_in_contents(&mut contents);

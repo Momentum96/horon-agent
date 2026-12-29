@@ -1,6 +1,6 @@
 use horon_agent_time::{Duration as TimeDelta, Timestamp};
 
-use super::{AmbientState, Priority, ScheduleTarget, ScheduledItem};
+use super::{AmbientState, Priority, ScheduledItem};
 
 // ---------------------------------------------------------------------------
 // Ambient System Prompt Builder
@@ -239,6 +239,14 @@ pub fn gather_recent_sessions(since: Option<Timestamp>) -> Vec<RecentSessionInfo
     recent
 }
 
+/// What a cycle may work on besides the tasks that are due.
+pub struct CycleScope {
+    /// The state of the memory graph, when the cycle can tend it.
+    pub graph_health: Option<MemoryGraphHealth>,
+    /// How the branches of proactive work start, when the cycle may do some.
+    pub proactive_branch_prefix: Option<String>,
+}
+
 /// Build the dynamic system prompt for an ambient cycle.
 ///
 /// Populates the prompt template with real data from the current state,
@@ -246,11 +254,34 @@ pub fn gather_recent_sessions(since: Option<Timestamp>) -> Vec<RecentSessionInfo
 pub fn build_ambient_system_prompt(
     state: &AmbientState,
     queue: &[ScheduledItem],
-    graph_health: &MemoryGraphHealth,
+    scope: &CycleScope,
     recent_sessions: &[RecentSessionInfo],
     feedback_memories: &[String],
     budget: &ResourceBudget,
     active_user_sessions: usize,
+) -> String {
+    build_ambient_system_prompt_at(
+        state,
+        queue,
+        scope,
+        recent_sessions,
+        feedback_memories,
+        budget,
+        active_user_sessions,
+        Timestamp::now(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_ambient_system_prompt_at(
+    state: &AmbientState,
+    queue: &[ScheduledItem],
+    scope: &CycleScope,
+    recent_sessions: &[RecentSessionInfo],
+    feedback_memories: &[String],
+    budget: &ResourceBudget,
+    active_user_sessions: usize,
+    now: Timestamp,
 ) -> String {
     let mut prompt = String::with_capacity(4096);
 
@@ -263,7 +294,6 @@ pub fn build_ambient_system_prompt(
     // --- Current State ---
     prompt.push_str("## Current State\n");
     let tz = crate::config::config().effective_timezone();
-    let now = Timestamp::now();
     prompt.push_str(&format!("- Current time: {}\n", tz.format_wall_clock(now)));
     if let Some(last_run) = state.last_run {
         let ago = now - last_run;
@@ -290,28 +320,20 @@ pub fn build_ambient_system_prompt(
         prompt.push_str("Empty -- do general ambient work.\n");
     } else {
         for item in queue {
-            let age = Timestamp::now() - item.created_at;
+            let when = if item.scheduled_for <= now {
+                "due now".to_string()
+            } else {
+                format!("due in {}", format_duration_rough(item.scheduled_for - now))
+            };
             let priority = match item.priority {
                 Priority::Low => "low",
                 Priority::Normal => "normal",
                 Priority::High => "HIGH",
             };
             prompt.push_str(&format!(
-                "- [{}] {} (scheduled {} ago, priority: {})\n",
-                item.id,
-                item.context,
-                format_duration_rough(age),
-                priority,
+                "- [{}] {} ({when}, priority: {})\n",
+                item.id, item.context, priority,
             ));
-            match &item.target {
-                ScheduleTarget::Ambient => {}
-                ScheduleTarget::Session { session_id } => {
-                    prompt.push_str(&format!("  Target session: {}\n", session_id));
-                }
-                ScheduleTarget::Spawn { parent_session_id } => {
-                    prompt.push_str(&format!("  Spawn from session: {}\n", parent_session_id));
-                }
-            }
             if let Some(ref dir) = item.working_dir {
                 prompt.push_str(&format!("  Working dir: {}\n", dir));
             }
@@ -350,30 +372,32 @@ pub fn build_ambient_system_prompt(
     prompt.push('\n');
 
     // --- Memory Graph Health ---
-    prompt.push_str("## Memory Graph Health\n");
-    prompt.push_str(&format!(
-        "- Total memories: {} ({} active, {} inactive)\n",
-        graph_health.total, graph_health.active, graph_health.inactive,
-    ));
-    prompt.push_str(&format!(
-        "- Memories with confidence < 0.1: {}\n",
-        graph_health.low_confidence,
-    ));
-    prompt.push_str(&format!(
-        "- Unresolved contradictions: {}\n",
-        graph_health.contradictions,
-    ));
-    prompt.push_str(&format!(
-        "- Memories without embeddings: {}\n",
-        graph_health.missing_embeddings,
-    ));
-    if let Some(ts) = graph_health.last_consolidation {
-        let ago = format_duration_rough(Timestamp::now() - ts);
-        prompt.push_str(&format!("- Last consolidation: {} ago\n", ago));
-    } else {
-        prompt.push_str("- Last consolidation: never\n");
+    if let Some(graph_health) = &scope.graph_health {
+        prompt.push_str("## Memory Graph Health\n");
+        prompt.push_str(&format!(
+            "- Total memories: {} ({} active, {} inactive)\n",
+            graph_health.total, graph_health.active, graph_health.inactive,
+        ));
+        prompt.push_str(&format!(
+            "- Memories with confidence < 0.1: {}\n",
+            graph_health.low_confidence,
+        ));
+        prompt.push_str(&format!(
+            "- Unresolved contradictions: {}\n",
+            graph_health.contradictions,
+        ));
+        prompt.push_str(&format!(
+            "- Memories without embeddings: {}\n",
+            graph_health.missing_embeddings,
+        ));
+        if let Some(ts) = graph_health.last_consolidation {
+            let ago = format_duration_rough(Timestamp::now() - ts);
+            prompt.push_str(&format!("- Last consolidation: {} ago\n", ago));
+        } else {
+            prompt.push_str("- Last consolidation: never\n");
+        }
+        prompt.push('\n');
     }
-    prompt.push('\n');
 
     // --- User Feedback History ---
     prompt.push_str("## User Feedback History\n");
@@ -399,52 +423,72 @@ pub fn build_ambient_system_prompt(
     prompt.push('\n');
 
     // --- Instructions ---
-    prompt.push_str(
+    prompt.push_str(&cycle_instructions(scope));
+
+    prompt
+}
+
+pub(crate) fn cycle_instructions(scope: &CycleScope) -> String {
+    let memory = scope.graph_health.is_some();
+    let mut text = String::from(
         "## Instructions\n\n\
-         Use the tools that are already available to you in this session. Do \
-         not search for tools — there is no tool-search/discovery tool, and \
-         the tools you need are listed below and in your tool definitions.\n\n\
          Key tools for this cycle (use these exact names):\n\
          - `todo` — plan and track what you'll do this cycle.\n\
          - `end_ambient_cycle` — REQUIRED to finish the cycle (see below).\n\
          - `schedule_ambient` — schedule your next wake time.\n\
-         - `request_permission` — get approval before any code change.\n\
-         Standard tools (`bash`, `read`, `write`, `edit`, `memory`, etc.) are \
-         also available.\n\n\
+         - `request_permission` — get approval before any code change.\n",
+    );
+    if memory {
+        text.push_str("- `memory` — read, merge and remove memories.\n");
+    }
+    text.push_str(
+        "Standard tools (`bash`, `read`, `write`, `edit`, etc.) are also available.\n\n\
          Start by using the `todo` tool to plan what you'll do this cycle.\n\n\
          Priority order:\n\
-         1. Execute any scheduled queue items first.\n\
-         2. Garden the memory graph -- consolidate duplicates, resolve \
-            contradictions, prune dead memories, verify stale facts, \
-            extract from missed sessions.\n\
-         3. Scout for proactive work (only if enabled and past cold start) -- \
-            look at recent sessions and git history to identify useful work \
-            the user would appreciate.\n\n\
-         For gardening: focus on highest-value maintenance first. Duplicates \
-         and contradictions before pruning. Verify stale facts only if you \
-         have budget left.\n\n\
-         For proactive work: be conservative. A bad surprise is worse than \
-         no surprise. Check the user feedback memories -- if they've rejected \
-         similar work before, don't do it. Code changes must go on a worktree \
-         branch with a PR via request_permission.\n\n\
-         Every request_permission call must be reviewer-ready. Include:\n\
+         1. Execute the scheduled queue items that are due now first; the others wait for \
+            their time.\n",
+    );
+    let mut number = 1;
+    if memory {
+        number += 1;
+        text.push_str(&format!(
+            "{number}. Garden the memory graph -- consolidate duplicates, resolve \
+             contradictions, prune dead memories, verify stale facts, \
+             extract from missed sessions. Highest-value maintenance first: duplicates \
+             and contradictions before pruning, stale facts only if you have budget left.\n"
+        ));
+    }
+    match &scope.proactive_branch_prefix {
+        Some(prefix) => {
+            number += 1;
+            text.push_str(&format!(
+                "{number}. Scout for proactive work -- look at recent sessions and git history \
+                 to identify useful work the user would appreciate.\n\n\
+                 For proactive work: be conservative. A bad surprise is worse than \
+                 no surprise. Check the user feedback memories -- if they've rejected \
+                 similar work before, don't do it. Code changes must go on a worktree \
+                 branch named `{prefix}<topic>` with a PR via request_permission.\n\n\
+                 Good sources for scouting proactive work:\n\
+                 - Git history — recent commits, open branches, stale PRs\n\
+                 - Session history — patterns in what the user works on\n\
+                 - Task lists and calendars, when an MCP server offers them\n\n"
+            ));
+        }
+        None => text.push_str("\nDo no other work: the user switched proactive work off.\n\n"),
+    }
+    text.push_str(
+        "Every request_permission call must be reviewer-ready. Include:\n\
          - description: concise summary of what you are about to do\n\
          - rationale: why approval is needed right now\n\
          - context.summary: what you are working on in this cycle\n\
          - context.why_permission_needed: explicit justification for permission\n\
          - context.planned_steps, context.files, context.commands (if known)\n\
          - context.risks and context.rollback_plan (if relevant)\n\n\
-         Good sources for scouting proactive work:\n\
-         - Todoist (via MCP) — check for relevant tasks and deadlines\n\
-         - Canvas (via MCP) — check for upcoming assignments or deadlines\n\
-         - Git history — recent commits, open branches, stale PRs\n\
-         - Session history — patterns in what the user works on\n\n\
          When done, you MUST call end_ambient_cycle with a summary of \
          everything you did, including compaction count. Always schedule \
          your next wake time with context for what you plan to do next.\n",
     );
-
-    prompt
+    text
 }
 
 pub fn format_scheduled_session_message(item: &ScheduledItem) -> String {
@@ -479,6 +523,26 @@ pub fn format_scheduled_session_message(item: &ScheduledItem) -> String {
     }
 
     lines.join("\n")
+}
+
+/// The line that tells a person which schedule started the turn they see, from
+/// the text [`format_scheduled_session_message`] made for the agent.
+pub(crate) fn scheduled_notice(message: &str) -> String {
+    let (label, task) = match message.split_once('\n') {
+        Some((header, rest)) if header.starts_with("[Loop ") => (
+            header.trim_matches(['[', ']']),
+            rest.split("\n\nWhen this needs no more runs").next().unwrap_or(rest),
+        ),
+        Some(("[Scheduled task]", rest)) => (
+            "Scheduled task",
+            rest.lines()
+                .find_map(|line| line.strip_prefix("Task: "))
+                .unwrap_or(rest),
+        ),
+        _ => ("Scheduled task", message),
+    };
+    let task = task.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!("{label}: {}", crate::util::truncate_str(&task, 200))
 }
 
 /// Format a [`TimeDelta`] into a rough human-readable string.

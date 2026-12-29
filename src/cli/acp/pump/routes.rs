@@ -5,6 +5,7 @@
 //! session stream, or the side channel. Nothing here touches a socket or a
 //! route, so each rule can be read on its own.
 
+use super::v2::cancel::CancelRegistry;
 use crate::protocol::{ServerEvent, TurnStopReason};
 
 /// Events that wait on the client and therefore each run in their own task.
@@ -46,6 +47,31 @@ pub(super) fn is_side_event(event: &ServerEvent) -> bool {
     ) || is_background_notice(event)
 }
 
+/// What a turn no prompt waits for still has to show, for a client that follows
+/// such turns.
+pub(in crate::cli::acp) fn is_idle_turn_event(event: &ServerEvent) -> bool {
+    is_turn_content(event)
+        || matches!(
+            event,
+            ServerEvent::MessageEnd { .. } | ServerEvent::TurnStopped { .. } | ServerEvent::RetryRollback { .. }
+        )
+}
+
+/// News of a child or a background job, which outlives the turn it began in.
+pub(super) fn is_child_news(event: &ServerEvent) -> bool {
+    is_background_notice(event) || matches!(event, ServerEvent::SwarmStatus { .. })
+}
+
+/// Whether an unread daemon event buffered in a released foreground stream
+/// belongs to the side channel rather than being drained or discarded.
+pub(super) fn forward_on_release(follows_idle_turns: bool, draining_stale: bool, event: &ServerEvent) -> bool {
+    if draining_stale {
+        follows_idle_turns && is_child_news(event)
+    } else {
+        (follows_idle_turns && (is_child_news(event) || is_idle_turn_event(event))) || is_side_event(event)
+    }
+}
+
 pub(in crate::cli::acp) fn is_background_notice(event: &ServerEvent) -> bool {
     matches!(event, ServerEvent::BackgroundWork(_))
         || matches!(event, ServerEvent::Notification { from_session, .. } if from_session == "background_task")
@@ -61,14 +87,18 @@ pub(super) fn reply_id(event: &ServerEvent) -> Option<u64> {
     match event {
         ServerEvent::Ack { id }
         | ServerEvent::BackgroundWorkList { id, .. }
+        | ServerEvent::CompactResult { id, .. }
         | ServerEvent::ContextMessageAdded { id }
         | ServerEvent::Done { id }
         | ServerEvent::Error { id, .. }
         | ServerEvent::ModelChanged { id, .. }
         | ServerEvent::ReasoningEffortChanged { id, .. }
         | ServerEvent::RuntimeCommandResult { id, .. }
+        | ServerEvent::RuntimeState { id, .. }
+        | ServerEvent::SplitResponse { id, .. }
         | ServerEvent::State { id, .. }
         | ServerEvent::ToolCallCancelResult { id, .. }
+        | ServerEvent::Tools { id, .. }
         | ServerEvent::UserMessageInserted { id, .. } => Some(*id),
         ServerEvent::History(history) => Some(history.id),
         _ => None,
@@ -126,4 +156,24 @@ pub(super) fn is_turn_content(event: &ServerEvent) -> bool {
 /// with the side channel, which owns the selector update.
 pub(super) fn belongs_to_v2_stream(event: &ServerEvent) -> bool {
     !matches!(event, ServerEvent::ModelChanged { .. })
+}
+
+/// Move the connection's advertised cancellable calls with `event`.
+///
+/// The mapper writes the update that advertises `capabilities.cancel` for a
+/// call at its `ToolExec`, and a final update for it at its `ToolDone` or
+/// `ToolCancelled`, so the registry follows the same events. A turn reporting
+/// its end clears the rest: nothing of a finished turn is cancellable.
+pub(super) fn track_cancelable(cancelable: &CancelRegistry, event: &ServerEvent) {
+    match event {
+        ServerEvent::ToolExec { id, .. } => cancelable.advertise(id),
+        ServerEvent::ToolDone { id, .. } | ServerEvent::ToolCancelled { id } => cancelable.withdraw(id),
+        ServerEvent::ForegroundState {
+            running: true, run_id, ..
+        } => cancelable.run_started(run_id),
+        ServerEvent::ForegroundState {
+            running: false, run_id, ..
+        } => cancelable.run_ended(run_id),
+        _ => {}
+    }
 }

@@ -331,7 +331,7 @@ checkpoint = true
 irc = true
 # Let `bash` start the next call in the directory the previous command ended in.
 # On by default: an agent that must prefix every command with `cd` misreads its
-# own working directory. Set false to pin every call to the session directory.
+# own working directory. A session opened again goes on there. Set false to pin every call to the session directory.
 bash_session_cwd = true
 # Give every `bash` child a non-interactive environment: pagers and editors
 # resolve to no-ops, `CI=true` asks tools for plain output, and package
@@ -473,7 +473,8 @@ path = ""
 # extended/full additionally emit ignorable _horon_agent/* extension notifications.
 profile = "standard"
 # Tool profile requested when `horon-agent acp` starts the daemon itself.
-# Existing daemons keep their current server-wide tool config.
+# Existing daemons keep their current server-wide tool config. While this is
+# "acp", Tern gets the [tools] profile, as the terminal does.
 tool_profile = "acp"
 # Answer ACP protocol version 2 to an editor that asks for it. False answers
 # every client exactly as version 1 does.
@@ -729,6 +730,14 @@ max_notes_per_update = 4
 # User turns after a blocker interrupt when nothing interrupts again.
 immune_turns = 3
 
+[autoreview]
+# Review the files after each turn that changed some, as `/review` does, by an
+# agent that does not edit. Each review costs an agent's work.
+# (default: false; `/autoreview on` turns it on for one session)
+# enabled = false
+# Model of the reviewer, also for `/review`. Omit to use the session's.
+# model = ""
+
 [hooks]
 # Synchronous tool-input transformers. Each receives the tool input JSON on
 # stdin and may print replacement JSON on stdout. Failures and empty output
@@ -773,6 +782,7 @@ immune_turns = 3
 # input JSON on stdin (truncated copy in HORON_AGENT_HOOK_TOOL_INPUT). Exit 0 allows
 # the call; exit 2 blocks it and stderr is shown to the model as the error;
 # any other outcome (other exits, timeout, missing binary) fails open.
+# `config check` names a hook that cannot start.
 # pre_tool = "~/bin/horon-agent-tool-policy"
 #
 # Max milliseconds to wait for pre_tool before failing open (default: 5000).
@@ -799,27 +809,26 @@ immune_turns = 3
 # pre_request_timeout_ms = 5000
 
 [ambient]
-# Ambient mode: background agent that maintains your codebase
+# Ambient mode: background agent that maintains your codebase. Its cycles use
+# the configured provider and cost what any other session costs.
 # Enable ambient mode (default: false)
 enabled = false
-# Provider override (default: auto-select based on available credentials)
-# provider = "claude"
-# Model override (default: provider's strongest)
-# model = "claude-sonnet-4-20250514"
-# Allow API key usage (default: false, only OAuth to avoid surprise costs)
-allow_api_keys = false
-# Daily token budget when using API keys (optional)
-# api_daily_budget = 100000
+# Model of a cycle (default: the model of a new session). A cycle that cannot
+# use it does not run.
+# model = "a-cheaper-model"
+# Provider profile the model belongs to (default: the current one)
+# provider = "my-profile"
+# What the cycles and the agents they start may use in 24 hours: tokens, cached
+# ones included, and USD at list price (default: no limit). No model request is
+# sent once one is used up. A model without a known price needs the first.
+# api_daily_budget = 500000
+# daily_budget_usd = 2.0
 # Minimum interval between cycles in minutes
 min_interval_minutes = 5
 # Maximum interval between cycles in minutes
 max_interval_minutes = 120
 # Pause ambient when user has active session
 pause_on_active_session = true
-# Enable proactive work (new features, refactoring) vs garden-only (lint, format, deps)
-proactive_work = true
-# Branch prefix for proactive work
-work_branch_prefix = "ambient/"
 # Seconds an unattended run waits for a permission decision before it applies
 # approval_timeout_secs (default: 1800)
 # approval_timeout_secs = 1800
@@ -892,7 +901,21 @@ prevent_sleep_while_streaming = true
 desktop_notifications = true
 
 	"##;
-        default_content.to_string()
+        let config_path = crate::storage::home_file("config.toml");
+        if config_path == "~/.horon/config.toml" {
+            return default_content.to_string();
+        }
+        let comment_path = |relative: &str| crate::storage::home_file(relative).replace(['\r', '\n'], " ");
+        let toml_plugin = comment_path("plugins/rtk-transform")
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        default_content
+            .replace("~/.horon/config.toml", &comment_path("config.toml"))
+            .replace("~/.horon/managed-skills/", &comment_path("managed-skills/"))
+            .replace("~/.horon/skills", &comment_path("skills"))
+            .replace("~/.horon/rules", &comment_path("rules"))
+            .replace("~/.horon/mcp.json", &comment_path("mcp.json"))
+            .replace("~/.horon/plugins/rtk-transform", &toml_plugin)
     }
 }
 
@@ -904,7 +927,11 @@ mod tests {
     /// a config file that horon-agent itself cannot read. Parse it here.
     #[test]
     fn default_config_template_parses() {
+        let _guard = crate::storage::lock_test_env();
+        let prev = std::env::var_os("HORON_HOME");
+        crate::env::remove_var("HORON_HOME");
         let template = Config::default_config_file_contents();
+        assert!(template.contains("# Location: ~/.horon/config.toml"));
         let config = toml::from_str::<Config>(&template).expect("the shipped config template must parse");
         assert_eq!(config.tools.mcp_tools, McpToolsMode::Auto);
         assert_eq!(config.tools.mcp_tools_token_threshold, 8_000);
@@ -917,5 +944,17 @@ mod tests {
             ReasoningDisplayMode::Full,
             "the shipped user config must keep the full reasoning trace visible"
         );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        crate::env::set_var("HORON_HOME", dir.path());
+        let overridden = Config::default_config_file_contents();
+        let expected = dir.path().join("config.toml").display().to_string();
+        assert!(overridden.contains(&expected), "overridden config path missing");
+        assert!(!overridden.contains("~/.horon/"), "hardcoded ~/.horon leaked");
+        toml::from_str::<Config>(&overridden).expect("overridden config template must still parse");
+        match prev {
+            Some(home) => crate::env::set_var("HORON_HOME", home),
+            None => crate::env::remove_var("HORON_HOME"),
+        }
     }
 }

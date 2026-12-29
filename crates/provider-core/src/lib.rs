@@ -7,6 +7,7 @@ pub mod failover;
 pub mod fallback_pick;
 pub mod fingerprint;
 pub mod http_tls;
+pub use http_tls::{shared_http_client, shared_http_client_for};
 pub mod judge;
 pub mod model_id;
 pub mod model_names;
@@ -66,7 +67,6 @@ use horon_agent_message_types::{Message, StreamEvent, ToolDefinition, messages_w
 use serde::{Deserialize, Serialize};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
 
 /// Stream of events from a provider.
 pub type EventStream = Pin<Box<dyn Stream<Item = Result<StreamEvent>> + Send>>;
@@ -406,6 +406,10 @@ pub trait Provider: Send + Sync {
     fn set_service_tier(&self, _service_tier: &str) -> Result<()> {
         Err(anyhow::anyhow!("This provider does not support service tier switching"))
     }
+
+    /// Clear any session-scoped service tier override so the provider returns
+    /// to its default behavior.
+    fn clear_service_tier(&self) {}
 
     /// Get ordered list of available service tiers.
     fn available_service_tiers(&self) -> Vec<&'static str> {
@@ -816,42 +820,6 @@ pub async fn http_error_body(response: reqwest::Response, context: &str) -> Stri
         Ok(body) => body,
         Err(err) => format!("<failed to read {context} response body: {err}>"),
     }
-}
-
-/// Shared HTTP client for all generic provider requests, so every caller uses one connection pool.
-/// Provider-specific transports may override the User-Agent on individual requests when they
-/// intentionally need to match an official client.
-pub fn shared_http_client() -> reqwest::Client {
-    use std::sync::OnceLock;
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            http_tls::with_platform_tls(reqwest::Client::builder())
-                .user_agent(HORON_AGENT_USER_AGENT)
-                .connect_timeout(Duration::from_secs(15))
-                .tcp_keepalive(Some(Duration::from_secs(30)))
-                // Proactively detect half-dead pooled HTTP/2 connections before we
-                // reuse them. Without keepalive pings, a stale multiplexed connection
-                // (common behind NAT/VPN/proxy or flaky Wi-Fi) surfaces as
-                // "http2 error: stream error received: unspecific protocol error".
-                // Pinging while idle lets reqwest drop the connection instead.
-                .http2_keep_alive_interval(Some(Duration::from_secs(30)))
-                .http2_keep_alive_timeout(Duration::from_secs(15))
-                .http2_keep_alive_while_idle(true)
-                .pool_idle_timeout(Duration::from_secs(90))
-                .pool_max_idle_per_host(8)
-                .build()
-                .unwrap_or_else(|err| {
-                    eprintln!("horon-agent: failed to build shared provider HTTP client: {err}");
-                    let builder = http_tls::with_platform_tls(reqwest::Client::builder())
-                        .user_agent(HORON_AGENT_USER_AGENT);
-                    builder.build().unwrap_or_else(|fallback_err| {
-                        eprintln!("horon-agent: failed to build fallback provider HTTP client: {fallback_err}");
-                        http_tls::fallback_client()
-                    })
-                })
-        })
-        .clone()
 }
 
 /// Outcome of a provider-native compaction call.

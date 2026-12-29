@@ -2,7 +2,7 @@
 
 `horon` on a terminal opens `horon-tui`, a client of the daemon. Closing it, or closing its terminal window, leaves the daemon, the session and every other open client running.
 
-In a fresh Tern pane with the Horon plugin installed, `horon` and `horon-tui` open native chat. Use `tern plain horon` or `TERN_TSP=0 horon-tui` for the terminal controls below.
+In a fresh Tern pane with the Horon plugin installed, `horon` and `horon-tui` open native chat. Use `tern plain horon` or `TERN_TSP=0 horon-tui` for the terminal controls below. In native chat `/` lists the same commands with their values, and `/commands` opens all of them as one list.
 
 ## User files
 
@@ -47,7 +47,7 @@ Open a regular terminal pane in Orca and run `horon`. If Orca supplies its pane 
 | `enter` during a turn | Steer: the message goes in now and the turn reads it after the running tool calls or when the model stops |
 | `ctrl+q`, `ctrl+enter`, or a draft starting with `=>` | Queue a follow-up for when the turn ends; a `=>` numbered list queues one message per item |
 | empty `enter` during a turn | Stop the turn and deliver the queued messages now |
-| `esc` | Stop the running turn, and with it the command it waits for; queued messages go back to the editor |
+| `esc` | Stop the running turn, and with it the command it waits for; queued messages go back to the editor. Without a turn, stop a running `!command` |
 | `alt+up` | Take the newest queued message back into the editor |
 | `ctrl+c` | Copy the mouse selection when there is one (in the `/session` panel, the panel's selection); otherwise cancel the turn, or leave when idle |
 | `ctrl+d` | Leave when the draft is empty |
@@ -67,9 +67,9 @@ Open a regular terminal pane in Orca and run `horon`. If Orca supplies its pane 
 | `alt+left`/`alt+b`, `alt+right`/`alt+f` | Move by word |
 | `ctrl+r` / `ctrl+g` / `ctrl+v` | Search sent drafts / edit in `$EDITOR` / attach clipboard image at the caret |
 | `tab` | Take the slash-menu selection or complete a path |
-| `y` / `a` / `n` | Approve once / always / deny a parked tool call. A prompt that comes up while you type takes the keys once the typing pauses |
+| `y` / `a` / `n` | Approve once / always / deny a parked tool call. A prompt that comes up while you type takes the keys once the typing pauses, and a word that starts with another letter goes to the draft. With a Korean input method on, `ㅛ` / `ㅁ` / `ㅜ` answer too, and shortcuts go by the key |
 
-`/keys` lists the keys in force.
+`/keys` lists the keys in force. `/keys <text>` finds some of them and shows the action name that `keybindings.toml` uses, such as `"app.submit" = ["enter", "ctrl+y"]`.
 
 ### Vim keys
 
@@ -80,7 +80,7 @@ Open a regular terminal pane in Orca and run `horon`. If Orca supplies its pane 
 | Leave insert mode; a second `esc` stops the running turn | `esc` |
 | Move | `h j k l`, `w b e W B E`, `0 ^ $`, `gg G`, `{ }`, `%`, `f F t T ; ,`, each with a count |
 | Change | `d c y < >` with a motion, a text object or doubled; `x X D C s S r J ~ p P` |
-| Text objects | `iw aw iW aW`, `i" a"` and the same for `'` and a backtick, `i( a(` and the same for `[ { <` |
+| Text objects | `iw aw iW aW`, `i" a"` and the same for `'` and a backtick, `i( a(` and the same for `[ { <`, each with a count (`2daw`, `d2i(`). Outside brackets the next pair is meant, `ci{` keeps bracket lines, and an object typed again grows a selection |
 | Select | `v`, `V`, `o` to switch ends |
 | Undo, redo, repeat | `u`, `ctrl+r`, `.` |
 | Earlier drafts | `k` on the first line, `j` on the last line, `/` to search them |
@@ -104,11 +104,11 @@ Open a regular terminal pane in Orca and run `horon`. If Orca supplies its pane 
 | A side question that does not touch the session | `/side <question>` (alias `/btw`, supports `--at <id>`) |
 | Copy, voice, session replay | `/copy [last\|code]`, `/voice`, `/live`, `/record [path]`, `/replay [path]` |
 | Tokens | `/stats` |
-| Review by a second agent that does not edit | `/review [focus]` for the changes in the working tree, `/review #12 [focus]` or `/review pr://12` for a pull request, `/review main.. [focus]` for the commits since `main` (any `a..b` works), `/review 1a2b3c4` for one commit; findings come with a priority and a verdict. They appear in the conversation when the reviewer is done, no turn starts, and your agent has them with your next message |
+| Review by a second agent that does not edit | `/review [focus]` for the changes in the working tree, `/review #12 [focus]` or `/review pr://12` for a pull request, `/review main.. [focus]` for the commits since `main` (any `a..b` works), `/review 1a2b3c4` for one commit; findings come with a priority and a verdict. They appear in the conversation when the reviewer is done, no turn starts, and your agent has them with your next message. `/autoreview on` starts one after each turn that changed files, and `[autoreview] enabled = true` does so in every session |
 | Review and commit | `/diff [staged\|unstaged]`, `/commit <message>` |
 | Export | `/export <path>` (offline HTML; `~/` is your home directory) |
 | Skills, tools, MCP | `/skills`, `/tools`, `/mcp` |
-| Literal slash or local shell | `//text` sends literal `/text`; `!command` runs a local shell command and keeps output in the transcript; `!!command` runs locally without keeping output and stops after 10 s (neither `!` form is sent to the model or daemon) |
+| Literal slash or local shell | `//text` sends literal `/text`; `!command` runs a local shell command and keeps output in the transcript; `!!command` runs it without keeping the command or its output. `esc` stops a running one, and both forms stop after 10 s (neither `!` form is sent to the model or daemon) |
 | Language | `/language ui en` changes only the TUI; `/language reply ko` changes only generated replies; `/language status` checks both. |
 | Help | `/help [command]`, `/settings` |
 | Timezone | `/timezone [auto\|<IANA>\|status\|reset]` (alias `/tz`; bare opens the searchable picker; syncs with the daemon immediately) |
@@ -120,7 +120,7 @@ A skill runs with `/<name> <task>` or `/skill:<name> <task>`. A draft can carry 
 
 Typing a command name and a space lists the values its argument takes: models for `/model` and `/switch`, levels for `/effort`, languages for `/language`, and the fixed words of commands such as `/plan`, `/memory`, `/fast`, `/autoreview`, `/loop`, `/remote`, `/overnight`, `/mcp`, `/swarm` and `/irc`. The cursor starts on the value in force, and the chosen row is marked `▸`, as in the pickers. Other spellings the server accepts (`enable`, `show`, `priority`, `rm`) appear once you type. A word followed by `<value>` leaves a space for that value; one followed by `[value]` can be sent as is. A list longer than eight rows ends with a count such as `↓ 16 more · 1/23`. `/goal` takes free text and opens no list.
 
-Typing `@` or `~/` at the start of a word opens a list of files and folders: `@word` searches the workspace (skipping what `.gitignore` hides), `@dir/` and `~/dir/` list a folder. `tab` or `enter` takes a row; a folder stays open, a file closes the mention with a space.
+Typing `@` or `~/` at the start of a word opens a list of files and folders: `@word` searches the workspace (skipping what `.gitignore` hides), `@dir/` and `~/dir/` list a folder. `@dir/name` also finds a folder called `dir` deeper in the workspace when the root has nothing for it. `tab` or `enter` takes a row; a folder stays open, a file closes the mention with a space.
 
 ## Interface and reply languages
 
@@ -144,7 +144,7 @@ Set English menus with `/language ui en` (also in **Settings → Appearance → 
 - Incoming IRC messages surface a system notice attributing the sender (`[IRC ← …]` for internal subagents/swarm peers, `[IRC external ← …]` for consented external sessions).
 - While this session's tools run processes, the status line also shows each tool's share of the whole machine, CPU then memory (`bash 31%/4% · eval 2%/1%`); `/resources` lists every process. Shared MCP servers, language servers and the daemon itself are not counted.
 - Each turn you start ends with one dim line, `TPS 145.8 tok/s. Cache hit 99.6%, 14.5s`: the turn's output speed from first to last streamed token, the share of its prompt tokens read from the provider's cache, and its whole duration, tools included. A figure that was not measured is left out (speed needs 500 ms of streaming). `transcript.turn_usage = false` hides the line.
-- Completed GFM Markdown tables draw with aligned column widths, and numeric comparison tables automatically add a chart underneath (`multiples` scaled per panel, `paired`, `grouped`, `bar`, `diverging`, `share`, `progress`, `line`, with a sweep headline, colour legend and `best` markers; incomplete streaming tables stay as source, and `transcript.charts = false` keeps the aligned table while hiding charts).
+- Completed GFM Markdown tables draw with aligned column widths. Text wider than its column wraps inside the cell, `<br>` starts a new line there, links keep their address, and a pane without 3 columns of room per table column shows the source. In addition, numeric comparison tables automatically add a chart underneath (`multiples` scaled per panel, `paired`, `grouped`, `bar`, `diverging`, `share`, `progress`, `line`, with a sweep headline, colour legend and `best` markers; incomplete streaming tables stay as source, and `transcript.charts = false` keeps the aligned table while hiding charts).
 - Closed `chart` code fences (JSON spec or declarative `label: value` lines up to 16 KiB) draw through the same chart renderer (`transcript.charts` and `transcript.visual_blocks` apply; incomplete, malformed or oversized fences stay as source, and `symbols = "ascii"` uses `#` and `-`).
 - `horon-tui --gallery[=<scene>]` previews the renderer offline without a daemon: 49 fixed scenes (`welcome`, `conversation`, `tools-states`, `approval`, `picker-failed`, `reconnecting`, `charts`, `narrow`, ...; an unknown name lists them all). Move with `n` and `p`, leave with `q`. `HORON_TUI_SYMBOLS`, `HORON_TUI_APPEARANCE_COLORS` and `NO_COLOR` apply to it.
 - A list whose rows fail to load stays open and shows the failure in place of the rows. While the connection comes back after the server restarted, the banner says `reconnecting`; a failed reconnect shows the reason. `esc` on the `no matching commands` row closes it without interrupting a running turn.

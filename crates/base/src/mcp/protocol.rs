@@ -47,11 +47,27 @@ impl JsonRpcNotification {
 #[derive(Debug, Clone, Deserialize)]
 pub struct JsonRpcResponse {
     pub jsonrpc: String,
+    #[serde(default, deserialize_with = "answered_id")]
     pub id: Option<u64>,
     #[serde(default)]
     pub result: Option<Value>,
     #[serde(default)]
     pub error: Option<JsonRpcError>,
+}
+
+/// The request an answer is for. A few servers send the number back as text or
+/// as `1.0`; their answer is still for that request, which would otherwise wait
+/// until it times out.
+fn answered_id<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
+    Ok(match Option::<Value>::deserialize(deserializer)? {
+        Some(Value::String(text)) => Some(text.trim().parse().map_err(serde::de::Error::custom)?),
+        Some(id) => id.as_u64().or_else(|| {
+            id.as_f64()
+                .filter(|id| id.fract() == 0.0 && *id >= 0.0)
+                .map(|id| id as u64)
+        }),
+        None => None,
+    })
 }
 
 /// JSON-RPC error
@@ -504,7 +520,7 @@ impl McpServerConfig {
             && !self.command.trim().is_empty()
     }
 
-    fn explicit_remote_transport(&self) -> Option<RemoteTransport> {
+    pub(super) fn explicit_remote_transport(&self) -> Option<RemoteTransport> {
         match self.transport.as_deref()?.trim().to_ascii_lowercase().as_str() {
             "http" | "streamable-http" | "streamable_http" | "streamablehttp" => Some(RemoteTransport::StreamableHttp),
             "sse" => Some(RemoteTransport::LegacySse),
@@ -665,14 +681,14 @@ where
     output
 }
 
-impl McpConfig {
-    /// Load config from file
-    pub fn load_from_file(path: &std::path::Path) -> anyhow::Result<Self> {
-        let content = std::fs::read_to_string(path)?;
-        horon_agent_perf_counters::record_mcp_config_read(content.len() as u64);
-        Ok(serde_json::from_str(&content)?)
-    }
+/// Parse a JSON config. Editors on Windows may put a byte order mark first.
+pub(super) fn json<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> anyhow::Result<T> {
+    Ok(serde_json::from_slice(
+        bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes),
+    )?)
+}
 
+impl McpConfig {
     /// Save config to a JSON file
     pub fn save_to_file(&self, path: &std::path::Path) -> anyhow::Result<()> {
         if let Some(parent) = path.parent() {
@@ -788,13 +804,13 @@ impl McpConfig {
     /// highest priority first: `.horon/mcp.json`, then `.mcp.json`
     /// (Claude Code project config), then `.claude/mcp.json` (legacy
     /// compatibility). An earlier file keeps a same-named server.
-    fn parse_project_locals(files: &[crate::workspace_trust::ProjectConfigFile]) -> Self {
+    fn parse_project_locals(root: &std::path::Path, files: &[crate::workspace_trust::ProjectConfigFile]) -> Self {
         let mut merged = Self::default();
         for file in files {
             horon_agent_perf_counters::record_mcp_config_read(file.bytes.len() as u64);
-            if let Ok(config) = serde_json::from_slice::<Self>(&file.bytes) {
-                super::sources::merge_lower(&mut merged.servers, config.servers);
-            }
+            let read = super::server_entry::Entries::read(&file.bytes);
+            let servers = super::sources::keep_mcp(&root.join(file.relative), read);
+            super::sources::merge_lower(&mut merged.servers, servers);
         }
         merged
     }
@@ -814,7 +830,7 @@ impl McpConfig {
                 Self::default()
             }
             crate::workspace_trust::ProjectConfigAccess::Allowed { snapshot } => {
-                Self::parse_project_locals(&snapshot.files)
+                Self::parse_project_locals(project_root, &snapshot.files)
             }
         }
     }

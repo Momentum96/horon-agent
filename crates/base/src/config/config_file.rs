@@ -61,18 +61,37 @@ impl Config {
             Self::validate_default_provider(&config)?;
             return Ok(config);
         };
+        let mut problems = Vec::new();
         let unknown = collect_unknown_config_keys(&document)?;
         if !unknown.is_empty() {
-            anyhow::bail!("Unknown configuration key(s) in {path_display}: {}", unknown.join(", "));
+            problems.push(format!(
+                "Unknown configuration key(s) in {path_display}: {}",
+                unknown.join(", ")
+            ));
+        }
+        let mut invalid = tool_surface::unknown_access_values(&document);
+        invalid.extend(super::mode_values::unknown(&document));
+        if !invalid.is_empty() {
+            problems.push(format!("Unknown value(s) in {path_display}: {}", invalid.join("; ")));
+        }
+        if !problems.is_empty() {
+            anyhow::bail!(problems.join("\n"));
         }
         timezone::validate_document_timezone(&document, &path_display, true)?;
-        let invalid = tool_surface::unknown_access_values(&document);
-        if !invalid.is_empty() {
-            anyhow::bail!("Unknown value(s) in {path_display}: {}", invalid.join("; "));
-        }
         config.apply_env_overrides();
         Self::validate_default_provider(&config)?;
         Ok(config)
+    }
+
+    /// Settings in the config file that change nothing, each with what to know
+    /// instead, and hooks that cannot start. For a file [`Self::check_strict`]
+    /// accepted.
+    pub fn settings_without_effect() -> anyhow::Result<Vec<String>> {
+        let layer = Self::load_file_layer()?;
+        Ok(layer.map_or_else(Vec::new, |(config, document)| {
+            let hooks = crate::hooks::startable::that_cannot_start(&config.hooks);
+            [super::mode_values::without_effect(&document), hooks].concat()
+        }))
     }
 
     fn validate_default_provider(config: &Self) -> anyhow::Result<()> {

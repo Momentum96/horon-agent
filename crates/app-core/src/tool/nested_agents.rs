@@ -111,7 +111,7 @@ pub(crate) fn inject_for_read(file_path: &Path, base_output_bytes: usize, ctx: &
             skipped_ancestors = not_yet_injected(&candidates[index..], &guard, &ctx.session_id);
             break;
         }
-        let content = match std::fs::read_to_string(path) {
+        let content = match crate::prompt::instruction_text::read_or_say(path) {
             Ok(content) => content,
             Err(err) => {
                 crate::logging::warn(&format!("nested_agents: failed to read {}: {err}", path.display()));
@@ -328,7 +328,7 @@ fn relative_to_working_dir(file_path: &Path, working_dir: &Path) -> Option<Strin
 
 fn glob_matches(pattern: &str, relative: &str) -> bool {
     enum CachedGlob {
-        Valid(glob::Pattern),
+        Valid(crate::globs::Globs),
         Invalid,
     }
 
@@ -343,7 +343,7 @@ fn glob_matches(pattern: &str, relative: &str) -> bool {
     if let Some(compiled) = cache.get(pattern) {
         return matches!(compiled, CachedGlob::Valid(pat) if pat.matches(relative));
     }
-    let compiled = match glob::Pattern::new(pattern) {
+    let compiled = match crate::globs::Globs::new(pattern) {
         Ok(pat) => CachedGlob::Valid(pat),
         Err(_) => CachedGlob::Invalid,
     };

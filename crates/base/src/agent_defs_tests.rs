@@ -1,6 +1,8 @@
 //! Tests for agent-definition discovery and `project > user > bundled` shadowing.
 
-use super::{AgentDefinitionSource, resolve, resolve_fallback};
+use super::{AgentDefinition, AgentDefinitionSource, parse_text, resolve, resolve_fallback};
+use std::path::PathBuf;
+
 /// A sandboxed `HORON_HOME`, so a test never reads the real `~/.horon/agents`.
 ///
 /// The guard is held for the whole test: `HORON_HOME` is process-wide state.
@@ -248,4 +250,94 @@ fn discover_and_resolve_refuse_restricted_paths_and_fifos() {
     }
 
     crate::config::invalidate_config_cache();
+}
+
+#[test]
+fn a_star_in_the_tools_line_restricts_nothing() {
+    for (line, tools) in [
+        ("tools: *", None),
+        ("tools: all", None),
+        ("tools: Read, Bash", Some(["Read", "Bash"])),
+    ] {
+        let (header, prompt) = parse_text(&format!("---\nname: x\n{line}\n---\nWork.")).unwrap();
+        let definition =
+            AgentDefinition::from_parts("x".into(), header, prompt, AgentDefinitionSource::User, PathBuf::new());
+        assert_eq!(
+            definition.tools,
+            tools.map(|tools| tools.map(String::from).to_vec()),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn home_file_agent_def_error_and_endorsed_source_honor_horon_home() {
+    let sandbox = Sandbox::new();
+    let project = tempfile::tempdir().expect("project");
+
+    let err = resolve("nonexistent", Some(project.path()))
+        .expect_err("unknown agent")
+        .to_string();
+    assert!(
+        err.contains(&sandbox.home_agents().display().to_string()) && !err.contains("~/.horon/"),
+        "AgentDefinitionError must name HORON_HOME agents folder: {err}"
+    );
+
+    let opt = crate::skill::endorsed_skills()
+        .iter()
+        .find(|skill| skill.name == "optimization")
+        .expect("optimization endorsed");
+    let src = opt.display_source();
+    assert!(
+        src.contains(
+            &sandbox
+                ._dir
+                .path()
+                .join("skills/optimization/SKILL.md")
+                .display()
+                .to_string()
+        ) && !src.contains("~/.horon/"),
+        "endorsed display_source must honor HORON_HOME: {src}"
+    );
+
+    crate::env::remove_var("HORON_HOME");
+    assert_eq!(crate::storage::home_file("mcp.json"), "~/.horon/mcp.json");
+
+    crate::env::set_var("HORON_HOME", "");
+    assert_eq!(crate::storage::home_file("mcp.json"), "~/.horon/mcp.json");
+
+    crate::env::set_var("HORON_HOME", "   ");
+    assert_eq!(crate::storage::home_file("mcp.json"), "~/.horon/mcp.json");
+    // A blank value must not send files to the current directory either.
+    assert!(crate::storage::horon_agent_dir().unwrap().is_absolute());
+}
+
+#[test]
+fn a_short_model_name_of_claude_code_picks_what_the_provider_offers() {
+    use super::selection::definition_model;
+    let offered = ["gpt-5.5", "anthropic/claude-sonnet-5"].map(str::to_string);
+    let named = |name| definition_model(Some(name), &offered);
+    assert_eq!(named("sonnet"), Some("anthropic/claude-sonnet-5"));
+    // No such family on offer: the next layer decides, in the end the parent.
+    assert_eq!(named("haiku"), None);
+    assert_eq!(named("gpt-x"), Some("gpt-x"));
+    // A gateway may offer the short name itself, even with different casing or surrounding spaces.
+    assert_eq!(
+        definition_model(Some("sonnet"), &["sonnet".to_string()]),
+        Some("sonnet")
+    );
+    assert_eq!(
+        definition_model(Some(" Sonnet "), &["sonnet".to_string()]),
+        Some("sonnet")
+    );
+    // `[1m]` short names prefer the `[1m]` variant when offered alongside the standard model.
+    let offered_1m = ["anthropic/claude-sonnet-4.6", "anthropic/claude-sonnet-4.6[1m]"].map(str::to_string);
+    assert_eq!(
+        definition_model(Some("sonnet"), &offered_1m),
+        Some("anthropic/claude-sonnet-4.6")
+    );
+    assert_eq!(
+        definition_model(Some("sonnet[1m]"), &offered_1m),
+        Some("anthropic/claude-sonnet-4.6[1m]")
+    );
 }

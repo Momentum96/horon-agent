@@ -12,12 +12,17 @@ use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
+mod idle_tests;
 mod live;
+pub(super) mod menu;
+pub(super) mod run;
 #[cfg(test)]
 mod runtime_tests;
 mod spend;
 #[cfg(test)]
 mod tests;
+mod text;
 use live::TernLive;
 use spend::SpendTracker;
 pub(super) use spend::TokenCounts;
@@ -35,6 +40,49 @@ pub(super) fn client_requested_task_transcript(client_capabilities: &Value) -> b
         .pointer("/_meta/horon-agent/taskTranscript")
         .and_then(Value::as_bool)
         == Some(true)
+}
+
+/// True when the client wraps this process but leaves the presentation to it
+/// (newer `packages/tern-plugin/acp.py`).
+fn client_requested_native_presentation(client_capabilities: &Value) -> bool {
+    client_capabilities
+        .pointer("/_meta/horon-agent/nativePresentation")
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+/// Whether this process draws Tern's cards itself: for Tern, unless a wrapper
+/// asked for the raw child transcript to draw them.
+pub(super) fn presents_natively(client_info: Option<&Value>, client_capabilities: &Value) -> bool {
+    is_tern_client_info(client_info)
+        && (!client_requested_task_transcript(client_capabilities)
+            || client_requested_native_presentation(client_capabilities))
+}
+
+/// Confirm to a wrapper that asked for it that this process presents natively.
+/// An older build leaves the field out, and the wrapper draws the cards.
+pub(super) fn attach_initialize_capability(
+    result: &mut Value,
+    capabilities_key: &str,
+    client_info: Option<&Value>,
+    client_capabilities: &Value,
+) {
+    if client_requested_native_presentation(client_capabilities)
+        && presents_natively(client_info, client_capabilities)
+        && let Some(capabilities) = result.get_mut(capabilities_key)
+    {
+        capabilities["_meta"]["horon-agent"]["nativePresentation"] = json!(true);
+    }
+}
+
+/// Drop what the client did not say it can show.
+pub(super) fn retain_supported(updates: &mut Vec<(String, Value)>, client_capabilities: &Value) {
+    if !client_capabilities
+        .pointer("/session/notices")
+        .is_some_and(Value::is_object)
+    {
+        updates.retain(|(_, update)| update["sessionUpdate"] != "notice");
+    }
 }
 
 /// Add top-level `usage` on a v1 `session/prompt` response strictly for Tern.
@@ -57,6 +105,26 @@ pub(super) fn adapt_prompt_response(response: &mut Value) {
     obj.insert("usage".to_owned(), usage);
 }
 
+/// The effort levels a session offers. A provider that names none for its model
+/// still takes the common ladder, which is what the terminal client lists.
+fn efforts(state: &super::SessionUiState) -> Vec<&'static str> {
+    let known = super::available_efforts(state);
+    if known.is_empty() {
+        horon_agent_tool_types::slash::EFFORT_LEVELS.to_vec()
+    } else {
+        known
+    }
+}
+
+/// The rows of Tern's `/` menu for a session in `state`.
+pub(super) fn available_commands(state: &super::SessionUiState, commands: &menu::SessionCommands) -> Vec<Value> {
+    let values = menu::Values {
+        models: &state.available_models,
+        efforts: &efforts(state),
+    };
+    menu::rows(crate::config::config().effective_language(), commands, &values)
+}
+
 #[derive(Clone, Debug)]
 struct TrackedCall {
     original: String,
@@ -70,6 +138,8 @@ pub(super) struct TernSessionState {
     calls: HashMap<String, TrackedCall>,
     live: TernLive,
     spend: SpendTracker,
+    /// The commands only this session has, for the `/` menu.
+    pub(super) commands: menu::SessionCommands,
 }
 
 impl TernSessionState {
@@ -78,6 +148,7 @@ impl TernSessionState {
             calls: HashMap::new(),
             live: TernLive::new(session_id, home.clone()),
             spend: SpendTracker::new(home),
+            commands: menu::SessionCommands::default(),
         }
     }
 
@@ -104,7 +175,14 @@ impl TernSessionState {
         include_terminal_bg: bool,
         v2: bool,
     ) -> (bool, Vec<(String, Value)>) {
-        self.live.on_server_event(event, include_terminal_bg, v2)
+        let (consumed, mut updates) = self.live.on_server_event(event, include_terminal_bg, v2);
+        // A child's calls get the same cards as the session's own.
+        for (session, update) in &mut updates {
+            if !self.live.is_session(session) {
+                self.adapt_update_in_place(update, None);
+            }
+        }
+        (consumed, updates)
     }
 
     /// Adapt one outgoing `session/update` payload for Tern's native cards and

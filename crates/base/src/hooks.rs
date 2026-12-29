@@ -33,6 +33,7 @@
 
 pub mod post_tool_feedback;
 pub mod pre_request;
+pub mod startable;
 
 use serde_json::Value;
 use std::path::PathBuf;
@@ -218,11 +219,11 @@ pub async fn transform_tool_input(session_id: &str, working_dir: Option<&str>, t
             }
         };
         horon_agent_perf_counters::record_hook_spawn();
-        let ended = match tokio::time::timeout(timeout, exchange(child, serialized.as_bytes())).await {
-            Ok(Ok(output)) if output.status.success() => Ok(output),
-            Ok(Ok(output)) => Err(format!("exited with {:?}", output.status.code())),
-            Ok(Err(error)) => Err(format!("failed: {error}")),
-            Err(_elapsed) => Err(format!("timed out after {}ms", timeout.as_millis())),
+        let ended = match exchange_with_timeout(child, serialized.as_bytes(), timeout).await {
+            Ok(Some(output)) if output.status.success() => Ok(output),
+            Ok(Some(output)) => Err(format!("exited with {:?}", output.status.code())),
+            Ok(None) => Err(format!("timed out after {}ms", timeout.as_millis())),
+            Err(error) => Err(format!("failed: {error}")),
         };
         let output = match ended {
             Ok(output) => output,
@@ -253,24 +254,127 @@ pub async fn transform_tool_input(session_id: &str, working_dir: Option<&str>, t
 /// side would wait for the other as soon as both pipes are full.
 ///
 /// A hook may exit without reading its input. That write then fails or never
-/// ends, and only the child's own answer counts. The caller sets the deadline.
-async fn exchange(mut child: tokio::process::Child, input: &[u8]) -> std::io::Result<std::process::Output> {
+/// ends, and only the child's own answer counts. It may also leave a helper
+/// running, such as a formatter's server, which keeps the pipes open: once the
+/// hook itself has ended, remaining buffered output is drained until EOF,
+/// pipe idleness, or the post-exit drain cap.
+pub async fn exchange(child: tokio::process::Child, input: &[u8]) -> std::io::Result<std::process::Output> {
+    exchange_inner(child, input, None)
+        .await?
+        .ok_or_else(|| std::io::Error::other("exchange ended without a deadline"))
+}
+
+/// Like [`exchange`], applying `timeout` only while waiting for the hook
+/// process itself to exit.
+///
+/// Returns `Ok(None)` if `child` does not exit before `timeout`. Once `child`
+/// exits within `timeout`, post-exit pipe draining runs outside `timeout` so a
+/// lingering helper holding stdout/stderr open cannot turn an already-decided
+/// exit (such as a `pre_tool` exit-2 block) into a timeout.
+pub async fn exchange_with_timeout(
+    child: tokio::process::Child,
+    input: &[u8],
+    timeout: std::time::Duration,
+) -> std::io::Result<Option<std::process::Output>> {
+    exchange_inner(child, input, Some(timeout)).await
+}
+
+async fn exchange_inner(
+    mut child: tokio::process::Child,
+    input: &[u8],
+    timeout: Option<std::time::Duration>,
+) -> std::io::Result<Option<std::process::Output>> {
     use tokio::io::AsyncWriteExt;
 
     let stdin = child.stdin.take();
-    let write = async move {
-        if let Some(mut stdin) = stdin
-            && let Err(error) = stdin.write_all(input).await
-        {
-            crate::logging::debug(&format!("A hook stopped reading its input: {error}"));
+    let (mut out, mut err) = (child.stdout.take(), child.stderr.take());
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+
+    let status = {
+        let write = async move {
+            if let Some(mut stdin) = stdin
+                && let Err(error) = stdin.write_all(input).await
+            {
+                crate::logging::debug(&format!("A hook stopped reading its input: {error}"));
+            }
+            // Dropping stdin here is what tells the hook that its input ended.
+        };
+        let deadline = timeout.map(|duration| tokio::time::Instant::now() + duration);
+        let sleep_until = async move {
+            match deadline {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(write, sleep_until);
+        let mut written = false;
+        loop {
+            tokio::select! {
+                status = child.wait() => break Some(status?),
+                read = read_chunk(&mut out, &mut stdout), if out.is_some() => {
+                    read?;
+                }
+                read = read_chunk(&mut err, &mut stderr), if err.is_some() => {
+                    read?;
+                }
+                () = &mut write, if !written => written = true,
+                () = &mut sleep_until, if deadline.is_some() => break None,
+            }
         }
-        // Dropping stdin here is what tells the hook that its input ended.
     };
-    let answer = child.wait_with_output();
-    tokio::pin!(write, answer);
-    tokio::select! {
-        output = &mut answer => output,
-        () = &mut write => answer.await,
+
+    let Some(status) = status else {
+        return Ok(None);
+    };
+
+    if out.is_some() || err.is_some() {
+        let hard_sleep = tokio::time::sleep(POST_EXIT_MAX_DRAIN);
+        let idle_sleep = tokio::time::sleep(POST_EXIT_IDLE_DRAIN);
+        tokio::pin!(hard_sleep, idle_sleep);
+        while out.is_some() || err.is_some() {
+            tokio::select! {
+                biased;
+                () = &mut hard_sleep => break,
+                read = read_chunk(&mut out, &mut stdout), if out.is_some() => {
+                    if read? > 0 {
+                        idle_sleep.as_mut().reset(tokio::time::Instant::now() + POST_EXIT_IDLE_DRAIN);
+                    }
+                }
+                read = read_chunk(&mut err, &mut stderr), if err.is_some() => {
+                    if read? > 0 {
+                        idle_sleep.as_mut().reset(tokio::time::Instant::now() + POST_EXIT_IDLE_DRAIN);
+                    }
+                }
+                () = &mut idle_sleep => break,
+            }
+        }
+    }
+
+    Ok(Some(std::process::Output { status, stdout, stderr }))
+}
+
+/// How long an exited hook's pipes must stay silent before a helper holding
+/// them open is left behind.
+const POST_EXIT_IDLE_DRAIN: std::time::Duration = std::time::Duration::from_millis(25);
+/// Hard cap on post-exit pipe draining when a helper keeps writing nonstop.
+const POST_EXIT_MAX_DRAIN: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Read one chunk from `pipe` into `bytes`, clearing `pipe` on EOF.
+async fn read_chunk<R: tokio::io::AsyncRead + Unpin>(
+    pipe: &mut Option<R>,
+    bytes: &mut Vec<u8>,
+) -> std::io::Result<usize> {
+    use tokio::io::AsyncReadExt;
+
+    match pipe.as_mut() {
+        Some(reader) => {
+            let read = reader.read_buf(bytes).await?;
+            if read == 0 {
+                *pipe = None;
+            }
+            Ok(read)
+        }
+        None => std::future::pending().await,
     }
 }
 
@@ -471,21 +575,21 @@ async fn run_pre_tool_command(
     horon_agent_perf_counters::record_hook_spawn();
 
     let timeout = std::time::Duration::from_millis(crate::config::config().hooks.pre_tool_timeout_ms.max(1));
-    // One deadline covers the whole exchange. `kill_on_drop` kills the child
-    // and tokio reaps it when the deadline or the caller's cancellation drops
-    // this future.
-    let output = match tokio::time::timeout(timeout, exchange(child, tool_input_json.as_bytes())).await {
-        Ok(Ok(output)) => output,
-        Ok(Err(error)) => {
-            crate::logging::warn(&format!(
-                "Hook 'pre_tool' command '{command_line}' failed: {error} (allowing tool call)"
-            ));
-            return GateDecision::Allow;
-        }
-        Err(_elapsed) => {
+    // The timeout covers waiting for the hook process itself to exit; post-exit
+    // pipe drain runs outside it so a lingering helper cannot turn an exit-2
+    // block into a fail-open timeout. `kill_on_drop` reaps a timed-out child.
+    let output = match exchange_with_timeout(child, tool_input_json.as_bytes(), timeout).await {
+        Ok(Some(output)) => output,
+        Ok(None) => {
             crate::logging::warn(&format!(
                 "Hook 'pre_tool' command '{command_line}' timed out after {}ms (allowing tool call)",
                 timeout.as_millis()
+            ));
+            return GateDecision::Allow;
+        }
+        Err(error) => {
+            crate::logging::warn(&format!(
+                "Hook 'pre_tool' command '{command_line}' failed: {error} (allowing tool call)"
             ));
             return GateDecision::Allow;
         }
@@ -556,9 +660,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_hook_that_writes_while_it_reads_or_never_reads_is_heard() {
+    async fn a_hook_that_writes_while_it_reads_never_reads_or_leaves_a_helper_is_heard() {
         let input = "x".repeat(1024 * 1024);
-        for (script, answer) in [("cat", input.as_str()), ("echo unread", "unread\n")] {
+        for (script, answer) in [
+            ("cat", input.as_str()),
+            ("echo unread", "unread\n"),
+            // A helper left running holds the pipes long after the answer.
+            ("sleep 2 & echo answered", "answered\n"),
+        ] {
             let child = tokio::process::Command::new("sh")
                 .args(["-c", script])
                 .stdin(std::process::Stdio::piped())
@@ -608,5 +717,27 @@ mod tests {
             let decision = run_pre_tool_gate("ses_g", None, "read", "{}").await;
             assert_eq!(decision, GateDecision::Allow);
         }
+    }
+
+    #[tokio::test]
+    async fn pre_tool_gate_blocks_when_hook_leaves_helper_under_tight_timeout() {
+        let _guard = crate::storage::lock_test_env();
+        let temp = tempfile::TempDir::new().expect("temp dir");
+
+        let block_with_helper = write_executable_script(
+            temp.path(),
+            "block_helper.sh",
+            "#!/bin/sh\nsleep 2 &\necho \"blocked with helper\" >&2\nexit 2\n",
+        );
+        // Tighter than any fixed 250ms post-exit sleep: once the hook exits 2
+        // within timeout, its block verdict must not fail open.
+        let _env = gate_test_config(&block_with_helper.to_string_lossy(), 150);
+        let decision = run_pre_tool_gate("ses_h", None, "bash", "{}").await;
+        assert_eq!(
+            decision,
+            GateDecision::Block {
+                reason: "blocked with helper".to_string()
+            }
+        );
     }
 }

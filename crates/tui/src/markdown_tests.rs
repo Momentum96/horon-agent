@@ -29,7 +29,9 @@ fn span_with<'a>(line: &'a Line<'static>, content: &str) -> &'a Span<'static> {
 #[test]
 fn text_split_where_the_lines_settle_draws_the_same_as_the_text_whole() {
     let sample = "# Title\r\n\r\nwords with `code`\n- one\n- two\n\n| a | b |\n| - | - |\n| 1 | 2 |\nafter the table\n\n\
-        ```rust\nfn main() {\n\n}\n```\n```diagram\nA --> B\n```\n```chart\nbar\n```\n> quote\n---\n한글 문장\ntail";
+        ```rust\nfn main() {\n\n}\n```\n```diagram\nA --> B\n```\n```chart\nbar\n```\n> quote\n---\n한글 문장\n\
+        1. item\n   under it\n   - nested\n     under that\n\n     and on\n2. next\n\
+        > | a | b |\n> |---|---|\n> | 1 | 2 |\n> after\n> a | b\ntail";
     let theme = Theme::default();
     let symbols = SymbolPreset::Unicode.symbols();
     let options = Options {
@@ -306,26 +308,32 @@ fn a_table_draws_with_the_preset_border_and_ascii_has_only_ascii_structure() {
 }
 
 #[test]
-fn a_table_wider_than_the_pane_cuts_cells_with_the_ellipsis_and_never_overflows() {
-    let source = "| description | owner |\n|---|---|\n| a very long description of the task | somebody |\n\n";
+fn a_table_wider_than_the_pane_wraps_its_cells_and_loses_none_of_their_text() {
+    let source =
+        "| description | owner |\n|---|---|\n| a very long `text` of [the](https://e.com) task | somebody |\n\n";
     let theme = Theme::default();
-    let rows = unicode(source, 24);
-    assert!(
-        rows.iter().any(|row| plain(row).contains('…')),
-        "{:?}",
-        rows.iter().map(plain).collect::<Vec<_>>()
-    );
-    for row in &rows {
-        assert!(wrap::drawn_width(&plain(row)) <= 24, "{:?}", plain(row));
+    for preset in [SymbolPreset::Unicode, SymbolPreset::Ascii] {
+        let rows = rows_of(source, 30, preset, ColorDepth::TrueColor, false);
+        for row in &rows {
+            assert!(wrap::drawn_width(&plain(row)) <= 30, "{:?}", plain(row));
+        }
+        let all: String = rows.iter().map(plain).collect::<String>().replace(['│', '|', ' '], "");
+        for word in [
+            "description",
+            "avery",
+            "textof",
+            "the",
+            "https://e.com",
+            "task",
+            "somebody",
+        ] {
+            assert!(all.contains(word), "{word} in {all}");
+        }
+        assert_eq!(span_with(&rows[1], "description").style.fg, Some(theme.surface.heading));
     }
-    let header = span_with(&rows[1], "descript…").style;
-    assert_eq!(header.fg, Some(theme.surface.heading));
-    assert!(header.add_modifier.contains(Modifier::BOLD));
-    assert_eq!(rows[0].spans[0].style.fg, Some(theme.surface.dim));
-
-    let ascii = rows_of(source, 24, SymbolPreset::Ascii, ColorDepth::None, false);
-    assert!(ascii.iter().any(|row| plain(row).contains("...")));
-    assert!(ascii.iter().all(|row| plain(row).is_ascii()));
+    let rows = unicode(source, 60);
+    let cells = rows.iter().find(|row| plain(row).contains("very")).expect("the row");
+    assert_eq!(span_with(cells, "text").style.fg, Some(theme.surface.code));
 }
 
 #[test]
@@ -420,4 +428,212 @@ fn deep_blockquotes_and_ultra_narrow_tables_keep_text_visible() {
         table_joined.contains("사과") && table_joined.contains('3'),
         "ultra-narrow table vanished instead of falling back to source: {table_joined:?}"
     );
+}
+
+#[test]
+fn escaped_marks_entities_and_bracketed_addresses_read_as_what_they_stand_for() {
+    for (source, shown) in [
+        (r"\*not italic\* and 5 \* 3", "*not italic* and 5 * 3"),
+        (r"*a \* b* c", "a * b c"),
+        (
+            r"C:\Users\me and dir\.git and \\server",
+            r"C:\Users\me and dir\.git and \\server",
+        ),
+        (r"`a \* &lt;`", r"a \* &lt;"),
+        ("a &lt;tag&gt; &amp; b&nbsp;c &copy;", "a <tag> & b c &copy;"),
+        ("see <https://e.com/a_b_c> now", "see https://e.com/a_b_c now"),
+        ("Vec<String> <br> x < y", "Vec<String>"),
+        ("![shot](a.png) wow!", "shot (a.png) wow!"),
+        ("**use `a**b` here**", "use a**b here"),
+    ] {
+        let rows = unicode(&format!("{source}\n"), 80);
+        assert_eq!(plain(&rows[0]).trim_end(), shown, "{source:?}");
+    }
+}
+
+#[test]
+fn a_block_inside_a_list_starts_where_its_fence_does() {
+    let source = "1. one\n   ```sh\n   if a; then\n     b\n   fi\n x\n   ```\n2. two<br>more\n";
+    let text: Vec<String> = unicode(source, 40)
+        .iter()
+        .map(|row| plain(row).trim_end().to_string())
+        .collect();
+    assert_eq!(
+        text,
+        [
+            "1. one",
+            "▏ sh",
+            "▏ if a; then",
+            "▏   b",
+            "▏ fi",
+            "▏ x",
+            "2. two",
+            "   more"
+        ]
+    );
+}
+
+#[test]
+fn a_quote_draws_the_lists_and_headings_it_holds() {
+    let text: Vec<String> = unicode("> ## Note\n> - one\n>   1. two\n> - [x] three\n", 40)
+        .iter()
+        .map(|row| plain(row).trim_end().to_string())
+        .collect();
+    assert_eq!(text, ["▏ Note", "▏ • one", "▏   1. two", "▏ ☑ three"]);
+}
+
+#[test]
+fn a_quote_draws_the_code_block_and_the_alert_it_holds() {
+    let text: Vec<String> = unicode(
+        "> [!WARNING]\n> ```c\n> > *a = b * c;\n>\n>     **x**\n> ```\n> *done*\n> ~~~\n> open\nafter *it*\n",
+        40,
+    )
+    .iter()
+    .map(|row| plain(row).trim_end().to_string())
+    .collect();
+    assert_eq!(
+        text,
+        [
+            "▏ Warning",
+            "▏ c",
+            "▏ > *a = b * c;",
+            "▏",
+            "▏     **x**",
+            "▏ done",
+            "▏ open",
+            "after it"
+        ]
+    );
+}
+
+#[test]
+fn emoji_written_as_two_characters_neither_push_text_off_a_row_nor_bend_a_table() {
+    let words: String = (0..12).map(|at| format!("⚠️ 경고{at} ")).collect();
+    let rows = unicode(&words, 30);
+    let text: String = rows.iter().map(plain).collect();
+    assert_eq!(text, words.trim_end());
+    for row in &rows {
+        assert!(row.width() <= 30, "{:?}", plain(row));
+    }
+
+    let table = "| 상태 | 비고 |\n|---|---|\n| ⚠️ 주의 | 👩\u{200d}💻 |\n| ✅ | 🇰🇷 e\u{301} |\n| 끝 | 1️⃣ |\n\n";
+    let rows = unicode(table, 40);
+    let wide = rows[0].width();
+    for row in rows.iter().filter(|row| !plain(row).is_empty()) {
+        assert_eq!(row.width(), wide, "{:?}", plain(row));
+    }
+}
+
+#[test]
+fn bold_and_italic_together_leave_no_star() {
+    let shown = |text: &str| {
+        unicode(text, 60)
+            .iter()
+            .map(plain)
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    };
+    assert_eq!(shown("***both*** end\n"), "both end");
+    assert_eq!(shown("**bold *inner*** end\n"), "bold inner end");
+    assert_eq!(shown("**bold** and *it*\n"), "bold and it");
+    assert_eq!(shown("2 ** 3 ** 4\n"), "2 ** 3 ** 4");
+    // Non-emphasis `*` inside code spans, escapes, math, links, or closed
+    // spans must not be miscounted as open italics.
+    assert_eq!(shown("***glob `*.rs`***\n"), "glob *.rs");
+    assert_eq!(shown("**match `*`***fast*\n"), "match *fast");
+    assert_eq!(shown("***a \\* b***\n"), "a * b");
+    assert_eq!(shown("**a \\* b***it*\n"), "a * bit");
+    assert_eq!(shown("***2 * 3***\n"), "2 * 3");
+    assert_eq!(shown("**2 * 3***it*\n"), "2 * 3it");
+    assert_eq!(shown("**[x](https://e.com/*)***it*\n"), "x (https://e.com/*)it");
+    assert_eq!(shown("**~~a *b~~***it*\n"), "a *bit");
+    let rows = unicode("***both***\n", 60);
+    let styled = rows[0]
+        .spans
+        .iter()
+        .find(|span| span.content == "both")
+        .expect("the word");
+    assert!(styled.style.add_modifier.contains(Modifier::BOLD | Modifier::ITALIC));
+}
+
+#[test]
+fn a_line_written_under_a_list_item_is_drawn_under_its_text() {
+    let rows = unicode(
+        "1. one\n   under\n   - two\n     under\n\n     and on\n- [ ] box\n      deep\nafter\n  as typed\n",
+        40,
+    );
+    let drawn: Vec<String> = rows.iter().map(plain).collect();
+    assert_eq!(
+        drawn,
+        [
+            "1. one",
+            "   under",
+            "  • two",
+            "    under",
+            "",
+            "    and on",
+            "☐ box",
+            "  deep",
+            "after",
+            "  as typed"
+        ]
+    );
+}
+
+#[test]
+fn every_row_of_a_quote_has_its_bars() {
+    let rows = unicode("> - a quoted item that wraps\n>> deeper text that wraps as well\n", 18);
+    let drawn: Vec<String> = rows.iter().map(|row| plain(row).trim_end().to_string()).collect();
+    assert_eq!(
+        drawn,
+        [
+            "▏ • a quoted item",
+            "▏   that wraps",
+            "▏ ▏ deeper text",
+            "▏ ▏ that wraps as",
+            "▏ ▏ well"
+        ]
+    );
+    let ascii = rows_of("> words that go on", 12, SymbolPreset::Ascii, ColorDepth::None, false);
+    assert!(ascii.iter().all(|row| plain(row).starts_with("| ")), "{ascii:?}");
+}
+
+#[test]
+fn a_quoted_table_is_a_table_behind_the_bar() {
+    let rows = unicode(
+        "> before\n> | a | b |\n> |---|---|\n> | 1 | 2 |\n> a | b\n\n> x | y\n",
+        30,
+    );
+    let drawn: Vec<String> = rows.iter().map(|row| plain(row).trim_end().to_string()).collect();
+    assert!(
+        drawn
+            .iter()
+            .filter(|row| !row.is_empty())
+            .all(|row| row.starts_with("▏ ")),
+        "{drawn:?}"
+    );
+    assert!(drawn.iter().any(|row| row.contains("│ 1 │ 2 │")), "{drawn:?}");
+    assert!(!drawn.iter().any(|row| row.contains("---")), "{drawn:?}");
+    assert_eq!(drawn.last().unwrap(), "▏ x | y");
+
+    // A quoted heading containing a pipe flushes the preceding quoted table rather than joining it.
+    let with_heading = unicode("> | a | b |\n> |---|---|\n> | 1 | 2 |\n> ## A | B\n", 30);
+    let heading_lines: Vec<String> = with_heading
+        .iter()
+        .map(|row| plain(row).trim_end().to_string())
+        .collect();
+    assert_eq!(heading_lines.last().unwrap(), "▏ A | B");
+
+    // Continuation lines with pipes or following an unindented fenced line stay aligned under nested list items.
+    let continued = unicode(
+        "1. one\n   - two\n     run a | b\n     ```\ncol0\n     ```\n     still under\n",
+        40,
+    );
+    let continued_lines: Vec<String> = continued.iter().map(plain).collect();
+    assert!(
+        continued_lines.contains(&"    run a | b".to_string()),
+        "{continued_lines:?}"
+    );
+    assert_eq!(continued_lines.last().unwrap(), "    still under");
 }

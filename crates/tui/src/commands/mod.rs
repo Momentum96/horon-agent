@@ -44,7 +44,6 @@ use std::time::{Duration, Instant, SystemTime};
 
 use horon_agent_sdk::RuntimeCommand;
 
-mod parse;
 mod skill_addresses;
 
 pub(crate) mod shell;
@@ -59,7 +58,8 @@ mod shell_tests;
 #[cfg(test)]
 mod tests;
 
-pub use parse::{ParsedCommand, fallback_description, substitute};
+pub use horon_agent_tool_types::slash::file::{ParsedCommand, fallback_description, substitute};
+use horon_agent_tool_types::slash::{self, BUILTIN_NAMES as LOCAL_NAMES, file as command_file};
 
 /// Changes to the model context of the current session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -742,14 +742,14 @@ impl Registry {
         if let Some((_, command)) = server_commands().iter().find(|(name, _)| name == word) {
             return Invocation::Server {
                 command: *command,
-                arguments: parse::server_arguments(*command, arguments),
+                arguments: command.split_arguments(arguments),
             };
         }
         // A skill also answers to its bare name, but only where no built-in,
         // harness command or file already owns that name: those are the
         // addresses the rest of the client was written against, and a skill
         // could otherwise take one over just by being installed.
-        if plain_skill_name(word)
+        if slash::plain_skill_name(word)
             && let Some(skill) = self.skill(word)
         {
             return expand_skills(&[skill], trimmed, arguments);
@@ -766,7 +766,11 @@ impl Registry {
                 display: trimmed.to_string(),
             };
         }
-        Invocation::Error(crate::help::unknown_in(self.lang, word))
+        // A file dragged into the terminal starts the line with its path.
+        if word.contains('/') {
+            return Invocation::Message(text.to_string());
+        }
+        Invocation::Error(crate::help::unknown_in(self.lang, word, &self.entries()))
     }
 
     /// The names matching the line being typed, and what Tab should insert.
@@ -891,7 +895,7 @@ impl Registry {
                     continue;
                 }
             };
-            let parsed = parse::parse(&text);
+            let parsed = command_file::parse(&text);
             commands.push(FileCommand {
                 name,
                 description: match parsed.description {
@@ -932,96 +936,6 @@ impl Default for Registry {
     }
 }
 
-/// The built-in names, for completion and `/help`.
-const LOCAL_NAMES: &[&str] = &[
-    "archived",
-    "artifact",
-    "clear",
-    "clear-context",
-    "commit",
-    "compact",
-    "copy",
-    "diff",
-    "effort",
-    "exit",
-    "export",
-    "fork",
-    "help",
-    "jobs",
-    "keys",
-    "language",
-    "links",
-    "live",
-    "mcp",
-    "model",
-    "new",
-    "note",
-    "pin",
-    "queue",
-    "quit",
-    "record",
-    "rename",
-    "replay",
-    "resume",
-    "retry",
-    "session",
-    "settings",
-    "side",
-    "skills",
-    "stats",
-    "swarm",
-    "switch",
-    "timezone",
-    "todo",
-    "tools",
-    "unpin",
-    "update",
-    "voice",
-];
-
-/// Every runtime command, in declaration order.
-const SERVER_VARIANTS: &[RuntimeCommand] = &[
-    RuntimeCommand::Skills,
-    RuntimeCommand::Context,
-    RuntimeCommand::Info,
-    RuntimeCommand::Memory,
-    RuntimeCommand::Swarm,
-    RuntimeCommand::Agents,
-    RuntimeCommand::ModelPreset,
-    RuntimeCommand::SubagentModel,
-    RuntimeCommand::Trim,
-    RuntimeCommand::Autoreview,
-    RuntimeCommand::Autojudge,
-    RuntimeCommand::Transport,
-    RuntimeCommand::Fast,
-    RuntimeCommand::Overnight,
-    RuntimeCommand::Productivity,
-    RuntimeCommand::Initiatives,
-    RuntimeCommand::RefreshModelList,
-    RuntimeCommand::Continue,
-    RuntimeCommand::ResumeAll,
-    RuntimeCommand::Remote,
-    RuntimeCommand::ServerReload,
-    RuntimeCommand::Review,
-    RuntimeCommand::Judge,
-    RuntimeCommand::Subagent,
-    RuntimeCommand::Auth,
-    RuntimeCommand::Logout,
-    RuntimeCommand::Plan,
-    RuntimeCommand::Observations,
-    RuntimeCommand::Goal,
-    RuntimeCommand::Advisor,
-    RuntimeCommand::Dirs,
-    RuntimeCommand::Mcp,
-    RuntimeCommand::Resources,
-    RuntimeCommand::Irc,
-    RuntimeCommand::Language,
-    RuntimeCommand::Timezone,
-    RuntimeCommand::Subagents,
-    RuntimeCommand::Persona,
-    RuntimeCommand::Loop,
-];
-
 /// Every runtime command under the name the protocol serialises it to.
 struct ServerCatalog {
     names: Vec<(String, RuntimeCommand)>,
@@ -1035,10 +949,10 @@ struct ServerCatalog {
 fn server_catalog() -> &'static ServerCatalog {
     static CATALOG: LazyLock<ServerCatalog> = LazyLock::new(|| {
         let mut catalog = ServerCatalog {
-            names: Vec::with_capacity(SERVER_VARIANTS.len()),
+            names: Vec::with_capacity(RuntimeCommand::LISTED.len()),
             warnings: Vec::new(),
         };
-        for command in SERVER_VARIANTS {
+        for command in RuntimeCommand::LISTED {
             // The built-in `/skills`, `/mcp` and `/swarm` own those names, so
             // the harness's own commands are not offered beside them: a listing
             // with the same name twice would name one command and run another.
@@ -1075,26 +989,13 @@ fn server_commands() -> &'static [(String, RuntimeCommand)] {
 
 /// What the listed skills expand to, with the request typed after them.
 ///
-/// The first clause is the same with and without a request, so a stored line
-/// reads one way whether or not the user added words to it. `display` is the
-/// line the user typed: the transcript shows the invocation, not the sentence
-/// the harness receives.
+/// `display` is the line the user typed: the transcript shows the invocation,
+/// not the sentence the harness receives.
 fn expand_skills(skills: &[&Skill], display: &str, arguments: &str) -> Invocation {
-    let addresses: Vec<String> = skills.iter().map(|skill| format!("skill://{}", skill.name)).collect();
-    let read = match addresses.split_last() {
-        Some((last, [])) => last.clone(),
-        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
-        None => String::new(),
-    };
-    let its = if addresses.len() > 1 { "their" } else { "its" };
-    let text = if arguments.is_empty() {
-        format!("Read {read} and follow {its} instructions.")
-    } else {
-        format!("Read {read} and follow {its} instructions for this request: {arguments}")
-    };
+    let names: Vec<&str> = skills.iter().map(|skill| skill.name.as_str()).collect();
     Invocation::Expanded {
         display: display.to_string(),
-        text,
+        text: slash::skill_message(&names, arguments),
     }
 }
 
@@ -1110,18 +1011,6 @@ fn shell_invocation(command: &str, form: Local) -> Invocation {
         command: form,
         arguments: command.to_string(),
     }
-}
-
-/// Whether a name can be a skill's bare address.
-///
-/// The same shape the harness reads as an identifier: a skill called `demo
-/// review` or `dir/notes` is listed and reachable as `/skill:<name>`, but as a
-/// bare word it would need quoting the resolver does not offer.
-fn plain_skill_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
 }
 
 /// The longest prefix every name shares.

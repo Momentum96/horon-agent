@@ -14,24 +14,34 @@ use crate::sdk_bridge::{
 pub fn format_mcp_report(lang: Language, report: &McpReport) -> String {
     let s = |key| crate::i18n::session(lang, key);
     match report {
-        McpReport::List(servers) => {
+        McpReport::List { servers, unusable } => {
             let mut out = String::from(s(SessionKey::McpServersHeader));
             if servers.is_empty() {
                 out.push('\n');
                 out.push_str(s(SessionKey::McpNoServers));
             }
             for server in servers {
-                let status = if server.enabled {
-                    s(SessionKey::McpStatusEnabled)
-                } else {
-                    s(SessionKey::McpStatusDisabled)
+                let status = match server.connection.as_deref() {
+                    _ if !server.enabled => s(SessionKey::McpStatusDisabled),
+                    Some("connected") => s(SessionKey::McpStatusConnected),
+                    Some("connecting") => s(SessionKey::McpStatusConnecting),
+                    Some("failed") => s(SessionKey::McpStatusFailed),
+                    _ => s(SessionKey::McpStatusEnabled),
                 };
                 out.push('\n');
                 out.push_str(&server.name);
                 out.push_str(" · ");
                 out.push_str(&server.transport);
                 out.push_str(" · ");
-                out.push_str(status);
+                out.push_str(&status.replace("{name}", &server.name));
+            }
+            for (path, reason) in unusable {
+                out.push('\n');
+                out.push_str(
+                    &s(SessionKey::McpFileNotUsed)
+                        .replace("{path}", path)
+                        .replace("{reason}", reason),
+                );
             }
             out
         }
@@ -129,7 +139,7 @@ pub fn format_session_info(lang: Language, report: &SessionInfoReport) -> String
             out.push('\n');
             out.push_str(s(SessionKey::SessionStatus));
             out.push_str(": ");
-            out.push_str(status);
+            out.push_str(&localize_session_status(lang, status));
             out.push('\n');
         }
         SessionListingInfo::NotListed => {

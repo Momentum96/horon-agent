@@ -25,8 +25,11 @@ class Provider(BaseHTTPRequestHandler):
             self.wfile.write(json.dumps({'data': [{'b64_json': self.server.picture}]}).encode())
             return
         messages = request['messages']
-        prompt = next((str(m['content']) for m in reversed(messages) if m['role'] == 'user'
-                       and '-test' in str(m['content'])), '')
+        asked = next((i for i in reversed(range(len(messages))) if messages[i]['role'] == 'user'
+                      and '-test' in str(messages[i]['content'])), None)
+        prompt = '' if asked is None else str(messages[asked]['content'])
+        # News of a finished child can follow the result, so the last message does not tell.
+        answered = asked is not None and any(m['role'] == 'tool' for m in messages[asked:])
         if 'wait-test' in prompt:
             self.server.waiting.set()
             self.server.release.wait(30)
@@ -38,9 +41,12 @@ class Provider(BaseHTTPRequestHandler):
             self.wfile.write(b'{"error":{"message":"provider-rejected"}}')
             return
         name = 'allowed.txt' if 'allow-test' in prompt else 'denied.txt'
-        call = ('allow-test' in prompt or 'deny-test' in prompt) and messages[-1]['role'] != 'tool'
+        call = ('allow-test' in prompt or 'deny-test' in prompt) and not answered
         cases = {
             'child-test': [('task', {'blocking': True, 'tasks': [{'name': 'Reader', 'task': 'inspect sample.rs'}]})],
+            'crew-test': [('task', {'tasks': [{'name': 'Scout', 'task': 'scout-test'},
+                                              {'name': 'Lost', 'task': 'fault-test'}]})],
+            'scout-test': [('read', {'file_path': 'sample.rs'})],
             'image-test': [('generate_image', {'prompt': 'blue square'})],
             'cards-test': [('read', {'file_path': 'sample.rs', 'start_line': 2, 'end_line': 3}),
                            ('agentgrep', {'query': 'example_token', 'path': 'sample.rs'})],
@@ -50,7 +56,7 @@ class Provider(BaseHTTPRequestHandler):
                                               'priority': 'high', 'confidence': 'validated'}]})],
         }
         tools = next((items for key, items in cases.items() if key in prompt), None)
-        if tools and messages[-1]['role'] != 'tool':
+        if tools and not answered:
             call = True
             delta = {'role': 'assistant', 'tool_calls': [
                 {'index': index, 'id': 'call_' + tool, 'type': 'function',
@@ -61,8 +67,10 @@ class Provider(BaseHTTPRequestHandler):
                     'intent': 'Verify shell output'}
             delta = {'role': 'assistant', 'tool_calls': [{'index': 0, 'id': 'call_' + name,
                      'type': 'function', 'function': {'name': 'bash', 'arguments': json.dumps(args)}}]}
+        elif 'skill-test' in prompt and 'skill://demo-review' in prompt:
+            delta = {'role': 'assistant', 'content': 'skill-reply ' + request['model']}
         else:
-            label = next((key for key in ('allow', 'deny', 'after', 'terminal', 'ask', 'cards', 'edit', 'plan', 'child', 'image')
+            label = next((key for key in ('allow', 'deny', 'after', 'terminal', 'ask', 'cards', 'edit', 'plan', 'child', 'crew', 'scout', 'image')
                           if key + '-test' in prompt), 'verified')
             delta = {'role': 'assistant', 'content': label + '-reply ' + request['model']}
         self.send_response(200)
@@ -113,6 +121,9 @@ def isolated(root):
         server.waiting = threading.Event()
         server.release = threading.Event()
         threading.Thread(target=server.serve_forever, daemon=True).start()
+        (root / '.horon/skills/demo-review').mkdir(parents=True)
+        (root / '.horon/skills/demo-review/SKILL.md').write_text(
+            '---\nname: demo-review\ndescription: Review a demo\n---\nReview it.\n')
         (root / '.horon/config.toml').write_text(f'''[provider]
 default_provider = "local-test"
 [providers.local-test]
@@ -125,6 +136,9 @@ roles.image = "test-image"
 id = "test-a"
 [[providers.local-test.models]]
 id = "test-b"
+[acp]
+profile = "standard"
+tool_profile = "acp"
 [tools]
 approval_mode = "write"
 ''')
@@ -220,6 +234,41 @@ def smoke(root, env, server):
         version = run('horon', '--version').split()[1].lstrip('v')
         until(lambda: version in capture().splitlines(), 'running Horon version')
         print('welcome:', capture()[-350:], flush=True)
+        # The whole catalog is listed, with values and a glyph Tern draws as an icon.
+        def rows():
+            tree = json.loads(ctl('tree', '.sf-overlay .sf-item'))
+            return [node['text'] for node in tree.get('nodes', [])]
+
+        def menu(text, *names):
+            run('tern', 'send', pane, 'text', text)
+            until(lambda: all(any(row.startswith(name) for row in rows()) for name in names), text + ' menu')
+
+        menu('/', 'commands', 'switch', 'effort', 'plan')
+        assert '.sf-t-icon' in ctl('boxes', '.sf-overlay .sf-item-detail .sf-t-icon')
+        menu('switch', 'switch test-a', 'switch test-b')
+        run('tern', 'send', pane, 'text', ' test-a')
+        run('tern', 'send', pane, 'keys', 'Enter')
+        expect('Switched model to')
+        menu('/effort', *('effort ' + level for level in ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')))
+        run('tern', 'send', pane, 'keys', 'Enter')
+        until(lambda: '"minimal"' in ctl('tree') and '"xhigh"' in ctl('tree'), 'effort picker')
+        run('tern', 'send', pane, 'keys', 'Escape')
+        send('/switch test-b')
+        until(lambda: capture().count('Switched model to') == 2, 'model restored')
+        # Skills complete by address, and /skills offers all of them in a form.
+        menu('/skill:', 'skill:demo-review')
+        for _ in '/skill:':
+            run('tern', 'send', pane, 'keys', 'Backspace')
+        # Tern closes the menu at a space, so second values show under the name.
+        menu('/irc', 'irc policy ask', 'irc policy deny')
+        for _ in '/irc':
+            run('tern', 'send', pane, 'keys', 'Backspace')
+        send('/skills')
+        until(lambda: '"demo-review"' in ctl('tree'), 'skill picker')
+        run('tern', 'send', pane, 'keys', 'Escape')
+        send('/skill:demo-review skill-test')
+        expect('skill-reply test-b')
+        print('slash menu: commands, values, skills and pickers', flush=True)
         send('allow-test')
         expect('allowed.txt')
         assert not (root / 'allowed.txt').exists()
@@ -262,6 +311,12 @@ def smoke(root, env, server):
         until(lambda: 'inspect sample.rs' in capture() and 'verified-reply test-b' in capture(), 'child answer')
         ctl('key', 'Escape')
         expect('child-reply test-b')
+        send('crew-test')
+        choose('Allow once', 'task')
+        expect('Scout finished')
+        expect('scout-reply test-b')
+        expect('Lost failed')
+        until(lambda: capture().count('crew-reply test-b') > 1, 'answer to the finished children')
         send('image-test')
         choose('Allow once', 'generate_image')
         expect('image-reply test-b')

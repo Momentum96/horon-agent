@@ -798,7 +798,10 @@ fn side_flag_boundary_settings_narrow_tabs_and_command_notices_localize_in_korea
     app.submit("/session pin");
     app.submit("/rename");
     for msg in [
-        crate::sdk_bridge::Incoming::ModelSet("mock-strong".to_string()),
+        crate::sdk_bridge::Incoming::ModelSet {
+            name: "mock-strong".to_string(),
+            unlisted: None,
+        },
         crate::sdk_bridge::Incoming::ContextCleared,
         crate::sdk_bridge::Incoming::Compacted(horon_agent_sdk::HandoffCompaction::NothingToCover),
         crate::sdk_bridge::Incoming::Compacted(horon_agent_sdk::HandoffCompaction::Committed { covered: 10 }),
@@ -1103,10 +1106,7 @@ fn session_info_git_refusals_and_runtime_notices_localize_and_preserve_english()
         body.contains("파일: /tmp/s-info/events.jsonl (아직 디스크에 기록되지 않음"),
         "{body}"
     );
-    assert!(
-        body.contains("제목: 세션 제목\n폴더: /tmp/ws\n상태: attached"),
-        "{body}"
-    );
+    assert!(body.contains("제목: 세션 제목\n폴더: /tmp/ws\n상태: 연결됨"), "{body}");
     assert!(
         body.contains("공급자\n이름: mock\n모델: mock-fast\n추론 강도: 알 수 없음"),
         "{body}"

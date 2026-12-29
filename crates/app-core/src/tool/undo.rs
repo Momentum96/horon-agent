@@ -57,6 +57,8 @@ struct RedoEntry {
 struct SessionJournal {
     store: SnapshotStore,
     redo: Vec<RedoEntry>,
+    /// The files changed since [`take_changed`] was asked last.
+    changed: std::collections::BTreeSet<PathBuf>,
 }
 
 impl SessionJournal {
@@ -125,6 +127,7 @@ pub(crate) fn record(ctx: &ToolContext, files: Vec<PendingFile>) {
 
     let journal = session(&ctx.session_id);
     let mut journal = lock(&journal);
+    journal.changed.extend(merged.iter().map(|file| file.path.clone()));
     for PendingFile { path, before, after } in merged {
         if let Err(error) = journal.store.begin_file(&ctx.tool_call_id, &path, before, after) {
             crate::logging::warn(&format!(
@@ -143,6 +146,15 @@ pub(crate) fn record(ctx: &ToolContext, files: Vec<PendingFile>) {
             let _ = journal.store.abort(&ctx.tool_call_id);
         }
     }
+}
+
+/// The files this session's tools changed since the last time this was asked.
+pub(crate) fn take_changed(session_id: &str) -> Vec<PathBuf> {
+    let journals = journals().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(journal) = journals.get(session_id) else {
+        return Vec::new();
+    };
+    std::mem::take(&mut lock(journal).changed).into_iter().collect()
 }
 
 pub(crate) fn redo_enabled() -> bool {
@@ -355,7 +367,9 @@ impl Tool for UndoTool {
         let (unit_id, recorded) = {
             let journal = lock(&journal);
             let Some(unit) = journal.store.history().last() else {
-                anyhow::bail!("Nothing to undo: this session recorded no file mutation.");
+                anyhow::bail!(
+                    "Nothing to undo: no file change of this session is recorded since its server started. A change made before that, or by a command, has to be reverted by hand."
+                );
             };
             (unit.tool_call_id.clone(), materialize(&journal.store, unit))
         };
@@ -369,6 +383,14 @@ impl Tool for UndoTool {
         }
         if !stale.is_empty() && !params.force {
             anyhow::bail!("{}", refusal("Undo", &unit_id, &stale, true));
+        }
+
+        let writing_paths = recorded
+            .iter()
+            .filter(|file| matches!(file.before, FileContent::Bytes(_)))
+            .map(|file| file.path.as_path());
+        if let Some(dir) = super::gone_dir::missing_working_dir_for(&ctx, writing_paths) {
+            return Err(super::ToolRejected(super::gone_dir::write_refusal(dir, &ctx.session_id)).into());
         }
 
         let entry = RedoEntry {
@@ -475,6 +497,16 @@ impl Tool for RedoTool {
             let message = refusal("Redo", &entry.tool_call_id, &stale, true);
             lock(&journal).redo.push(entry);
             anyhow::bail!("{message}");
+        }
+
+        let writing_paths = entry
+            .files
+            .iter()
+            .filter(|file| matches!(file.after, FileContent::Bytes(_)))
+            .map(|file| file.path.as_path());
+        if let Some(dir) = super::gone_dir::missing_working_dir_for(&ctx, writing_paths) {
+            lock(&journal).redo.push(entry);
+            return Err(super::ToolRejected(super::gone_dir::write_refusal(dir, &ctx.session_id)).into());
         }
 
         let wanted: Vec<_> = entry

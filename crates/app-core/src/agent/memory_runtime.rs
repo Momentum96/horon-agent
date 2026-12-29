@@ -3,9 +3,11 @@
 
 use super::Agent;
 use crate::config::MemoryBackendKind;
+use crate::i18n::in_language;
 use crate::memory_backends::{self, SessionMemoryContext};
 use crate::message::{ContentBlock, Message, Role};
 use anyhow::{Result, bail};
+use horon_agent_tool_types::Language;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -98,14 +100,54 @@ impl MemoryToolPolicyBaseline {
     }
 }
 
-/// Fail when turning this session's memory on or off would undo the administrator's setting.
-fn keep_managed_memory(on: bool) -> Result<()> {
-    let managed = crate::config::Managed::current();
+/// Fail when turning this session's memory on or off would undo `managed`.
+fn keep_managed_memory_with(managed: &crate::config::Managed<'_>, on: bool) -> Result<()> {
     managed.keep("features.memory", on != managed.config.features.memory)?;
     managed.keep(
         "memory.backend",
         on != (managed.config.memory.backend != Some(MemoryBackendKind::Off)),
     )
+}
+
+/// Fail when choosing `kind` for this session would undo `managed`.
+pub(super) fn keep_managed_backend_with(managed: &crate::config::Managed<'_>, kind: MemoryBackendKind) -> Result<()> {
+    keep_managed_memory_with(managed, kind != MemoryBackendKind::Off)?;
+    managed.keep("memory.backend", managed.config.memory.backend != Some(kind))
+}
+
+/// Fail when turning this session's memory on or off would undo the administrator's setting.
+fn keep_managed_memory(on: bool) -> Result<()> {
+    let managed = crate::config::Managed::current();
+    keep_managed_memory_with(&managed, on)
+}
+
+/// Drop a stored choice that `managed` refuses by now.
+pub(super) fn keep_allowed_choice_with(session: &mut crate::session::Session, managed: &crate::config::Managed<'_>) {
+    session.memory_off = session.memory_off && keep_managed_memory_with(managed, false).is_ok();
+    if let Some(kind) = session.memory_backend {
+        session.memory_backend = keep_managed_backend_with(managed, kind).is_ok().then_some(kind);
+    }
+}
+
+/// Drop a stored choice that the administrator's setting refuses by now.
+pub(super) fn keep_allowed_choice(session: &mut crate::session::Session) {
+    if !session.memory_off && session.memory_backend.is_none() {
+        return;
+    }
+    let managed = crate::config::Managed::current();
+    keep_allowed_choice_with(session, &managed);
+}
+
+/// Effective `memory_enabled` flag for `session` after [`keep_allowed_choice`].
+///
+/// A persisted non-`off` backend choice enables memory for that session even
+/// when `[features] memory = false`, while `memory_off` always disables it.
+pub(super) fn resolved_memory_enabled(session: &crate::session::Session, config: &crate::config::Config) -> bool {
+    !session.memory_off
+        && (config.features.memory
+            || session
+                .memory_backend
+                .is_some_and(|kind| kind != MemoryBackendKind::Off))
 }
 
 fn tool_is_callable(name: &str, allowed: &Option<HashSet<String>>, disabled: &HashSet<String>) -> bool {
@@ -125,8 +167,8 @@ impl Agent {
             parent_session_id: self.session.parent_id.clone(),
             working_dir: self.session.working_dir.clone(),
             is_protocol_mode,
-            memory_enabled: self.memory_enabled,
-            backend_override: self.memory_backend_override,
+            memory_enabled: self.memory_enabled(),
+            backend_override: self.session.memory_backend,
             // A one-shot `run` is an ordinary persisted session: it recalls,
             // retains, and flushes at close like any other. A debug session and
             // a `--no-session` (memory-only) run keep no transcript at all, so
@@ -151,7 +193,7 @@ impl Agent {
     pub async fn set_memory_backend_override(&mut self, backend: Option<MemoryBackendKind>) {
         let previous = self.effective_memory_backend();
         let position = self.session.active_history_offset() + self.session.active_context().len();
-        self.memory_backend_override = backend;
+        self.session.memory_backend = backend;
         self.reset_memory_if_backend_changed(previous, position);
         self.sync_memory_context_registration();
         self.sync_memory_backend_tools().await;
@@ -213,20 +255,32 @@ impl Agent {
     ///
     /// Selecting `off` stops memory without forgetting the last backend: an
     /// explicit enable restores it instead of staying off.
-    async fn apply_memory_backend_selection(&mut self, kind: MemoryBackendKind) {
+    async fn apply_memory_backend_selection(
+        &mut self,
+        kind: MemoryBackendKind,
+        clear_session_override: bool,
+    ) -> Result<()> {
         let previous = self.effective_memory_backend();
         let position = self.session.active_history_offset() + self.session.active_context().len();
         self.memory_enabled = kind != MemoryBackendKind::Off;
+        if clear_session_override {
+            self.session.memory_off = false;
+            self.session.memory_backend = None;
+        } else {
+            self.session.memory_off = kind == MemoryBackendKind::Off;
+            if kind != MemoryBackendKind::Off {
+                self.session.memory_backend = Some(kind);
+            }
+        }
         if kind == MemoryBackendKind::Off {
             crate::memory::clear_pending_memory(&self.session.id);
-        } else {
-            self.memory_backend_override = Some(kind);
         }
         let memory_on = self.effective_memory_backend() != MemoryBackendKind::Off;
         self.session.record_memory_epoch(position, memory_on, None);
         self.reset_memory_if_backend_changed(previous, position);
         self.sync_memory_context_registration();
         self.sync_memory_backend_tools().await;
+        self.save_session()
     }
 
     /// Turn this session's memory on, restoring a backend that is actually on.
@@ -239,9 +293,16 @@ impl Agent {
     /// with no selection or setting the session uses `wiki`. The fallback is
     /// pinned as this session's override so the next resolution cannot slip back
     /// to `off`.
-    pub async fn enable_memory(&mut self) -> MemoryBackendKind {
+    pub async fn enable_memory(&mut self) -> Result<MemoryBackendKind> {
+        let backend = self.select_enabled_memory().await;
+        self.save_session()?;
+        Ok(backend)
+    }
+
+    async fn select_enabled_memory(&mut self) -> MemoryBackendKind {
         let previous = self.effective_memory_backend();
         self.memory_enabled = true;
+        self.session.memory_off = false;
         let resolved = self.effective_memory_backend();
         let config = crate::config::config();
         let position = self.session.active_history_offset() + self.session.active_context().len();
@@ -254,17 +315,21 @@ impl Agent {
             memory_backends::reset_session_memory(&self.session_memory_context(), config, position);
         }
         if resolved != MemoryBackendKind::Off {
+            if !config.features.memory || self.is_protocol_mode {
+                self.session.memory_backend = Some(resolved);
+            }
             self.sync_memory_context_registration();
             self.sync_memory_backend_tools().await;
             return resolved;
         }
         let fallback = self
-            .memory_backend_override
+            .session
+            .memory_backend
             .filter(|kind| *kind != MemoryBackendKind::Off)
             .or_else(|| config.memory.backend.filter(|kind| *kind != MemoryBackendKind::Off))
             .or_else(|| (config.memories.enabled == Some(true)).then_some(MemoryBackendKind::Local))
             .unwrap_or(MemoryBackendKind::Wiki);
-        self.memory_backend_override = Some(fallback);
+        self.session.memory_backend = Some(fallback);
         self.reset_memory_if_backend_changed(resolved, position);
         self.sync_memory_context_registration();
         self.sync_memory_backend_tools().await;
@@ -575,6 +640,7 @@ impl Agent {
     /// and direct REPL `/memory`.
     pub async fn handle_memory_command(&mut self, args: &[String]) -> Result<(Value, String)> {
         let first = args.first().map(|s| s.trim().to_ascii_lowercase());
+        let lang = crate::i18n::effective_language_for_session(self.session_id());
         match first.as_deref() {
             // Built-in Horon toggle & status subcommands
             Some("status") | Some("show") => {
@@ -585,17 +651,11 @@ impl Agent {
                     "activity": self.debug_memory_profile(),
                     "pipeline_active": crate::memory_agent::is_active(),
                 });
-                let msg = format!(
-                    "Memory: {} (backend: {}, session: {})",
-                    if backend == MemoryBackendKind::Off { "off" } else { "on" },
-                    backend.as_str(),
-                    if self.memory_enabled() { "allowed" } else { "disabled" }
-                );
-                return Ok((data, msg));
+                return Ok((data, status_text(lang, backend, self.memory_enabled())));
             }
             Some("on") | Some("enable") => {
                 keep_managed_memory(true)?;
-                let backend = self.enable_memory().await;
+                let backend = self.enable_memory().await?;
                 return Ok((
                     json!({
                         "enabled": true,
@@ -603,12 +663,12 @@ impl Agent {
                         "activity": self.debug_memory_profile(),
                         "pipeline_active": crate::memory_agent::is_active(),
                     }),
-                    format!("Memory enabled for this session (backend: {}).", backend.as_str()),
+                    switched_text(lang, Some(backend)),
                 ));
             }
             Some("off") | Some("disable") => {
                 keep_managed_memory(false)?;
-                self.set_memory_enabled(false);
+                self.turn_memory_off()?;
                 self.sync_memory_backend_tools().await;
                 return Ok((
                     json!({
@@ -617,16 +677,16 @@ impl Agent {
                         "activity": self.debug_memory_profile(),
                         "pipeline_active": crate::memory_agent::is_active(),
                     }),
-                    "Memory disabled for this session.".to_string(),
+                    switched_text(lang, None),
                 ));
             }
             Some("toggle") => {
                 let next = !self.memory_enabled();
                 keep_managed_memory(next)?;
                 let backend = if next {
-                    self.enable_memory().await
+                    self.enable_memory().await?
                 } else {
-                    self.set_memory_enabled(false);
+                    self.turn_memory_off()?;
                     self.sync_memory_backend_tools().await;
                     MemoryBackendKind::Off
                 };
@@ -637,27 +697,42 @@ impl Agent {
                         "activity": self.debug_memory_profile(),
                         "pipeline_active": crate::memory_agent::is_active(),
                     }),
-                    format!(
-                        "Memory {} for this session (backend: {}).",
-                        if next { "enabled" } else { "disabled" },
-                        backend.as_str()
-                    ),
+                    switched_text(lang, next.then_some(backend)),
                 ));
             }
             Some("extract") => {
                 let backend = self.effective_memory_backend();
                 if backend != MemoryBackendKind::Wiki {
-                    bail!(
-                        "`/memory extract` is only available for the wiki backend (active: '{}'); no wiki sidecar receives this conversation.",
-                        backend.as_str()
-                    );
+                    let active = backend.as_str();
+                    bail!(in_language!(
+                        lang,
+                        "`/memory extract` is only available for the wiki backend (active: '{active}'); no wiki sidecar receives this conversation.",
+                        "`/memory extract`는 wiki 백엔드에서만 사용할 수 있습니다 (현재: '{active}'). 이 대화를 받는 wiki 사이드카가 없습니다.",
+                        "`/memory extract` は wiki バックエンドでのみ使用できます（現在: '{active}'）。この会話を受け取る wiki サイドカーはありません。",
+                        "`/memory extract` 仅适用于 wiki 后端（当前：'{active}'）；没有接收此对话的 wiki 边车。",
+                        "`/memory extract` solo está disponible para el backend wiki (activo: '{active}'); ningún sidecar wiki recibe esta conversación.",
+                    ));
                 }
                 if !self.memory_enabled() {
-                    bail!("Memory is disabled for this session");
+                    bail!(in_language!(
+                        lang,
+                        "Memory is disabled for this session",
+                        "이 세션에서는 메모리가 꺼져 있습니다.",
+                        "このセッションではメモリが無効です。",
+                        "此会话已关闭记忆。",
+                        "La memoria está desactivada en esta sesión.",
+                    ));
                 }
                 let transcript = self.build_transcript_for_extraction();
                 if transcript.len() < 200 {
-                    bail!("Not enough transcript for memory extraction");
+                    bail!(in_language!(
+                        lang,
+                        "Not enough transcript for memory extraction",
+                        "메모리를 추출하기에는 대화 내용이 아직 부족합니다.",
+                        "メモリを抽出するには会話内容がまだ不足しています。",
+                        "对话内容不足，无法提取记忆。",
+                        "No hay suficiente conversación para extraer memoria.",
+                    ));
                 }
                 crate::memory_agent::trigger_final_extraction_with_dir(
                     transcript,
@@ -666,22 +741,52 @@ impl Agent {
                 );
                 return Ok((
                     json!({ "scheduled": true }),
-                    "Memory extraction scheduled, not yet completed.".to_string(),
+                    in_language!(
+                        lang,
+                        "Memory extraction scheduled, not yet completed.",
+                        "메모리 추출을 예약했습니다. 아직 끝나지 않았습니다.",
+                        "メモリの抽出を予約しました。まだ完了していません。",
+                        "已安排记忆提取，尚未完成。",
+                        "Extracción de memoria programada; aún no ha terminado.",
+                    ),
                 ));
             }
             Some("config") => {
                 let [_, action, key, value] = args else {
-                    bail!("Usage: /memory config set <key> <value>");
+                    bail!(in_language!(
+                        lang,
+                        "Usage: /memory config set <key> <value>",
+                        "사용법: /memory config set <키> <값>",
+                        "使い方: /memory config set <キー> <値>",
+                        "用法：/memory config set <键> <值>",
+                        "Uso: /memory config set <clave> <valor>",
+                    ));
                 };
                 if action != "set" {
-                    bail!("Usage: /memory config set <key> <value>");
+                    bail!(in_language!(
+                        lang,
+                        "Usage: /memory config set <key> <value>",
+                        "사용법: /memory config set <키> <값>",
+                        "使い方: /memory config set <キー> <値>",
+                        "用法：/memory config set <键> <值>",
+                        "Uso: /memory config set <clave> <valor>",
+                    ));
                 }
                 let was_autolearn = crate::config::config().autolearn.enabled;
                 crate::memory_settings::save(key, value)?;
                 let row = crate::effective_settings::effective_settings()
                     .into_iter()
                     .find(|row| row.key == *key)
-                    .ok_or_else(|| anyhow::anyhow!("Saved {key}, but could not read the effective value"))?;
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(in_language!(
+                            lang,
+                            "Saved {key}, but could not read the effective value",
+                            "{key}을(를) 저장했지만 적용된 값을 읽지 못했습니다.",
+                            "{key} を保存しましたが、有効な値を読み取れませんでした。",
+                            "已保存 {key}，但无法读取生效值。",
+                            "Se guardó {key}, pero no se pudo leer el valor efectivo.",
+                        ))
+                    })?;
                 if key == "autolearn.enabled" && was_autolearn != crate::config::config().autolearn.enabled {
                     self.sync_memory_backend_tools().await;
                 }
@@ -691,11 +796,16 @@ impl Agent {
                     crate::effective_settings::EffectiveSource::Env => "env",
                     crate::effective_settings::EffectiveSource::Cli => "cli",
                 };
+                let effective = &row.value;
                 return Ok((
                     json!({"key": key, "saved": value, "effective": row.value, "source": source, "origin": row.origin}),
-                    format!(
-                        "Saved {key} = {value} to config.toml. Effective value: {} ({source}). In-flight work is not restarted.",
-                        row.value
+                    in_language!(
+                        lang,
+                        "Saved {key} = {value} to config.toml. Effective value: {effective} ({source}). In-flight work is not restarted.",
+                        "{key} = {value} 설정을 config.toml에 저장했습니다. 적용 값: {effective} ({source}). 진행 중인 작업은 재시작하지 않습니다.",
+                        "{key} = {value} を config.toml に保存しました。有効な値: {effective} ({source})。実行中の処理は再起動しません。",
+                        "已将 {key} = {value} 保存到 config.toml。生效值：{effective}（{source}）。进行中的任务不会重启。",
+                        "Se guardó {key} = {value} en config.toml. Valor efectivo: {effective} ({source}). El trabajo en curso no se reinicia.",
                     ),
                 ));
             }
@@ -708,45 +818,60 @@ impl Agent {
                             "backend": backend.as_str(),
                             "available": ["off", "sharpshooter", "mnemopi", "local", "hindsight", "wiki"],
                         }),
-                        format!("Active memory backend: {}", backend.as_str()),
+                        {
+                            let backend = backend.as_str();
+                            in_language!(
+                                lang,
+                                "Active memory backend: {backend}",
+                                "사용 중인 메모리 백엔드: {backend}",
+                                "使用中のメモリバックエンド: {backend}",
+                                "当前记忆后端：{backend}",
+                                "Backend de memoria activo: {backend}",
+                            )
+                        },
                     ));
                 }
                 let (persist, target_raw) =
                     if rest[0].eq_ignore_ascii_case("global") || rest[0].eq_ignore_ascii_case("--save") {
                         let Some(val) = rest.get(1) else {
-                            bail!("Usage: /memory backend [global] <off|sharpshooter|mnemopi|local|hindsight|wiki>");
+                            bail!(in_language!(
+                                lang,
+                                "Usage: /memory backend [global] <off|sharpshooter|mnemopi|local|hindsight|wiki>",
+                                "사용법: /memory backend [global] <off|sharpshooter|mnemopi|local|hindsight|wiki>",
+                                "使い方: /memory backend [global] <off|sharpshooter|mnemopi|local|hindsight|wiki>",
+                                "用法：/memory backend [global] <off|sharpshooter|mnemopi|local|hindsight|wiki>",
+                                "Uso: /memory backend [global] <off|sharpshooter|mnemopi|local|hindsight|wiki>",
+                            ));
                         };
                         (true, val.as_str())
                     } else {
                         (false, rest[0].as_str())
                     };
                 let kind = MemoryBackendKind::parse(target_raw).ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "Unknown memory backend '{target_raw}'. Expected: off, sharpshooter, mnemopi, local, hindsight, wiki"
-                    )
+                    anyhow::anyhow!(in_language!(
+                        lang,
+                        "Unknown memory backend '{target_raw}'. Expected: off, sharpshooter, mnemopi, local, hindsight, wiki",
+                        "알 수 없는 메모리 백엔드 '{target_raw}'입니다. 사용 가능: off, sharpshooter, mnemopi, local, hindsight, wiki",
+                        "不明なメモリバックエンド '{target_raw}' です。指定可能: off, sharpshooter, mnemopi, local, hindsight, wiki",
+                        "未知的记忆后端“{target_raw}”。可选值：off、sharpshooter、mnemopi、local、hindsight、wiki",
+                        "Backend de memoria desconocido '{target_raw}'. Valores esperados: off, sharpshooter, mnemopi, local, hindsight, wiki",
+                    ))
                 })?;
                 {
                     // Not held across the await below: the check is not `Send`.
                     let managed = crate::config::Managed::current();
-                    managed.keep("memory.backend", managed.config.memory.backend != Some(kind))?;
+                    keep_managed_backend_with(&managed, kind)?;
                 }
                 if persist {
                     crate::config::Config::set_memory_backend(Some(kind))?;
                 }
-                self.apply_memory_backend_selection(kind).await;
+                self.apply_memory_backend_selection(kind, persist).await?;
                 return Ok((
                     json!({
                         "backend": kind.as_str(),
                         "persisted": persist,
                     }),
-                    if persist {
-                        format!(
-                            "Switched memory backend to '{}' and saved to config.toml.",
-                            kind.as_str()
-                        )
-                    } else {
-                        format!("Switched session memory backend to '{}'.", kind.as_str())
-                    },
+                    backend_chosen_text(lang, kind, persist),
                 ));
             }
             _ => {}
@@ -766,7 +891,14 @@ impl Agent {
                     .map(|(text, _)| text)
             });
             let msg = summary.clone().unwrap_or_else(|| {
-                "Memory payload is empty (memory backend off, disabled, or no memory available).".to_string()
+                in_language!(
+                    lang,
+                    "Memory payload is empty (memory backend off, disabled, or no memory available).",
+                    "아직 저장된 메모리가 없습니다.",
+                    "保存されたメモリはまだありません。",
+                    "还没有保存的记忆。",
+                    "Todavía no hay memoria guardada.",
+                )
             });
             return Ok((
                 json!({
@@ -789,7 +921,100 @@ impl Agent {
         if reply.refresh_prompt {
             self.locked_tools = None;
         }
-        Ok((reply.data, reply.message))
+        let message = if matches!(first.as_deref(), None | Some("view")) && reply.data["payload"].is_null() {
+            in_language!(
+                lang,
+                "Memory payload is empty (memory backend off, disabled, or no memory available).",
+                "아직 저장된 메모리가 없습니다.",
+                "保存されたメモリはまだありません。",
+                "还没有保存的记忆。",
+                "Todavía no hay memoria guardada.",
+            )
+        } else if matches!(first.as_deref(), Some("stats" | "diagnose")) && backend == MemoryBackendKind::Off {
+            in_language!(
+                lang,
+                "Memory backend is off — there is nothing to show.",
+                "메모리 백엔드가 꺼져 있어 표시할 내용이 없습니다.",
+                "メモリバックエンドがオフのため、表示する内容はありません。",
+                "记忆后端已关闭，没有可显示的内容。",
+                "El backend de memoria está desactivado; no hay nada que mostrar.",
+            )
+        } else {
+            reply.message
+        };
+        Ok((reply.data, message))
+    }
+}
+
+fn status_text(lang: Language, backend: MemoryBackendKind, allowed: bool) -> String {
+    let on = backend != MemoryBackendKind::Off;
+    let backend = backend.as_str();
+    let [state, session] = match lang {
+        Language::En => [
+            if on { "on" } else { "off" },
+            if allowed { "allowed" } else { "disabled" },
+        ],
+        Language::Ko => [if on { "켜짐" } else { "꺼짐" }, if allowed { "사용" } else { "꺼 둠" }],
+        Language::Jp => [if on { "オン" } else { "オフ" }, if allowed { "許可" } else { "無効" }],
+        Language::Zh => [if on { "开" } else { "关" }, if allowed { "允许" } else { "已关闭" }],
+        Language::Es => [
+            if on { "activada" } else { "desactivada" },
+            if allowed { "permitida" } else { "desactivada" },
+        ],
+    };
+    in_language!(
+        lang,
+        "Memory: {state} (backend: {backend}, session: {session})",
+        "메모리: {state} (백엔드: {backend}, 이 세션: {session})",
+        "メモリ: {state} (バックエンド: {backend}、このセッション: {session})",
+        "记忆：{state}（后端：{backend}，此会话：{session}）",
+        "Memoria: {state} (backend: {backend}, sesión: {session})",
+    )
+}
+
+/// What a session did with its memory: on with a backend, or off.
+fn switched_text(lang: Language, on: Option<MemoryBackendKind>) -> String {
+    let Some(backend) = on else {
+        return in_language!(
+            lang,
+            "Memory disabled for this session.",
+            "이 세션의 메모리를 껐습니다.",
+            "このセッションのメモリを無効にしました。",
+            "已关闭此会话的记忆。",
+            "Memoria desactivada en esta sesión.",
+        );
+    };
+    let backend = backend.as_str();
+    in_language!(
+        lang,
+        "Memory enabled for this session (backend: {backend}).",
+        "이 세션의 메모리를 켰습니다 (백엔드: {backend}).",
+        "このセッションのメモリを有効にしました (バックエンド: {backend})。",
+        "已开启此会话的记忆（后端：{backend}）。",
+        "Memoria activada en esta sesión (backend: {backend}).",
+    )
+}
+
+fn backend_chosen_text(lang: Language, backend: MemoryBackendKind, saved: bool) -> String {
+    let backend = backend.as_str();
+    if saved {
+        in_language!(
+            lang,
+            "Switched memory backend to '{backend}' and saved to config.toml.",
+            "메모리 백엔드를 '{backend}'(으)로 바꾸고 config.toml에 저장했습니다.",
+            "メモリバックエンドを '{backend}' に切り替え、config.toml に保存しました。",
+            "已将记忆后端切换为“{backend}”并保存到 config.toml。",
+            "Backend de memoria cambiado a '{backend}' y guardado en config.toml.",
+        )
+    } else {
+        in_language!(
+            lang,
+            "Switched session memory backend to '{backend}'.",
+            "이 세션의 메모리 백엔드를 '{backend}'(으)로 바꿨습니다.",
+            "このセッションのメモリバックエンドを '{backend}' に切り替えました。",
+            "已将此会话的记忆后端切换为“{backend}”。",
+            "Backend de memoria de la sesión cambiado a '{backend}'.",
+        )
     }
 }
 

@@ -6,9 +6,10 @@
 //! resolution rules are in `horon_agent_base::agent_defs`.
 
 use super::{CommunicateInput, REQUEST_ID};
+use crate::agent_defs::selection::definition_model;
 use crate::agent_defs::{AgentDefinition, AgentDefinitionError, compose_initial_message, discover, resolve};
 use crate::protocol::{Request, ServerEvent};
-use crate::tool::{ToolContext, ToolOutput};
+use crate::tool::{Registry, ToolContext, ToolOutput};
 use anyhow::Result;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -144,8 +145,15 @@ fn build_request(
     let allowed_tools = if spec.source_session.is_some() {
         Some(CONSULT_TOOLS.iter().map(|tool| tool.to_string()).collect())
     } else {
-        definition.as_ref().and_then(|definition| definition.tools.clone())
+        definition.as_ref().and_then(|definition| {
+            let tools = definition.tools.as_ref()?;
+            let names = tools.iter().map(|tool| Registry::resolve_tool_name(tool));
+            Some(names.map(str::to_string).collect())
+        })
     };
+    let disallowed_tools = definition
+        .as_ref()
+        .map_or_else(Vec::new, |definition| definition.without().into_iter().collect());
     let (configured_model, configured_effort) = configured_selection(definition.as_ref(), &ctx.session_id)?;
     Ok(Request::CommSpawn {
         id: REQUEST_ID,
@@ -161,6 +169,7 @@ fn build_request(
         iso_apply: params.iso_apply.clone(),
         output_schema,
         allowed_tools,
+        disallowed_tools,
         source_session: spec.source_session,
         shared_context,
     })
@@ -194,7 +203,9 @@ fn configured_selection(
     };
     let models = [own, all, setting].map(|layer| layer.and_then(|layer| layer.model.as_ref()));
     let efforts = [own, all, setting].map(|layer| layer.and_then(|layer| layer.effort.as_ref()));
-    let model = pick([models[0], models[1], models[2], definition.model.as_ref()])
+    let offered = crate::tool::task::offered_models(session_id);
+    let named = definition_model(definition.model.as_deref(), &offered).map(str::to_string);
+    let model = pick([models[0], models[1], models[2], named.as_ref()])
         .map(|model| {
             if model.starts_with("role:") {
                 crate::agent::prewalk::concrete_model_id(&model)
@@ -389,7 +400,8 @@ pub(super) fn spawn_schema_properties(props: &mut serde_json::Map<String, Value>
 /// callers can tell custom definitions apart from built-in roles.
 pub(super) fn format_definitions(definitions: &[AgentDefinition]) -> String {
     if definitions.is_empty() {
-        return "No agent definitions found. Add Markdown files under .horon/agents/ or ~/.horon/agents/.".to_string();
+        let user = crate::storage::home_file("agents/");
+        return format!("No agent definitions found. Add Markdown files under .horon/agents/ or {user}.");
     }
     let mut out = format!("{} agent definition(s):\n", definitions.len());
     for definition in definitions {
@@ -403,11 +415,18 @@ pub(super) fn format_definitions(definitions: &[AgentDefinition]) -> String {
         if let Some(tools) = definition.tools.as_ref() {
             out.push_str(&format!(" [tools: {}]", tools.join(", ")));
         }
+        let without = Vec::from_iter(definition.without());
+        if !without.is_empty() {
+            out.push_str(&format!(" [without: {}]", without.join(", ")));
+        }
         if let Some(model) = definition.model.as_deref() {
             out.push_str(&format!(" [model: {model}]"));
         }
         if let Some(effort) = definition.effort.as_deref() {
             out.push_str(&format!(" [effort: {effort}]"));
+        }
+        if let Some(note) = definition.unread_note() {
+            out.push_str(&format!(" [{note}]"));
         }
         out.push('\n');
     }

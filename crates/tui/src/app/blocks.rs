@@ -46,6 +46,15 @@ impl App {
     /// Called before the keys are read and before a frame is drawn: both need
     /// the matches of the draft that is on screen, not of the one before it.
     pub fn sync_slash(&mut self) {
+        // Keep slash/mention popups hidden while a prompt card owns the keys so
+        // `Esc` never fights a visible popup and denies an approval by mistake.
+        if self.prompt.is_some() {
+            self.mention_index = None;
+            self.slash.clear_for(0);
+            self.slash.invalidate();
+            self.slash.dismiss();
+            return;
+        }
         let revision = self.input.revision();
         let cursor = self.input.cursor();
         let context = self.slash_context_stamp();
@@ -180,7 +189,7 @@ impl App {
                 // Another spelling of a word joins the list only once something
                 // is typed, so `/memory en` finds `enable` while the bare list
                 // stays the usage line.
-                let Some(words) = super::argument_values::subcommands(other) else {
+                let Some(words) = horon_agent_tool_types::slash::words::subcommands(other) else {
                     return false;
                 };
                 let aliases = !typed.is_empty();
@@ -248,8 +257,8 @@ impl App {
 
     /// The files and folders a path mention offers.
     ///
-    /// The workspace is walked once, on the first bare word after `@`, and the
-    /// walk is kept while the mention stays open.
+    /// The workspace is walked once, on the first search, and the walk is kept
+    /// while the mention stays open.
     fn path_matches(&mut self, token: &crate::mentions::Token) -> Vec<crate::commands::Entry> {
         let root = match token.root {
             crate::mentions::Root::Workspace => self.cwd.as_deref(),
@@ -258,10 +267,7 @@ impl App {
         let Some(root) = root.map(std::path::PathBuf::from) else {
             return Vec::new();
         };
-        if crate::mentions::searches(token) && self.mention_index.as_ref().is_none_or(|index| index.root() != root) {
-            self.mention_index = Some(crate::mentions::Index::build(&root));
-        }
-        crate::mentions::path_matches(token, &root, self.mention_index.as_ref(), self.language)
+        crate::mentions::path_matches(token, &root, &mut self.mention_index, self.language)
     }
 
     /// Take the row the popup has selected.

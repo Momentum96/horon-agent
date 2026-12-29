@@ -90,6 +90,15 @@ pub fn start_overnight_run(options: OvernightStartOptions) -> Result<OvernightLa
         child.status = SessionStatus::Closed;
     }
     child.save()?;
+    if !options.use_current_session {
+        crate::i18n::inherit_session_language(&options.parent_session.id, &coordinator_session_id);
+        crate::timezone::inherit_session_timezone(&options.parent_session.id, &coordinator_session_id);
+        crate::persona_session::inherit_session_persona(
+            &options.parent_session.id,
+            &coordinator_session_id,
+            crate::persona::RenderMode::Full,
+        );
+    }
 
     if !options.use_current_session
         && let Ok(todos) = crate::todo::load_todos(&options.parent_session.id)
@@ -173,15 +182,11 @@ fn create_coordinator_session(parent: &Session, mission: &Option<String>) -> Res
     });
     let mut child = Session::create(Some(parent.id.clone()), title);
     child.inherit_history(parent)?;
+    child.inherit_choices(parent);
     child.inherit_cache_root(parent);
     child.compaction = parent.compaction.clone();
     child.provider_key = parent.provider_key.clone();
     child.route_api_method = parent.route_api_method.clone();
-    child.reasoning_effort = parent.reasoning_effort.clone();
-    child.reasoning_effort_pinned = parent.reasoning_effort_pinned;
-    child.subagent_model = parent.subagent_model.clone();
-    child.model_preset = parent.model_preset.clone();
-    child.improve_mode = parent.improve_mode;
     child.autoreview_enabled = Some(false);
     child.autojudge_enabled = Some(false);
     child.working_dir = parent.working_dir.clone();
@@ -204,10 +209,10 @@ fn spawn_supervisor(manifest: OvernightManifest, child: Session, provider: Arc<d
     if tokio::runtime::Handle::try_current().is_ok() {
         tokio::spawn(fut);
     } else {
-        std::thread::spawn(move || match tokio::runtime::Runtime::new() {
-            Ok(runtime) => runtime.block_on(fut),
-            Err(err) => crate::logging::error(&format!("Failed to start overnight supervisor runtime: {}", err)),
-        });
+        match crate::off_runtime::handle() {
+            Ok(handle) => drop(handle.spawn(fut)),
+            Err(err) => crate::logging::error(&format!("Failed to start overnight supervisor: {err}")),
+        }
     }
 }
 

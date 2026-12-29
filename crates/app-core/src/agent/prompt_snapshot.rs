@@ -94,7 +94,7 @@ impl Agent {
     /// twice.
     pub(super) fn current_prompt_skill_infos(&self) -> Vec<crate::prompt::SkillInfo> {
         self.session_skills_snapshot()
-            .list()
+            .offered()
             .iter()
             .map(Self::skill_info)
             .collect()
@@ -190,7 +190,7 @@ impl Agent {
         package_text: Option<&crate::packages::PackageTextResources>,
         skills_snapshot: Option<&crate::skill::SkillRegistry>,
     ) -> Option<String> {
-        package_text?.skills().next()?;
+        package_text?.skills().find(|skill| !skill.user_only)?;
         let owned;
         let snapshot = match skills_snapshot {
             Some(existing) => existing,
@@ -199,7 +199,7 @@ impl Agent {
                 &owned
             }
         };
-        let infos = snapshot.list().iter().map(Self::skill_info).collect::<Vec<_>>();
+        let infos = snapshot.offered().iter().map(Self::skill_info).collect::<Vec<_>>();
         crate::prompt::build_available_skills_section(&infos)
     }
 

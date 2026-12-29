@@ -1,5 +1,6 @@
 mod a2ui;
 mod attached_clients;
+mod autoreview;
 mod available_models_cache;
 mod available_models_dedup;
 mod await_members_state;
@@ -626,9 +627,10 @@ use self::socket::{signal_ready_fd, socket_has_live_listener};
 pub use self::util::ServerIdentity;
 pub(crate) use self::util::server_has_newer_binary;
 use self::util::{
-    debug_control_allowed, embedding_idle_unload_secs, git_common_dir_for, reload_exec_target,
-    startup_headless_recovery_test_delay, swarm_id_for_dir, swarm_id_for_session,
+    embedding_idle_unload_secs, git_common_dir_for, reload_exec_target, startup_headless_recovery_test_delay,
+    swarm_id_for_dir, swarm_id_for_session,
 };
+pub use util::debug_control_allowed;
 
 mod file_activity;
 use self::file_activity::file_activity_scope_label;
@@ -932,6 +934,7 @@ impl Server {
 
             let mut agent = Agent::new_with_session(provider, registry, session, None);
             agent.mark_memory_restart_boundary();
+            agent.sync_memory_backend_tools().await;
             let agent = Arc::new(Mutex::new(agent));
             if let Ok(mut guard) = agent.try_lock() {
                 guard.set_persistent_runtime(true);
@@ -1222,24 +1225,14 @@ impl Server {
         // indexing cost while leaving exhaustive searches available on demand.
         crate::tool::spawn_recent_index_warmup();
 
-        // Reconcile background-task status files orphaned by a previous
-        // process image (crash or exec-based reload). Non-detached tasks die
-        // with their owning process but their status files still say Running,
-        // which leaves phantom entries in `wait list` and blocks `wait action=wait`
-        // until timeout. Detached tasks are untouched (they survive reloads
-        // and reconcile via their real pid).
-        tokio::spawn(async move {
-            let reconciled = crate::background::global().reconcile_orphaned_tasks().await;
-            if reconciled > 0 {
-                crate::logging::info(&format!(
-                    "Marked {} orphaned background task(s) from a previous server process as failed",
-                    reconciled
-                ));
-            }
-        });
+        // End the background tasks a previous process image left as Running
+        // (crash or exec-based reload): they would be phantom entries in
+        // `wait list` and block `wait action=wait` until its timeout. Detached
+        // tasks survive reloads and reconcile via their real pid.
+        tokio::spawn(crate::background::global().end_orphaned_tasks());
 
         // Enforce the background artifact budget on the shared task directory.
-        // Runs after reconciliation so a phantom Running entry is already
+        // Runs after that sweep so a phantom Running entry is already
         // terminal and therefore eligible; running, detached, recently
         // finished and waited-on tasks stay protected.
         tokio::spawn(async move {
@@ -2045,7 +2038,9 @@ impl Server {
                                     "⚠ File activity: {} — {} — {} previously {} this file{}{}",
                                     path.display(),
                                     scope,
-                                    prev_name.as_deref().unwrap_or(&prev.session_id[..8]),
+                                    prev_name
+                                        .as_deref()
+                                        .unwrap_or(prev.session_id.get(..8).unwrap_or(&prev.session_id)),
                                     prev.op.as_str(),
                                     prev.summary.as_ref().map(|s| format!(": {}", s)).unwrap_or_default(),
                                     intent_suffix

@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use crossterm::event::KeyEvent;
+use crossterm::event::{KeyCode, KeyEvent};
 
 use crate::transcript::Decision;
 
@@ -20,6 +20,11 @@ fn is_countdown(prompt: &Prompt) -> bool {
 }
 
 impl App {
+    /// Whether a window over the transcript takes the keys, a prompt's too.
+    pub(crate) fn window_open(&self) -> bool {
+        self.overlay.is_some() || self.picker.is_some() || self.side.is_some() || self.info.is_some()
+    }
+
     /// Whether `key` goes on with the draft instead of answering the prompt.
     ///
     /// A prompt can come up in the middle of a word. Until the typing pauses,
@@ -36,6 +41,27 @@ impl App {
             self.typed_at = Some(now);
         }
         typing
+    }
+
+    /// Whether `key` begins a message instead of answering the prompt.
+    ///
+    /// A printable character that no answer uses starts a draft (such as `m`
+    /// in "make", `/` in "/agents", or `@` in "@app.rs"). Without this the
+    /// next letters would answer: the `a` of "make" or "/agents" allows a tool
+    /// for good. Vim Normal/Visual mode is excluded so command keys do not
+    /// mutate the draft behind an open prompt.
+    pub(crate) fn starts_typing(&mut self, key: &KeyEvent) -> bool {
+        let starts = self.vim.is_inserting()
+            && matches!(key.code, KeyCode::Char(ch) if !ch.is_control() && !ch.is_whitespace())
+            && super::opening::edits_draft(key)
+            && self
+                .prompt
+                .as_ref()
+                .is_some_and(|prompt| !prompt.answers_to(&self.bindings, *key));
+        if starts {
+            self.typed_at = Some(Instant::now());
+        }
+        starts
     }
 
     /// Drop the single oldest non-failover `ask` prompt once one `ask` tool
