@@ -581,7 +581,8 @@ mod imp {
     pub(super) struct Backend;
 
     impl Backend {
-        pub(super) fn start(_shared: Arc<Shared>) -> Option<Self> {
+        pub(super) fn start(shared: Arc<Shared>) -> Option<Self> {
+            let _reader = &shared.reader;
             None
         }
 
